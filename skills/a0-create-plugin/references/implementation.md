@@ -93,6 +93,33 @@ pass it explicitly.
 
 ---
 
+## Capabilities And Scaffolding
+
+New plugins declare the side effects they use in `plugin.yaml`:
+
+```yaml
+capabilities:
+  - fs.write.workdir
+  - llm.call
+```
+
+Authority gate (see `/a0/docs/guides/plugin-capabilities.md`):
+`A0_PLUGIN_GATE=shadow|enforce|off`, grants in `usr/state/plugin_grants.json`,
+audit in `usr/state/plugin_audit.jsonl`, inspect/grant via
+`/api/plugin_capabilities`. Manifests without a `capabilities` key stay legacy-allowed. A plugin tool that
+collides with a bundled core tool is audited as `tools.override` at discovery.
+
+Generate the tree instead of hand-writing it:
+
+```bash
+python scripts/new_plugin.py --name my_plugin --description "..." \
+  --capabilities fs.write.workdir --tool my_tool --hook monologue_end
+```
+
+The scaffold writes manifest + lifecycle `hooks.py` + tool and its prompt +
+extension/WebUI/API stubs + a test. Agents may POST the same JSON spec to
+`/api/plugin_scaffold`.
+
 ## Directory Layout
 ```
 /a0/usr/plugins/<name>/
@@ -216,6 +243,8 @@ class MyTool(Tool):
 ```
 
 Provide its callable contract in a policy-filtered `agent.system.tool.*.md` prompt. Do not advertise configurable tools in unconditional system fragments. Keep examples complete and valid JSON.
+
+Native tool calling is the default turn path, and prose tool docs are projected out there: the model only receives the generated function schema. Declare the arguments in the prompt with a `##### Input schema for tool_args:` heading followed by a JSON object describing `type: object` and its `properties` (the same marker the generated MCP tool prompts use, see `prompts/agent.system.mcp_tool.md`). Without it a plugin tool falls back to a permissive object schema and its arguments become guesswork. Keep the prose for usage rules, keep the JSON block for argument discovery.
 
 ## Local Verification
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import types
+from datetime import datetime
 from typing import Any, Mapping, TypedDict, Union, get_args, get_origin, get_type_hints
 
 from dataclasses import dataclass, replace
@@ -11,7 +12,7 @@ import pytz  # type: ignore[import-untyped]
 
 from agent import AgentContext, AgentContextType
 
-from helpers.dotenv import get_dotenv_value
+from helpers.dotenv import env_flag, get_dotenv_value
 from helpers.localization import Localization
 from helpers.task_scheduler import TaskScheduler
 
@@ -24,10 +25,18 @@ class SnapshotV1(TypedDict):
     logs: list[dict[str, Any]]
     log_guid: str
     log_version: int
+    # Item-space offset of the first returned item; the client pages older rows
+    # with it when the window does not start at 0.
+    log_start: int
     # Historical behavior: when no context is selected, log_progress is 0 (falsy).
     # When a context is active, it is usually a string.
     log_progress: str | int
     log_progress_active: bool
+    # Authoritative "a monologue is running" flag, sourced from task liveness.
+    # `log_progress_active` is a DISPLAY field: every logged item re-arms it
+    # (`log.py:354-359`), including the informational steps plugins emit from
+    # their own `monologue_end` hook, so it stays True after a turn has ended.
+    turn_active: bool
     paused: bool
     notifications: list[dict[str, Any]]
     notifications_guid: str
@@ -40,6 +49,8 @@ class StateRequestV1:
     notifications_from: int
     timezone: str
     collections_delta: bool = False
+    log_limit: int = 0
+    log_page_from: int = -1
 
 
 class StateRequestValidationError(ValueError):
@@ -216,6 +227,8 @@ def parse_state_request_payload(payload: Mapping[str, Any]) -> StateRequestV1:
         notifications_from=notifications_from,
         timezone=tz,
         collections_delta=collections_delta,
+        log_limit=_coerce_non_negative_int(payload.get("log_limit"), default=0),
+        log_page_from=_coerce_non_negative_int(payload.get("log_page_from"), default=-1),
     )
 
 
@@ -225,6 +238,8 @@ def _coerce_state_request_inputs(
     log_from: Any,
     notifications_from: Any,
     timezone: Any,
+    log_limit: Any = 0,
+    log_page_from: Any = -1,
 ) -> StateRequestV1:
     tz = timezone if isinstance(timezone, str) and timezone else None
     tz = tz or get_dotenv_value("DEFAULT_USER_TIMEZONE", Localization.get().get_timezone())
@@ -238,6 +253,8 @@ def _coerce_state_request_inputs(
         log_from=_coerce_non_negative_int(log_from, default=0),
         notifications_from=_coerce_non_negative_int(notifications_from, default=0),
         timezone=tz,
+        log_limit=_coerce_non_negative_int(log_limit, default=0),
+        log_page_from=_coerce_non_negative_int(log_page_from, default=-1),
     )
 
 
@@ -263,6 +280,161 @@ def advance_state_request_after_snapshot(
         log_from=log_from,
         notifications_from=notifications_from,
     )
+
+
+def _instant_key(value: Any) -> float:
+    """Sort key for mixed-offset `created_at` values.
+
+    ``Context.output()`` serializes timestamps with the user's offset at creation
+    time, so stored chats mix ``+00:00`` and ``+07:00``. Comparing the raw text
+    sorts by wall clock; parse to the UTC instant instead.
+    """
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _log_window_size() -> int:
+    """Number of tail items a full (log_from == 0) snapshot returns."""
+    default = 150
+    return _coerce_non_negative_int(os.environ.get("A0_LOG_WINDOW", default), default=default)
+
+
+def _log_live_items() -> int:
+    """Newest items whose content stays verbatim in a serialized snapshot."""
+    default = 40
+    return _coerce_non_negative_int(os.environ.get("A0_LOG_LIVE_ITEMS", default), default=default)
+
+
+def _log_old_chars() -> int:
+    """Character cap applied to the content of older serialized items."""
+    default = 800
+    return _coerce_non_negative_int(os.environ.get("A0_LOG_OLD_CHARS", default), default=default)
+
+
+def _truncate_serialized_text(text: str, limit: int) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text
+    removed = len(text) - limit
+    marker = f"\n\n<< {removed} Characters hidden >>\n\n"
+    budget = max(0, limit - len(marker))
+    head = text[: (budget + 1) // 2]
+    tail = text[len(text) - (budget // 2) :] if budget > 0 else ""
+    return head + marker + tail
+
+
+def _trim_old_items(
+    items: list[dict[str, Any]],
+    *,
+    live_items: int | None = None,
+    old_chars: int | None = None,
+) -> list[dict[str, Any]]:
+    """Shorten old serialized items; the live log itself is never touched."""
+    live = _log_live_items() if live_items is None else live_items
+    chars = _log_old_chars() if old_chars is None else old_chars
+    if chars <= 0:
+        return list(items)
+
+    cutoff = max(0, len(items) - live)
+    out: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        if index >= cutoff:
+            out.append(item)
+            continue
+        trimmed = dict(item)
+        if isinstance(trimmed.get("content"), str):
+            trimmed["content"] = _truncate_serialized_text(trimmed["content"], chars)
+        kvps = trimmed.get("kvps")
+        if isinstance(kvps, dict):
+            trimmed["kvps"] = {
+                key: _truncate_serialized_text(value, chars) if isinstance(value, str) else value
+                for key, value in kvps.items()
+            }
+        out.append(trimmed)
+    return out
+
+
+def _windowed_log_output(
+    log: Any,
+    from_no: int = 0,
+    limit: int = 0,
+    page_from_no: int | None = None,
+) -> Any:
+    """Serialized log window.
+
+    ``start`` is an item-space offset (page older rows with it); ``end`` stays the
+    update cursor the client keeps in ``log_version``.
+    """
+    from helpers.log import LogOutput
+
+    limit_no = _coerce_non_negative_int(limit, default=0)
+    start_no = _coerce_non_negative_int(from_no, default=0)
+
+    with log._lock:  # type: ignore[attr-defined]
+        items = list(log.logs)
+        updates = list(log.updates)
+    version = len(updates)
+    total = len(items)
+    # A client cursor from another update space (daemon restart, log reset) can
+    # sit past the end: `updates[start_no:]` would be empty forever. Treat such a
+    # cursor as "no cursor" and hand back a full window instead.
+    if start_no > version:
+        start_no = 0
+
+    def serialize(slice_start: int, slice_end: int) -> list[dict[str, Any]]:
+        # `LogItem.output()` copies content references; the point is to do it for
+        # the window only, never for a 1000-item chat that yields 60 rows.
+        return _trim_old_items(
+            [item.output() for item in items[slice_start:slice_end]]
+        )
+
+    if limit_no > 0:
+        if page_from_no is not None and page_from_no >= 0:
+            offset = min(_coerce_non_negative_int(page_from_no, default=0), total)
+            end = min(total, offset + limit_no)
+            return LogOutput(items=serialize(offset, end), start=offset, end=version)
+
+        selected_nos: list[int] = []
+        seen: set[int] = set()
+        for cursor in updates[start_no : start_no + limit_no]:
+            if 0 <= cursor < total and cursor not in seen:
+                seen.add(cursor)
+                selected_nos.append(cursor)
+        if selected_nos:
+            first, last = selected_nos[0], selected_nos[-1]
+            window = serialize(first, last + 1)
+            start = first
+        else:
+            window = []
+            start = min(start_no, total)
+        return LogOutput(items=window, start=start, end=version)
+
+    if start_no > 0:
+        # Incremental poll: only the updates after the client's cursor.
+        selected_nos = []
+        seen = set()
+        for cursor in updates[start_no:]:
+            if 0 <= cursor < total and cursor not in seen:
+                seen.add(cursor)
+                selected_nos.append(cursor)
+        if selected_nos:
+            first, last = selected_nos[0], selected_nos[-1]
+            return LogOutput(
+                items=serialize(first, last + 1),
+                start=first,
+                end=version,
+            )
+        return LogOutput(items=[], start=min(start_no, total), end=version)
+
+    window_size = _log_window_size()
+    if window_size > 0 and total > window_size:
+        offset = total - window_size
+    else:
+        offset = 0
+    return LogOutput(items=serialize(offset, total), start=offset, end=version)
 
 
 async def build_snapshot_from_request(
@@ -294,12 +466,19 @@ async def build_snapshot_from_request(
         active_context = await asyncio.to_thread(persist_chat.load_chat, ctxid)
 
     if active_context:
-        log_output = active_context.log.output(start=from_no)
+        log_output = _windowed_log_output(
+            active_context.log,
+            from_no,
+            request.log_limit,
+            page_from_no=request.log_page_from if request.log_page_from >= 0 else None,
+        )
         logs = log_output.items
         log_end = log_output.end
+        log_start = log_output.start
     else:
         logs = []
         log_end = 0
+        log_start = 0
 
     notification_manager = AgentContext.get_notification_manager()
     notifications, notifications_guid, notifications_version = (
@@ -359,7 +538,7 @@ async def build_snapshot_from_request(
 
         processed_contexts.add(ctx.id)
 
-    if include_collections and os.environ.get("A0_LAZY_CHATS", "0") == "1":
+    if include_collections and env_flag("A0_LAZY_CHATS"):
         # Saved chats that are not hydrated yet still belong in the sidebar.
         from helpers import persist_chat
 
@@ -370,8 +549,8 @@ async def build_snapshot_from_request(
             processed_contexts.add(row_id)
             ctxs.append(row)
 
-    ctxs.sort(key=lambda x: x["created_at"], reverse=True)
-    tasks.sort(key=lambda x: x["created_at"], reverse=True)
+    ctxs.sort(key=lambda row: _instant_key(row.get("created_at")), reverse=True)
+    tasks.sort(key=lambda row: _instant_key(row.get("created_at")), reverse=True)
 
     snapshot: SnapshotV1 = {
         "deselect_chat": bool(ctxid) and active_context is None,
@@ -381,8 +560,10 @@ async def build_snapshot_from_request(
         "logs": logs,
         "log_guid": active_context.log.guid if active_context else "",
         "log_version": log_end,
+        "log_start": log_start,
         "log_progress": active_context.log.progress if active_context else 0,
         "log_progress_active": bool(active_context.log.progress_active) if active_context else False,
+        "turn_active": _context_turn_active(active_context),
         "paused": active_context.paused if active_context else False,
         "notifications": notifications,
         "notifications_guid": notifications_guid,
@@ -391,6 +572,36 @@ async def build_snapshot_from_request(
 
     validate_snapshot_schema_v1(snapshot)
     return snapshot
+
+
+def _context_turn_active(ctx: Any) -> bool:
+    """True while a monologue is actually running for *ctx*.
+
+    Two signals are rejected here, both measured:
+    * `log.progress_active` is re-armed by EVERY logged item, so post-turn
+      informational steps leave it stuck True.
+    * `ctx.is_running()` stays true through `monologue_end`, because agent.py gates
+      that hook on task liveness -- so plugin steps emitted there would still
+      report a live turn.
+
+    The live agent's `_turn_active` is set False in agent.py immediately before
+    the monologue_end hooks run, which is exactly the boundary the transcript
+    needs. `streaming_agent` names the agent that ran the turn; `agent0` is the
+    root fallback.
+    """
+    if ctx is None:
+        return False
+    # `streaming_agent` is the agent that actually entered `monologue()` for this
+    # context (set at agent.py:739, cleared at :1068). It is authoritative when a
+    # context is driving a non-root agent; `agent0` is the fallback for a context
+    # that has never streamed.
+    agent = getattr(ctx, "streaming_agent", None) or getattr(ctx, "agent0", None)
+    if agent is not None and hasattr(agent, "_turn_active"):
+        return bool(getattr(agent, "_turn_active"))
+    try:
+        return bool(ctx.is_running())
+    except Exception:
+        return False
 
 
 def _notify_timezone_changed(previous_timezone: str, current_timezone: str) -> None:
@@ -414,11 +625,18 @@ async def build_snapshot(
     log_from: int,
     notifications_from: int,
     timezone: str | None,
+    log_limit: int = 0,
+    log_page_from: int = -1,
+    include_collections: bool = True,
 ) -> SnapshotV1:
     request = _coerce_state_request_inputs(
         context=context,
         log_from=log_from,
         notifications_from=notifications_from,
         timezone=timezone,
+        log_limit=log_limit,
+        log_page_from=log_page_from,
     )
-    return await build_snapshot_from_request(request=request)
+    return await build_snapshot_from_request(
+        request=request, include_collections=include_collections
+    )

@@ -43,9 +43,24 @@ class ApiTerminateChat(ApiHandler):
                     mimetype="application/json"
                 )
 
+            # Cancel any bound scheduler tasks
+            from helpers.task_scheduler import TaskScheduler
+            scheduler = TaskScheduler.get()
+            scheduler.cancel_tasks_by_context(context.id, terminate_thread=True)
+
+            # Stop processing and reset context
+            context.reset()
+
             # Delete the chat context
             AgentContext.remove(context.id)
             remove_chat(context.id)
+
+            await scheduler.reload()
+            for task in scheduler.get_tasks_by_context_id(context.id):
+                await scheduler.remove_task_by_uuid(task.uuid)
+
+            from helpers.state_monitor_integration import mark_dirty_all
+            mark_dirty_all(reason="api.api_terminate_chat.ApiTerminateChat")
 
             # Log the deletion
             PrintStyle(

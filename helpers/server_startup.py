@@ -114,7 +114,22 @@ class StartupMonitor:
         @asynccontextmanager
         async def _lifespan(_app):
             self.mark("starlette.lifespan.startup")
-            if os.environ.get("A0_WARMUP_TURN", "0") == "1":
+            if os.environ.get("A0_WARMUP_TURN_SYNC", "0") == "1":
+                try:
+                    _warm_timeout = float(
+                        os.environ.get("A0_WARMUP_TURN_TIMEOUT", "15") or "15"
+                    )
+                except (TypeError, ValueError):
+                    _warm_timeout = 15.0
+                try:
+                    await asyncio.wait_for(_warmup_turn(), timeout=_warm_timeout)
+                except (asyncio.TimeoutError, TimeoutError):
+                    # Provider down/slow must not block boot; the real turn will
+                    # simply pay its own cold cost.
+                    pass
+                except Exception:
+                    pass
+            elif os.environ.get("A0_WARMUP_TURN", "0") == "1":
                 asyncio.create_task(_warmup_turn())
             try:
                 yield
@@ -435,6 +450,14 @@ async def _warmup_turn() -> None:
             config=initialize_agent(), type=AgentContextType.BACKGROUND
         )
         try:
+            # Warm the UI extension classes too; the API path invokes this hook
+            # before communicate(), so a hidden turn alone misses it.
+            from helpers import extension as _extension
+            await _extension.call_extensions_async(
+                "user_message_ui",
+                agent=context.get_agent(),
+                data={"message": "Reply with exactly OK", "attachment_paths": []},
+            )
             task = context.communicate(UserMessage(message="Reply with exactly OK"))
             await task.result()
         finally:

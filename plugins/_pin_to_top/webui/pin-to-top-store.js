@@ -7,6 +7,7 @@ const PLUGIN_ID = "_pin_to_top";
 
 const model = {
   pins: { chat: {}, task: {}, project: {} },
+  _pinsSig: "",
   _initialized: false,
 
   async init() {
@@ -27,11 +28,18 @@ const model = {
   async loadPins() {
     try {
       const response = await callJsonApi(`/plugins/${PLUGIN_ID}/get_pins`, {});
-      this.pins = {
+      const next = {
         chat: { ...(response?.pins?.chat || {}) },
         task: { ...(response?.pins?.task || {}) },
         project: { ...(response?.pins?.project || {}) },
       };
+      // This polls on the same cadence as the tree refresh. Assigning a fresh
+      // object every tick re-ran every pin-dependent binding and row sort even
+      // when nothing changed, so only write on a real change.
+      const sig = JSON.stringify(next);
+      if (sig === this._pinsSig) return;
+      this._pinsSig = sig;
+      this.pins = next;
     } catch (error) {
       void toastFrontendError(error?.message || "Failed to load pinned items.", "Pin to Top");
     }

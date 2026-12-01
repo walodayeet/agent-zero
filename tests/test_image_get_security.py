@@ -47,30 +47,35 @@ def test_image_get_serves_images_inside_base_dir(tmp_path, monkeypatch):
     assert response.headers["X-Content-Type-Options"] == "nosniff"
 
 
-def test_image_get_blocks_image_paths_outside_base_dir(tmp_path, monkeypatch):
+def test_image_get_serves_host_images_outside_base_dir(tmp_path, monkeypatch):
+    # Bare metal exposes the host filesystem: previews must follow those paths.
     base_dir = tmp_path / "a0"
     _patch_base_dir(monkeypatch, base_dir)
+    monkeypatch.setattr(image_get.runtime, "is_local_runtime", lambda: True)
     outside_image = tmp_path / "outside.png"
-    outside_image.write_bytes(b"outside")
+    outside_image.write_bytes(b"\x89PNG\r\n\x1a\n")
 
     response = asyncio.run(_request_image(str(outside_image)))
 
-    assert response.status_code == 403
-    assert response.get_data(as_text=True) == "Path is outside of allowed directory"
+    assert response.status_code == 200
+    assert response.headers["X-File-Type"] == "image"
 
 
-def test_image_get_blocks_symlink_escape_from_base_dir(tmp_path, monkeypatch):
+def test_image_get_does_not_serve_non_image_host_files(tmp_path, monkeypatch):
     base_dir = tmp_path / "a0"
     _patch_base_dir(monkeypatch, base_dir)
-    outside_image = tmp_path / "secret.png"
-    outside_image.write_bytes(b"secret")
-    link_path = base_dir / "usr" / "uploads" / "linked.png"
-    link_path.parent.mkdir(parents=True)
-    link_path.symlink_to(outside_image)
+    monkeypatch.setattr(image_get.runtime, "is_local_runtime", lambda: True)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("token=abc", encoding="utf-8")
+    icon = base_dir / "webui" / "public" / "file.svg"
+    icon.parent.mkdir(parents=True, exist_ok=True)
+    icon.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
 
-    response = asyncio.run(_request_image(str(link_path)))
+    response = asyncio.run(_request_image(str(secret)))
 
-    assert response.status_code == 403
+    assert response.status_code == 200
+    response.direct_passthrough = False
+    assert b"token=abc" not in response.get_data()
 
 
 def test_image_get_hardens_svg_responses(tmp_path, monkeypatch):

@@ -10,13 +10,25 @@ class NotificationsMarkRead(ApiHandler):
 
     async def process(self, input: dict, request: Request) -> dict | Response:
         notification_ids = input.get("notification_ids", [])
-        mark_all = input.get("mark_all", False)
+        # Coerce explicitly: a truthy STRING is the classic footgun, and
+        # `{"mark_all": "false"}` marked every notification read.
+        raw_mark_all = input.get("mark_all", False)
+        if isinstance(raw_mark_all, str):
+            mark_all = raw_mark_all.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            mark_all = bool(raw_mark_all)
 
         notification_manager = AgentContext.get_notification_manager()
 
         if mark_all:
             notification_manager.mark_all_read()
             return {"success": True, "message": "All notifications marked as read"}
+
+        # Accept a single string id as a convenience: callers commonly pass
+        # `notification_ids: "xyz"` instead of `["xyz"]`, and returning 400 for that
+        # was unnecessary friction.
+        if isinstance(notification_ids, str) and notification_ids.strip():
+            notification_ids = [notification_ids.strip()]
 
         if not notification_ids:
             return {"success": False, "error": "No notification IDs provided"}

@@ -306,7 +306,7 @@ The root `/a0/prompts` directory contains powerful defaults. A profile can overr
 
 | File | Override when the user wants... |
 |---|---|
-| `agent.system.main.communication.md` | A different response contract, such as no `thoughts` array, a different JSON schema, plain Markdown answers, or a domain-specific output envelope. This is the main lever for output format changes. |
+| `agent.system.main.communication.md` | A different response contract for text-JSON turns. On native tool turns this block is projected away and `agent.system.main.communication.native.md` is used instead, so override both when the output format must hold either way. |
 | `agent.system.main.solving.md` | A different problem-solving loop, delegation policy, verification standard, or autonomy level. |
 | `agent.system.main.tips.md` | Different file-handling, skill-use, memory, or operational best-practice defaults. |
 | `agent.system.main.environment.md` | A different runtime/environment description than the default Kali/Docker Agent Zero environment. |
@@ -348,7 +348,7 @@ class ExampleTool(Tool):
 
 Two important rules:
 
-1. To make the tool visible in the system prompt, add `prompts/agent.system.tool.<tool_name>.md` describing its usage and JSON call schema. The prompt loader auto-includes every file matching `agent.system.tool.*.md`.
+1. To make the tool visible to the model, add `prompts/agent.system.tool.<tool_name>.md`. The prompt loader auto-includes every file matching `agent.system.tool.*.md`. Include a `##### Input schema for tool_args:` heading followed by a JSON object with the tool's `properties`: native turns drop the prose docs and pass only that schema to the provider, so a prompt without it leaves the arguments to a permissive guess.
 2. Placing a file with the same name as a core tool (e.g. `tools/response.py`) **replaces** the core tool for this profile only. See `/a0/agents/_example/tools/response.py` for a redefinition example.
 
 ---

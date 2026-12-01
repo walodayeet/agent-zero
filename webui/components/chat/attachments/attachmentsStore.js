@@ -353,6 +353,7 @@ const model = {
 
   // Check if file is an image based on extension
   isImageFile(filename) {
+    if (!filename || typeof filename !== "string") return false;
     const imageExtensions = ["jpg", "jpeg", "png", "gif", "bmp", "webp", "svg"];
     const extension = filename.split(".").pop().toLowerCase();
     return imageExtensions.includes(extension);
@@ -378,6 +379,7 @@ const model = {
   },
 
   getFilePreviewUrl(filename) {
+    if (!filename || typeof filename !== "string") return "/public/file.svg";
     const extension = filename.split(".").pop().toLowerCase();
     const types = {
       // Archive files
@@ -445,23 +447,28 @@ const model = {
       };
     } else {
       // attachment is object (from current session)
-      const isImage = this.isImageFile(attachment.name);
-      const filename = attachment.name;
-      const extension = filename.split(".").pop() || "";
-      const previewUrl = isImage
-        ? this.getServerImgUrl(attachment.name)
-        : this.getFilePreviewUrl(attachment.name);
+      const filename = attachment?.name || attachment?.file?.name || "";
+      const isImage =
+        this.isImageFile(filename) ||
+        attachment?.type === "image" ||
+        Boolean(attachment?.type?.startsWith?.("image/"));
+      const extension = filename ? filename.split(".").pop() || "" : "";
+      const previewUrl =
+        attachment?.url ||
+        (isImage
+          ? this.getServerImgUrl(filename)
+          : this.getFilePreviewUrl(filename));
       return {
         filename: filename,
         extension: extension.toUpperCase(),
-        isImage: attachment.type === "image",
+        isImage: isImage,
         previewUrl: previewUrl,
         clickHandler: () => {
-          if (attachment.type === "image") {
-            const imageUrl = this.getServerImgUrl(attachment.name);
-            imageViewerStore.open(imageUrl, { name: attachment.name });
+          if (isImage) {
+            const imageUrl = attachment?.url || this.getServerImgUrl(filename);
+            imageViewerStore.open(imageUrl, { name: filename });
           } else {
-            this.downloadAttachment(attachment.name);
+            this.downloadAttachment(filename);
           }
         },
       };

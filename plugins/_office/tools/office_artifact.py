@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from helpers.strings import truncate_text
 from helpers.tool import Response, Tool
 from plugins._office.helpers import artifact_editor, document_store, libreoffice
 
@@ -57,14 +58,14 @@ class OfficeArtifact(Tool):
                     context_id=self._context_id(),
                 )
                 if doc["extension"] in {"odt", "ods", "odp"}:
-                    validation = libreoffice.validate_odf(doc["path"])
+                    validation = await libreoffice.avalidate_odf(doc["path"])
                     if not validation.get("ok"):
                         return Response(
                             message=f"{self.name} create failed: {validation.get('error')}",
                             break_loop=False,
                         )
                 if doc["extension"] == "docx":
-                    validation = libreoffice.validate_docx(doc["path"])
+                    validation = await libreoffice.avalidate_docx(doc["path"])
                     if not validation.get("ok"):
                         return Response(
                             message=f"{self.name} create failed: {validation.get('error')}",
@@ -161,7 +162,7 @@ class OfficeArtifact(Tool):
                 target_format = str(kwargs.get("target_format") or kwargs.get("export_format") or "").lower().lstrip(".")
                 if target_format and target_format != doc["extension"]:
                     _ensure_office_format(target_format, "target_format")
-                    result = libreoffice.convert_document(doc["path"], target_format)
+                    result = await libreoffice.aconvert_document(doc["path"], target_format)
                     if result.get("ok"):
                         payload = {
                             "ok": True,
@@ -202,11 +203,42 @@ class OfficeArtifact(Tool):
     def get_log_object(self):
         return self.agent.context.log.log(
             type="tool",
-            heading=f"icon://description {self.agent.agent_name}: Using office artifact",
+            heading=self.get_heading(),
             content="",
-            kvps={**self.args, "_tool_name": self.name},
+            kvps={k: v for k, v in self.args.items() if k != "_tool_name"},
             _tool_name=self.name,
         )
+
+    _HEADING_VERBS = {
+        "create": "Creating",
+        "open": "Opening",
+        "read": "Reading",
+        "extract": "Extracting",
+        "edit": "Editing",
+        "update": "Updating",
+        "patch": "Patching",
+        "inspect": "Inspecting",
+        "version_history": "Listing versions",
+        "restore_version": "Restoring version",
+        "export": "Exporting",
+        "status": "Checking status",
+    }
+
+    _VERBS_WITH_OBJECT = {
+        "create", "open", "read", "extract", "edit", "update", "patch", "inspect", "restore_version", "export"
+    }
+
+    def get_heading(self):
+        action = str(self.args.get("action") or "").strip().lower()
+        verb = self._HEADING_VERBS.get(action, "Working on")
+        text = f"Office: {verb}" if action else "Office"
+        if action in self._VERBS_WITH_OBJECT:
+            path = str(self.args.get("path") or "").strip()
+            title = str(self.args.get("title") or "").strip()
+            name = Path(path).name if path else title
+            if name:
+                text += f" {truncate_text(name, 60)}"
+        return f"icon://description {text}"
 
     def _document_from_input(self, file_id: str = "", path: str = "") -> dict[str, Any]:
         if file_id:

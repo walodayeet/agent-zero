@@ -37,7 +37,7 @@ class ImageGet(ApiHandler):
         path = input.get("path", request.args.get("path", ""))
 
         if not path:
-            raise ValueError("No path provided")
+            return Response("No path provided", status=400, mimetype="text/plain")
 
         # get file extension and info
         file_ext = os.path.splitext(path)[1].lower()
@@ -93,7 +93,7 @@ class ImageGet(ApiHandler):
 
 
 def _resolve_allowed_image_path(path: str) -> str:
-    """Resolve a requested image path and keep it inside Agent Zero's base dir."""
+    """Resolve a requested image path inside the file browser roots."""
 
     if runtime.is_development():
         candidate = Path(files.fix_dev_path(path))
@@ -103,11 +103,13 @@ def _resolve_allowed_image_path(path: str) -> str:
     if not candidate.is_absolute():
         candidate = Path(files.get_base_dir()) / candidate
 
-    base_dir = Path(files.get_base_dir()).resolve()
     resolved = candidate.resolve(strict=False)
 
+    from helpers.file_browser import FileBrowser
+
     try:
-        resolved.relative_to(base_dir)
+        if not FileBrowser()._inside_roots(resolved):
+            raise ValueError("Path is outside of allowed directory")
     except ValueError as exc:
         raise ValueError("Path is outside of allowed directory") from exc
 

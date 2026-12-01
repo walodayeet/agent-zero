@@ -15,6 +15,7 @@ from helpers.localization import Localization
 from initialize import initialize_agent
 
 from helpers.log import Log, LogItem
+from helpers.print_style import PrintStyle
 
 CHATS_FOLDER = "usr/chats"
 LOG_SIZE = 1000
@@ -55,6 +56,14 @@ def save_tmp_chat(context: AgentContext):
     if context.type == AgentContextType.BACKGROUND:
         return
 
+    # A turn holds the context object for its whole run. Deleting the chat mid-turn
+    # (or resetting it) unregisters the context and removes the folder, but the
+    # next streamed step still called this and re-created the folder: the chat
+    # appeared deleted, then came back. Anything no longer registered under its own
+    # id must never be written to disk again.
+    if AgentContext.get(context.id) is not context:
+        return
+
     path = _get_chat_file_path(context.id)
     data = _serialize_context(context)
     js = _safe_json_serialize(data, ensure_ascii=False)
@@ -70,6 +79,50 @@ def save_tmp_chats():
         if context.type == AgentContextType.BACKGROUND:
             continue
         save_tmp_chat(context)
+
+
+# Per-context async save ordering. Successive iterations may submit a persistent
+# save while an earlier worker write is still running; without a guard two
+# ``os.replace`` calls can land out of order and leave an older snapshot behind.
+_SAVE_LOCKS: dict[str, Any] = {}
+_SAVE_LOCKS_GUARD = threading.Lock()
+
+
+def _save_lock(ctxid: str) -> Any:
+    import asyncio
+
+    with _SAVE_LOCKS_GUARD:
+        lock = _SAVE_LOCKS.get(ctxid)
+        if lock is None:
+            lock = asyncio.Lock()
+            _SAVE_LOCKS[ctxid] = lock
+        return lock
+
+
+async def save_tmp_chat_async(context: AgentContext) -> None:
+    """Save one context off the event loop, serialized per context.
+
+    Serialization reads live context state, so it stays on the calling loop; only
+    the disk write and index update move to a worker thread. The per-context lock
+    keeps successive writes in submission order.
+    """
+    import asyncio
+
+    if context.type == AgentContextType.BACKGROUND:
+        return
+    async with _save_lock(context.id):
+        await asyncio.to_thread(save_tmp_chat, context)
+
+
+async def save_tmp_chats_async() -> None:
+    """Save every context, waiting for that context's in-flight write first."""
+    import asyncio
+
+    for context in AgentContext.all():
+        if context.type == AgentContextType.BACKGROUND:
+            continue
+        async with _save_lock(context.id):
+            await asyncio.to_thread(save_tmp_chat, context)
 
 
 def load_tmp_chats():
@@ -118,7 +171,9 @@ def _chat_meta_from_data(data: dict[str, Any]) -> dict[str, Any]:
     output_data = data.get("output_data") if isinstance(data.get("output_data"), dict) else {}
     return {
         "id": ctxid,
-        "name": data.get("name") or ctxid,
+        # Never fall back to the context id: it is a UUID and renders verbatim in
+        # the sidebar. An empty name lets chats-store.displayName() use "Chat #N".
+        "name": data.get("name") or "",
         "created_at": created,
         "no": 0,
         "log_guid": (log.get("guid") if isinstance(log, dict) else "") or "",
@@ -182,7 +237,11 @@ def _refresh_chat_index_locked() -> dict[str, Any]:
         cached = entries.get(ctxid) or {}
         signature = [stat.st_mtime_ns, stat.st_size]
         if cached.get("signature") == signature and isinstance(cached.get("meta"), dict):
-            continue
+            # Older builds wrote the context id as the name when chat.json had no
+            # name, so the sidebar rendered a raw UUID. Re-derive just those rows
+            # instead of requiring the user to touch every chat file again.
+            if str((cached["meta"] or {}).get("name") or "") != ctxid:
+                continue
         try:
             data = json.loads(files.read_file(chat_file))
             meta = _chat_meta_from_data(data)
@@ -223,7 +282,16 @@ def _cache_index_meta(ctxid: str, meta: dict[str, Any] | None) -> None:
     global _INDEX_META_CACHE
     with _INDEX_LOCK:
         if _INDEX_META_CACHE is None:
-            _INDEX_META_CACHE = {}
+            # Warm from the on-disk index: starting from `{}` and inserting one
+            # id made `indexed_chat_outputs()` report a single chat for the rest
+            # of the process, which silently emptied every consumer of the index
+            # (subagent child discovery, lazy hydration hints).
+            index = _read_chat_index()
+            _INDEX_META_CACHE = {
+                entry_id: dict(entry["meta"])
+                for entry_id, entry in (index.get("entries") or {}).items()
+                if isinstance(entry, dict) and isinstance(entry.get("meta"), dict)
+            }
         if meta is None:
             _INDEX_META_CACHE.pop(ctxid, None)
         else:
@@ -245,7 +313,9 @@ def _chat_meta_from_context(context: AgentContext) -> dict[str, Any]:
         profile = str(getattr(context.config, "profile", "") or "")
     return {
         "id": context.id,
-        "name": getattr(context, "name", None) or context.id,
+        # Never fall back to the context id: it is a UUID and renders verbatim in
+        # the sidebar. An empty name lets chats-store.displayName() use "Chat #N".
+        "name": getattr(context, "name", None) or "",
         "created_at": (
             Localization.get().serialize_datetime(getattr(context, "created_at", None))
             if getattr(context, "created_at", None)
@@ -276,13 +346,17 @@ def update_chat_index(context: AgentContext) -> None:
         return
     try:
         meta = _chat_meta_from_context(context)
+        signature = [stat.st_mtime_ns, stat.st_size]
         with _INDEX_LOCK:
             index = _read_chat_index()
             entries = index.setdefault("entries", {})
-            entries[context.id] = {
-                "signature": [stat.st_mtime_ns, stat.st_size],
-                "meta": meta,
-            }
+            existing = entries.get(context.id) or {}
+            # Hydration calls this on every open; rewriting the whole index (plus
+            # fsync) when nothing changed is pure latency on the load path.
+            if existing.get("signature") == signature and existing.get("meta") == meta:
+                _cache_index_meta(context.id, meta)
+                return
+            entries[context.id] = {"signature": signature, "meta": meta}
             _write_chat_index({"version": 1, "entries": entries})
             _cache_index_meta(context.id, meta)
     except Exception:
@@ -321,7 +395,14 @@ def load_chat(ctxid: str) -> AgentContext | None:
             data = json.loads(files.read_file(path))
         except Exception:
             return None
-        context = _deserialize_context(data)
+        try:
+            context = _deserialize_context(data)
+        except Exception as exc:
+            # load_all_chats catches this per chat, but load_chat is called bare
+            # from the API/plugin paths: an unmigrated chat.json used to surface
+            # as an unopenable chat (500) instead of a clean "not found".
+            PrintStyle.error(f"Failed to load chat {ctxid}: {exc}")
+            return None
         if turn_journal.incomplete(ctxid):
             context.data["turn_journal_incomplete"] = True
             if str(settings.get_settings().get("turn_journal_resume") or "report") == "report":
@@ -447,6 +528,8 @@ def remove_chat(ctxid):
     path = get_chat_folder_path(ctxid)
     files.delete_dir(path)
     remove_chat_index_entry(ctxid)
+    with _SAVE_LOCKS_GUARD:
+        _SAVE_LOCKS.pop(ctxid, None)
 
 
 def remove_msg_files(ctxid):
@@ -516,23 +599,53 @@ def _serialize_agent(agent: Agent):
 def _serialize_log(log: Log):
     # Guard against concurrent log mutations while serializing.
     with log._lock:
-        logs = [item.output() for item in log.logs[-LOG_SIZE:]]  # serialize LogItem objects
+        kept = list(log.logs[-LOG_SIZE:])
+        logs = [item.output() for item in kept]
+        # Write-side guard only: a `finished: false` row with successors cannot be
+        # live. The read side does the authoritative heal, keyed on the turn
+        # journal, because a mid-turn kill leaves the stranded row LAST.
+        for index, row in enumerate(logs[:-1]):
+            kvps = row.get("kvps")
+            if isinstance(kvps, dict) and kvps.get("finished") is False:
+                kvps = dict(kvps)
+                kvps["finished"] = True
+                row["kvps"] = kvps
         guid = log.guid
         progress = log.progress
         progress_no = log.progress_no
+        # `_deserialize_log` reads this back; without it a revived chat always
+        # looked idle even when it was mid-turn.
+        progress_active = log.progress_active
+        # The client keeps `log_version` = len(updates). Restoring the item list
+        # with a fresh `[0..N-1]` update space while keeping the guid left every
+        # open tab on a stale cursor: its deltas came back empty and the answer
+        # needed a reload. Persist the cursor space, shifted into the kept window.
+        base_no = kept[0].no if kept else 0
+        updates = [int(cursor) - base_no for cursor in log.updates if cursor >= base_no]
     return {
         "guid": guid,
         "logs": logs,
+        "updates": updates,
         "progress": progress,
         "progress_no": progress_no,
+        "progress_active": progress_active,
     }
 
 
 def _deserialize_context(data):
+    if not isinstance(data, dict):
+        data = {}
     profile = data.get("agent_profile")
     override_settings = {"agent_profile": profile} if profile else None
     config = initialize_agent(override_settings=override_settings)
-    log = _deserialize_log(data.get("log", None))
+    log = _deserialize_log(data.get("log", None), str(data.get("id") or ""))
+
+    context_data = data.get("data")
+    context_output = data.get("output_data")
+    try:
+        context_type = AgentContextType(data.get("type", AgentContextType.USER.value))
+    except (ValueError, TypeError):
+        context_type = AgentContextType.USER
 
     context = AgentContext(
         config=config,
@@ -541,20 +654,20 @@ def _deserialize_context(data):
         created_at=(
             _parse_persisted_datetime(data.get("created_at"))
         ),
-        type=AgentContextType(data.get("type", AgentContextType.USER.value)),
+        type=context_type,
         last_message=(
             _parse_persisted_datetime(data.get("last_message"))
         ),
         log=log,
         paused=False,
-        data=data.get("data", {}),
-        output_data=data.get("output_data", {}),
+        data=context_data if isinstance(context_data, dict) else {},
+        output_data=context_output if isinstance(context_output, dict) else {},
         # agent0=agent0,
         # streaming_agent=straming_agent,
     )
 
     agents = data.get("agents", [])
-    agent0 = _deserialize_agents(agents, config, context)
+    agent0 = _deserialize_agents(agents if isinstance(agents, list) else [], config, context)
     streaming_agent = agent0
     while streaming_agent and streaming_agent.number != data.get("streaming_agent", 0):
         streaming_agent = streaming_agent.data.get(Agent.DATA_NAME_SUBORDINATE, None)
@@ -584,8 +697,14 @@ def _deserialize_agents(
     zero: Agent | None = None
 
     for ag in agents:
+        if not isinstance(ag, dict):
+            continue
+        try:
+            number = int(ag.get("number", 0) or 0)
+        except (TypeError, ValueError):
+            number = 0
         current = Agent(
-            number=ag["number"],
+            number=number,
             config=_deserialize_agent_config(ag, config),
             context=context,
         )
@@ -617,32 +736,111 @@ def _deserialize_agents(
 #     return result
 
 
-def _deserialize_log(data: dict[str, Any]) -> "Log":
+def _deserialize_log(data: dict[str, Any], context_id: str = "") -> "Log":
+    if not isinstance(data, dict):
+        data = {}
     log = Log()
     log.guid = data.get("guid", str(uuid.uuid4()))
     log.set_initial_progress()
+    # Restore the persisted progress cursor. `progress_no` decides whether a later
+    # item may overwrite the progress text (`Log._update_item` compares
+    # `item.no >= self.progress_no`), and it was serialized but never read back —
+    # `set_initial_progress()` resets it to 0, so the first item of a revived chat
+    # always clobbered the restored progress.
+    saved_progress = data.get("progress")
+    if isinstance(saved_progress, str) and saved_progress:
+        saved_no = data.get("progress_no")
+        log.progress = saved_progress
+        log.progress_active = bool(data.get("progress_active", False))
+        pending_progress_no = saved_no if isinstance(saved_no, int) else 0
+    else:
+        pending_progress_no = None
 
     # Deserialize the list of LogItem objects
     i = 0
     for item_data in data.get("logs", []):
+        if not isinstance(item_data, dict):
+            continue
         agentno = item_data.get("agentno")
         if agentno is None:
             agentno = item_data.get("agent_number", 0)
+        raw_kvps = item_data.get("kvps")
         log.logs.append(
             LogItem(
                 log=log,  # restore the log reference
                 no=i,  # item_data["no"],
-                type=item_data["type"],
+                type=item_data.get("type", "agent"),
                 heading=item_data.get("heading", ""),
                 content=item_data.get("content", ""),
-                kvps=OrderedDict(item_data["kvps"]) if item_data["kvps"] else None,
+                kvps=OrderedDict(raw_kvps) if isinstance(raw_kvps, dict) and raw_kvps else None,
                 timestamp=item_data.get("timestamp", 0.0),
                 agentno=agentno,
                 id=item_data.get("id"),
             )
         )
-        log.updates.append(i)
         i += 1
+
+    # Heal a file written mid-turn. A `finished: false` row is a dead stream
+    # unless the turn is STILL running, and position cannot tell us that: a chat
+    # saved while the daemon was killed has the stranded row as its LAST item, so
+    # slicing `[:-1]` misses the common case. The turn journal is the authority --
+    # `incomplete()` is True when the last recorded event is not `turn_end` /
+    # `turn_resumed`.
+    # A `finished: false` row is a corpse unless the turn is genuinely still
+    # running. Two independent rules:
+    #   1. position -- a row with successors can never be live;
+    #   2. the journal -- `incomplete()` is True when the last event is not
+    #      `turn_end` / `turn_resumed`, i.e. the turn was killed, so even a
+    #      trailing row is dead. A hydrated chat cannot itself be mid-turn.
+    # Without rule 2 the common kill-mid-turn file (stranded row LAST) hangs the
+    # answer pane forever on a live stream that will never receive chunks.
+    try:
+        killed = turn_journal.incomplete(context_id) if context_id else True
+    except Exception:
+        killed = True
+    healed = 0
+    last_index = len(log.logs) - 1
+    for index, item in enumerate(log.logs):
+        kvps = item.kvps
+        if not isinstance(kvps, dict) or kvps.get("finished") is not False:
+            continue
+        if index != last_index or killed:
+            kvps["finished"] = True
+            healed += 1
+    if healed:
+        PrintStyle.debug(
+            f"healed {healed} stranded streaming row(s) in chat {context_id or '?'}"
+        )
+
+    # Restore the update cursor space so a connected client's `log_version`
+    # keeps meaning the same thing across a daemon restart. Legacy files have no
+    # `updates`: their space cannot be reconstructed, so mint a new guid and let
+    # the client's guid-reset resync fire instead of leaving it on stale cursors.
+    saved_updates = data.get("updates")
+    if isinstance(saved_updates, list) and saved_updates:
+        restored: list[int] = []
+        for cursor in saved_updates:
+            if isinstance(cursor, int) and 0 <= cursor < len(log.logs):
+                restored.append(cursor)
+        if restored:
+            log.updates = restored
+        else:
+            log.updates = list(range(len(log.logs)))
+            log.guid = str(uuid.uuid4())
+    else:
+        log.updates = list(range(len(log.logs)))
+        log.guid = str(uuid.uuid4())
+    # Items were created with the pre-mint guid; a stale guid on them would make
+    # `LogItem.update()` a silent no-op after a legacy load.
+    for item in log.logs:
+        item.guid = log.guid
+
+    # Clamp AFTER the items exist: `_serialize_log` keeps only the last LOG_SIZE
+    # items and their `no` values are renumbered from 0 here, so a cursor from the
+    # full log can sit past the end (real file: progress_no 1002 vs 1000 items) and
+    # could never be cleared again. Clamping before the loop saw len()==0.
+    if pending_progress_no is not None:
+        log.progress_no = max(0, min(pending_progress_no, len(log.logs)))
 
     return log
 

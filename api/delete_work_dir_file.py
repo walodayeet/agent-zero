@@ -9,7 +9,9 @@ from api import get_work_dir_files
 class DeleteWorkDirFile(ApiHandler):
     async def process(self, input: Input, request: Request) -> Output:
         try:
-            file_path = input.get("path", "")
+            file_path = str(input.get("path", "") or "").strip()
+            if not file_path or file_path == "/":
+                return {"error": "Path is required"}
             if not file_path.startswith("/"):
                 file_path = f"/{file_path}"
 

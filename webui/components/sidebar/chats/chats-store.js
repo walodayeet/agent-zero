@@ -11,7 +11,7 @@ import {
 } from "/index.js";
 import { store as notificationStore } from "/components/notifications/notification-store.js";
 import { store as sidebarStore } from "/components/sidebar/sidebar-store.js";
-import { store as tasksStore } from "/components/sidebar/tasks/tasks-store.js";
+import { store as tasksStore } from "/plugins/_scheduler/webui/sidebar/tasks-store.js";
 import { store as syncStore } from "/components/sync/sync-store.js";
 import { store as chatInputStore } from "/components/chat/input/input-store.js";
 
@@ -24,6 +24,18 @@ const model = {
   expandedParents: {},
   deletedContextIds: {},
 
+  // Mixed-offset ISO timestamps: compare parsed instants, never raw text.
+  // (A plain subtraction is a silent no-op on ISO strings.)
+  compareNewestFirst(left, right) {
+    const key = (row) => {
+      const value = row?.created_at;
+      if (typeof value === "number") return value;
+      const parsed = Date.parse(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    return key(right) - key(left);
+  },
+
   // for convenience
   getSelectedChatId() {
     return this.selected;
@@ -33,7 +45,83 @@ const model = {
     return this.selectedContext;
   },
 
+  // Expand/collapse intent survives reloads and restarts: the persisted map is
+  // the single source of truth and the chevron is the only writer. Auto-expansion
+  // is intentionally absent, so nothing can reopen a list the user closed.
+  readExpandedStorage() {
+    if (typeof localStorage === "undefined") return {};
+    const read = (key) => {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? parsed
+          : null;
+      } catch {
+        return null;
+      }
+    };
+    const current = read("a0:chat-tree-expanded:v3");
+    if (current) {
+      const map = {};
+      for (const [id, value] of Object.entries(current)) {
+        if (id) map[id] = value === true;
+      }
+      return map;
+    }
+    // Older revisions recorded plugin/selection auto-expansion as `true`, which is
+    // why every subagent list came back open. Only an explicit `false` records a
+    // user decision, so that is all the migration carries over.
+    const map = {};
+    for (const legacyKey of ["a0:chat-tree-expanded:v2", "a0:chat-tree-expanded"]) {
+      const legacy = read(legacyKey);
+      if (!legacy) continue;
+      for (const [id, value] of Object.entries(legacy)) {
+        if (id && value === false) map[id] = false;
+      }
+      // v2 is authoritative when present; otherwise fall through to v1.
+      break;
+    }
+    return map;
+  },
+
+  saveExpandedStorage() {
+    if (typeof localStorage === "undefined") return;
+    const map = {};
+    for (const [id, value] of Object.entries(this.expandedParents || {})) {
+      if (id) map[id] = value === true;
+    }
+    try {
+      localStorage.setItem("a0:chat-tree-expanded:v3", JSON.stringify(map));
+    } catch {
+      // Storage disabled or full: expansion still works for this session.
+    }
+  },
+
+  // Relative ages ("12s", "5m") are computed from `Date.now()`, which Alpine
+  // cannot observe: an `x-text="ageText(context)"` binding was evaluated once and
+  // then froze until the row's own data changed. A coarse reactive tick makes the
+  // binding re-evaluate without rebuilding the row list.
+  _clockVersion: 0,
+  _clockTimer: null,
+  AGE_TICK_MS: 15000,
+
+  startAgeClock() {
+    if (this._clockTimer || typeof setInterval !== "function") return;
+    this._clockTimer = setInterval(() => {
+      this._clockVersion += 1;
+    }, this.AGE_TICK_MS);
+    this._clockTimer?.unref?.();
+  },
+
   init() {
+    this.startAgeClock();
+    this.expandedParents = this.readExpandedStorage();
+    this.logTreeEvent("init", "", {
+      persisted: Object.keys(this.expandedParents).length,
+      open: Object.values(this.expandedParents).filter((value) => value === true).length,
+    });
     this.loggedIn = Boolean(window.runtimeInfo && window.runtimeInfo.loggedIn);
 
     // URL parameter takes priority (e.g. ?ctxid=abc from "open in new window")
@@ -56,12 +144,33 @@ const model = {
 
   // Update contexts from sync snapshots
   applyContexts(contextsList) {
+    const t0 = typeof performance !== "undefined" ? performance.now() : 0;
+    try {
+      return this._applyContexts(contextsList, t0);
+    } finally {
+      if (t0) {
+        const ms = Math.round(performance.now() - t0);
+        this._lastApplyMs = ms;
+        if (ms > 200) {
+          this.logTreeEvent("apply-slow", "", {
+            ms,
+            rows: (this.contexts || []).length,
+            open: Object.keys(this.expandedParents || {}).filter(
+              (key) => this.expandedParents[key] === true,
+            ).length,
+          });
+        }
+      }
+    }
+  },
+
+  _applyContexts(contextsList, t0) {
     const incomingContexts = Array.isArray(contextsList) ? contextsList : [];
 
     // Sort by created_at time (newer first)
     const nextContexts = incomingContexts
       .filter((context) => !this.deletedContextIds[context?.id])
-      .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+      .sort(this.compareNewestFirst);
     const contextsJson = JSON.stringify(nextContexts);
     if (contextsJson !== this.contextsJson) {
       this.contextsJson = contextsJson;
@@ -90,18 +199,9 @@ const model = {
       const updated = this.contexts.find((ctx) => ctx.id === selectedId);
       if (updated) {
         if (this.selectedContext !== updated) this.selectedContext = updated;
-        this.expandAncestors(updated);
-        if (
-          this.hasChildren(selectedId) &&
-          this.expandedParents[selectedId] === undefined
-        ) {
-          this.expandedParents = {
-            ...this.expandedParents,
-            [selectedId]: true,
-          };
-        }
       }
     }
+
   },
 
   topLevelContexts() {
@@ -122,26 +222,63 @@ const model = {
     return this.contexts.some((context) => context.parent_context_id === parentId);
   },
 
-  expandAncestors(context) {
-    const seen = new Set();
-    while (context?.parent_context_id && !seen.has(context.parent_context_id)) {
-      const parentId = context.parent_context_id;
-      seen.add(parentId);
-      if (!this.expandedParents[parentId]) this.expandedParents[parentId] = true;
-      context = this.contexts.find((row) => row.id === parentId);
-    }
-  },
-
   isExpanded(parentId) {
     return Boolean(this.expandedParents?.[parentId]);
   },
 
   toggleChildren(parentId) {
     if (!parentId || !this.hasChildren(parentId)) return;
+    const next = !this.expandedParents?.[parentId];
     this.expandedParents = {
       ...this.expandedParents,
-      [parentId]: !this.expandedParents?.[parentId],
+      [parentId]: next,
     };
+    this.saveExpandedStorage();
+    this.logTreeEvent("toggle", parentId, { expanded: next });
+  },
+
+  /**
+   * Append one decision to usr/logs/ui-debug.log (server-gated by
+   * A0_UI_DEBUG_LOG). Fire and forget: the tree must never wait on a debug write.
+   */
+  logTreeEvent(action, parentId, detail = {}) {
+    try {
+      const payload = {
+        events: [
+          {
+            ts: Date.now(),
+            source: "chats-store",
+            action,
+            id: parentId || "",
+            detail: JSON.stringify(detail).slice(0, 300),
+            expanded: Object.keys(this.expandedParents || {}).filter(
+              (key) => this.expandedParents[key] === true,
+            ).length,
+            count: (this.contexts || []).length,
+          },
+        ],
+      };
+      void sendJsonData("/api/ui_debug_log", payload).catch(() => {});
+    } catch (_error) {
+      // Debug logging must never break the sidebar.
+    }
+  },
+
+  /** Compact age of the chat's last activity: 12s / 5m / 3h / 8d. */
+  ageText(context) {
+    // Read the tick so the binding stays reactive (see `startAgeClock`).
+    void this._clockVersion;
+    const raw = context?.last_message || context?.created_at;
+    if (!raw) return "";
+    const stamp = typeof raw === "number" ? raw : Date.parse(raw);
+    if (!Number.isFinite(stamp)) return "";
+    const seconds = Math.max(0, Math.floor((Date.now() - stamp) / 1000));
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes}m`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h`;
+    return `${Math.floor(hours / 24)}d`;
   },
 
   displayName(context) {
@@ -216,7 +353,7 @@ const model = {
       // user selected while the request was pending.
       if (removedContext && !this.contexts.some((context) => context.id === id)) {
         this.contexts = [...this.contexts, removedContext].sort(
-          (a, b) => (b.created_at || 0) - (a.created_at || 0),
+          this.compareNewestFirst,
         );
       }
 
@@ -400,7 +537,6 @@ const model = {
     this.selectedContext = this.contexts.find((ctx) => ctx.id === this.selected);
     // if not found in contexts, try to find in tasks < not nice, will need refactor later
     if(!this.selectedContext) this.selectedContext = tasksStore.tasks.find((ctx) => ctx.id === this.selected);
-    this.expandAncestors(this.selectedContext);
     if (this.selected) {
       sessionStorage.setItem("lastSelectedChat", this.selected);
     } else {

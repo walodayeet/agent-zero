@@ -65,6 +65,34 @@ def _clear_runtime_caches():
     modules.purge_namespace("usr.plugins")
 
 
+@pytest.fixture(autouse=True)
+def _reset_runtime_caches():
+    """Purge scoped to this module: restore the `usr.plugins` module graph.
+
+    Leaving fresh copies in `sys.modules` after the test made every later module
+    that imported plugin helpers at collection time hold stale objects, which is
+    what broke the a0_lcm suite only in full runs.
+    """
+    import sys
+
+    saved = {
+        name: module
+        for name, module in list(sys.modules.items())
+        if name.startswith("usr.plugins")
+    }
+    _clear_runtime_caches()
+    try:
+        yield
+    finally:
+        for name in [n for n in list(sys.modules) if n.startswith("usr.plugins")]:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
+        from helpers import cache
+
+        cache.clear("*(extensions)*")
+        cache.clear("*(plugins)*")
+
+
 def _prepare_a0_tree(monkeypatch, tmp_path: Path):
     from helpers import files, plugins
 

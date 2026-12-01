@@ -7,7 +7,8 @@ class MessageQueueSend(ApiHandler):
     """Send queued message(s) immediately."""
 
     async def process(self, input: dict, request: Request) -> dict | Response:
-        context = AgentContext.get(input.get("context", ""))
+        ctxid = input.get("context", "")
+        context = AgentContext.use(ctxid) if ctxid else None
         if not context:
             return Response("Context not found", status=404)
 

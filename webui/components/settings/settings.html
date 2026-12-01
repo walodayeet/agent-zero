@@ -144,6 +144,22 @@
           <div class="settings-tab-panel" data-settings-tab="skills" x-show="$store.settings.activeTab === 'skills'">
             <x-component path="settings/skills/skills-settings.html"></x-component>
           </div>
+
+          <!-- Plugin-contributed settings panels -->
+          <template x-for="item in $store.settings.pluginTabs" :key="item.id">
+            <div class="settings-tab-panel"
+                 :data-settings-tab="item.id"
+                 x-show="$store.settings.activeTab === item.id"
+                 role="tabpanel"
+                 :id="`settings-panel-${item.id}`"
+                 :aria-label="item.label">
+              <template x-if="item.componentPath && $store.settings.isPanelMounted(item.id)">
+                <div class="settings-plugin-panel-host" :id="`section-${item.id}`"
+                     x-html="$store.settings.getCategoryComponentHtml(item)"></div>
+              </template>
+            </div>
+          </template>
+          <x-extension id="settings-panels"></x-extension>
         </main>
       </div>
 
@@ -202,5 +218,13 @@
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+.settings-plugin-panel-host,
+.settings-plugin-panel-host > x-component {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
 }
 </style>

@@ -97,6 +97,57 @@
       justify-content: flex-start;
     }
 
+    /* Drag and drop: reorder siblings, drop in the middle to nest a chat
+       under another (it becomes that chat's subagent child), drop on the
+       "Move to top level" strip to pull it back out. */
+    .chat-container.a0-drag-source {
+      opacity: .45;
+    }
+
+    .chat-container.a0-drop-before {
+      box-shadow: inset 0 2px 0 var(--color-primary, #4c9aff);
+    }
+
+    .chat-container.a0-drop-after {
+      box-shadow: inset 0 -2px 0 var(--color-primary, #4c9aff);
+    }
+
+    .chat-container.a0-drop-inside {
+      outline: 1px dashed var(--color-primary, #4c9aff);
+      outline-offset: -1px;
+      background-color: color-mix(in srgb, var(--color-primary, #4c9aff) 12%, transparent);
+    }
+
+    /* The element itself is rendered by a0_chat_actions/sidebar-chats-list-end so
+       every sidebar layout gets it; styles stay with the sidebar. */
+    .chat-age {
+      flex: none;
+      margin-left: auto;
+      margin-right: var(--spacing-xs);
+      font-size: 0.72em;
+      opacity: .55;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .a0-chat-drop-root {
+      display: flex;
+      align-items: center;
+      gap: var(--spacing-xs);
+      margin: var(--spacing-xs) var(--spacing-xs) 0;
+      padding: var(--spacing-xs) var(--spacing-sm);
+      border: 1px dashed var(--color-border);
+      border-radius: 4px;
+      color: var(--color-text-muted, var(--color-text));
+      font-size: 0.85em;
+      opacity: .9;
+    }
+
+    .a0-chat-drop-root.is-over {
+      border-color: var(--color-primary, #4c9aff);
+      background-color: color-mix(in srgb, var(--color-primary, #4c9aff) 12%, transparent);
+    }
+
     .chat-child-list {
       list-style: none;
       padding: 0 0 0 calc(var(--spacing-md) + var(--spacing-xs));

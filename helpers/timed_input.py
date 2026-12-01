@@ -6,5 +6,5 @@ def timeout_input(prompt, timeout=10):
         if sys.platform != "win32": import readline
         user_input = inputimeout(prompt=prompt, timeout=timeout)
         return user_input
-    except TimeoutOccurred:
+    except (TimeoutOccurred, EOFError):
         return ""

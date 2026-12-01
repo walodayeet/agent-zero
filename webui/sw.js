@@ -26,6 +26,31 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("message", (event) => {
+  if (event.data?.type === "get-ui-bundle-version") {
+    const replyPort = event.ports?.[0];
+    const respond = (version) =>
+      replyPort?.postMessage({ ok: true, version: version || "" });
+    const usable = () => activeBundleEntries.size > 0;
+    // A version only counts when the worker can actually answer module fetches
+    // from it. After eviction (or a worker restart before restore) reporting the
+    // version would make the splash skip priming and fall back to slow network
+    // fetches; report "" instead so it re-primes once.
+    if (usable() && activeAssetVersion) {
+      respond(activeAssetVersion);
+      return;
+    }
+    event.waitUntil(
+      (async () => {
+        try {
+          await restorePersistedBundle();
+        } catch (_error) {
+          // fall through: no usable map
+        }
+        respond(usable() ? activeAssetVersion : "");
+      })(),
+    );
+    return;
+  }
   if (event.data?.type !== "preload-ui-bundle") return;
   const bundle = event.data.bundle;
   const replyPort = event.ports?.[0];

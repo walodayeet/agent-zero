@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/pause."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 from helpers.api import Request, Response
 import plugins._a0_connector.api.v1.base as connector_base
@@ -10,7 +11,7 @@ class Pause(connector_base.ProtectedConnectorApiHandler):
     async def process(self, input: dict, request: Request) -> dict | Response:
         from agent import AgentContext
 
-        context_id = str(input.get("context_id", "")).strip()
+        context_id = connector_context.extract_context_id(input)
         raw_paused = input.get("paused", True)
         if isinstance(raw_paused, str):
             paused = raw_paused.strip().lower() not in {"", "0", "false", "no", "off"}
@@ -24,7 +25,7 @@ class Pause(connector_base.ProtectedConnectorApiHandler):
                 mimetype="application/json",
             )
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return Response(
                 response='{"error": "Context not found"}',

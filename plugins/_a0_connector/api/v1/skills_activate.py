@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/skills_activate."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 import json
 from typing import Any
@@ -22,11 +23,11 @@ class SkillsActivate(connector_base.ProtectedConnectorApiHandler):
         from helpers import skills
         from helpers.persist_chat import save_tmp_chat
 
-        context_id = str(input.get("context_id", "") or "").strip()
+        context_id = connector_context.extract_context_id(input)
         if not context_id:
             return _json_error("context_id is required", 400)
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return _json_error("Context not found", 404)
 

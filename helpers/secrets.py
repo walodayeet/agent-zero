@@ -1,10 +1,8 @@
 import re
 import threading
-import time
-import os
 from io import StringIO
 from dataclasses import dataclass
-from typing import Dict, Optional, List, Literal, Set, Callable, Tuple, TYPE_CHECKING
+from typing import Dict, Iterator, Optional, List, Literal, Set, Callable, Tuple, TYPE_CHECKING
 from dotenv.parser import parse_stream
 from helpers.errors import RepairableException
 from helpers import dotenv, files
@@ -31,6 +29,51 @@ def alias_for_key(key: str, placeholder: str = "§§secret({key})") -> str:
     return placeholder.format(key=key)
 
 
+def _is_api_key(key: str) -> bool:
+    key = key.upper()
+    return key.startswith("API_KEY_") or key.endswith(("_API_KEY", "_API_TOKEN"))
+
+
+# Provider-shaped API keys. Masking used to be entirely store-driven, so a key
+# that lived anywhere else (a plugin's config.json, an env var, a value pasted
+# into a prompt) was written verbatim into the turn journal and chat.json -- both
+# of which are exported and shared. Measured: a live `sk-...` DeepSeek key from
+# `usr/plugins/a0_websearch/config.json` reached two journal events and ten
+# chat.json fields this way.
+_PROVIDER_KEY = re.compile(
+    r"(?<![A-Za-z0-9_])("
+    r"sk-[A-Za-z0-9_\-]{16,}"          # OpenAI / DeepSeek / Anthropic style
+    r"|ghp_[A-Za-z0-9]{20,}"            # GitHub PAT
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9\-]{10,}"   # Slack
+    r"|AKIA[0-9A-Z]{16}"                # AWS access key id
+    r"|AIza[0-9A-Za-z_\-]{30,}"         # Google API key
+    r"|hvs\.[A-Za-z0-9_\-]{16,}"        # Vault service token
+    r")(?![A-Za-z0-9_])"
+)
+
+
+def _mask_provider_keys(text: str) -> str:
+    """Redact provider-shaped keys that are not in the secrets store."""
+    try:
+        return _PROVIDER_KEY.sub(lambda m: f"§§secret({m.group(1)[:4]}…)§§", text)
+    except Exception:
+        return text
+
+
+def _masking_values(key_to_value: Dict[str, str]) -> Iterator[Tuple[str, str]]:
+    for key, value in key_to_value.items():
+        if not isinstance(value, str) or not value:
+            continue
+        yield key, value
+        # Providers select individual keys from these lists; substitution keeps the full value.
+        if _is_api_key(key) and "," in value:
+            for member in value.split(","):
+                member = member.strip()
+                if member:
+                    yield key, member
+
+
 @dataclass
 class EnvLine:
     raw: str
@@ -38,8 +81,48 @@ class EnvLine:
     key: Optional[str] = None
     value: Optional[str] = None
     inline_comment: Optional[str] = (
-        None  # preserves trailing inline comment including leading spaces and '#'
+        None  # preserves trailing inline comment starting with '#'
     )
+
+
+def _nomask_keys() -> set[str]:
+    import os as _os
+
+    raw = _os.environ.get("A0_SECRETS_NOMASK", "") or ""
+    return {part.strip().upper() for part in raw.split(",") if part.strip()}
+
+
+def _current_username() -> str:
+    try:
+        import getpass
+
+        return (getpass.getuser() or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def should_mask(key: str, value: str, *, nomask: set[str] | None = None, username: str | None = None) -> bool:
+    """Whether a stored value is worth masking in output.
+
+    The OS username is not a secret, yet registering it (e.g. HERMES_VPS_USER)
+    replaces every path and shell prompt with ``§§secret(...)`` — huge output bloat
+    that also confuses the model. Same opt-out for keys listed in
+    ``A0_SECRETS_NOMASK`` (comma separated).
+
+    ``nomask``/``username`` are hoistable invariants: a caller masking one line
+    against N stored secrets would otherwise re-read the environment and call
+    ``getpass.getuser()`` N times (measured 1.26 ms per logged line with 40
+    secrets, and every state push logs one).
+    """
+    text = str(value or "")
+    if not text.strip():
+        return False
+    if str(key or "").strip().upper() in (nomask if nomask is not None else _nomask_keys()):
+        return False
+    lowered = text.strip().lower()
+    if lowered == (username if username is not None else _current_username()):
+        return False
+    return True
 
 
 class StreamingSecretsFilter:
@@ -47,22 +130,26 @@ class StreamingSecretsFilter:
 
     - Replaces full secret values with placeholders §§secret(KEY) when detected.
     - Holds the longest suffix of the current buffer that matches any secret prefix
-      (with minimum trigger length of 3) to avoid leaking partial secrets across chunks.
-    - On finalize(), any unresolved partial is masked with '***'.
+      to avoid leaking partial secrets across chunks.
+    - On finalize(), unresolved partials of at least min_trigger are masked with '***'.
     """
 
     def __init__(self, key_to_value: Dict[str, str], min_trigger: int = 3):
         self.min_trigger = max(1, int(min_trigger))
-        # Map value -> key for placeholder construction
+        # Map value -> key for placeholder construction. Non-maskable entries
+        # (username, A0_SECRETS_NOMASK) stay readable in streamed output, and
+        # comma-separated API-key pools contribute each member value too.
         self.value_to_key: Dict[str, str] = {
-            v: k for k, v in key_to_value.items() if isinstance(v, str) and v
+            value: key
+            for key, value in _masking_values(key_to_value)
+            if should_mask(key, value)
         }
         # Only keep non-empty values
         self.secret_values: List[str] = [v for v in self.value_to_key.keys() if v]
         # Precompute all prefixes for quick suffix matching
         self.prefixes: Set[str] = set()
         for v in self.secret_values:
-            for i in range(self.min_trigger, len(v) + 1):
+            for i in range(1, len(v) + 1):
                 self.prefixes.add(v[:i])
         self.max_len: int = max((len(v) for v in self.secret_values), default=0)
 
@@ -82,9 +169,9 @@ class StreamingSecretsFilter:
 
     def _longest_suffix_prefix(self, text: str) -> int:
         """Return length of longest suffix of text that is a known secret prefix.
-        Returns 0 if none found (or only shorter than min_trigger)."""
+        Returns 0 if none found."""
         max_check = min(len(text), self.max_len)
-        for length in range(max_check, self.min_trigger - 1, -1):
+        for length in range(max_check, 0, -1):
             suffix = text[-length:]
             if suffix in self.prefixes:
                 return length
@@ -119,7 +206,7 @@ class StreamingSecretsFilter:
             return ""
 
         hold_len = self._longest_suffix_prefix(self.pending)
-        if hold_len > 0:
+        if hold_len >= self.min_trigger:
             safe = self.pending[:-hold_len]
             # Mask unresolved partial
             result = safe + "***"
@@ -135,7 +222,6 @@ class SecretsManager:
 
     _instances: Dict[Tuple[str, ...], "SecretsManager"] = {}
     _secrets_cache: Optional[Dict[str, str]] = None
-    _last_raw_text: Optional[str] = None
 
     @classmethod
     def get_instance(cls, *secrets_files: str) -> "SecretsManager":
@@ -150,35 +236,39 @@ class SecretsManager:
         self._lock = threading.RLock()
         # instance-level list of secrets files
         self._files: Tuple[str, ...] = tuple(files) if files else (DEFAULT_SECRETS_FILE,)
-        self._raw_snapshots: Dict[str, str] = {}
         self._secrets_cache = None
-        self._last_raw_text = None
 
     def read_secrets_raw(self) -> str:
+        try:
+            from helpers import plugin_capabilities
+
+            plugin_capabilities.require("secrets.read", self._files[0] if self._files else "")
+        except Exception as exc:
+            from helpers import plugin_capabilities as _pc
+
+            if isinstance(exc, _pc.PluginCapabilityDenied):
+                raise
         """Read raw secrets file content from local filesystem (same system)."""
         parts: List[str] = []
-        self._raw_snapshots = {}
-
         for path in self._files:
             try:
                 content = files.read_file(path)
-            except Exception:
+            except FileNotFoundError:
                 content = ""
+            except Exception as e:
+                raise RepairableException(f"Failed to read secrets file: {path}") from e
 
-            self._raw_snapshots[path] = content
             if path == dotenv.get_dotenv_file_path():
                 content = "\n".join(
                     line.raw
                     for line in self.parse_env_lines(content)
                     if line.type != "pair"
-                    or (line.key or "").upper().startswith("API_KEY_")
+                    or _is_api_key(line.key or "")
                     or (line.key or "").upper() in _RUNTIME_CREDENTIAL_KEYS
                 )
             parts.append(content)
 
-        combined = "\n".join(parts)
-        self._last_raw_text = combined
-        return combined
+        return "\n".join(parts)
 
     def _write_secrets_raw(self, content: str):
         """Write raw secrets file content to local filesystem."""
@@ -190,6 +280,15 @@ class SecretsManager:
 
     def load_secrets(self) -> Dict[str, str]:
         """Load secrets from file, return key-value dict"""
+        try:
+            from helpers import plugin_capabilities
+
+            plugin_capabilities.require("secrets.read", self._files[0] if self._files else "")
+        except Exception as exc:
+            from helpers import plugin_capabilities as _pc
+
+            if isinstance(exc, _pc.PluginCapabilityDenied):
+                raise
         with self._lock:
             if self._secrets_cache is not None:
                 return self._secrets_cache
@@ -199,15 +298,20 @@ class SecretsManager:
                 self.parse_env_content(combined_raw) if combined_raw else {}
             )
 
-            # Only track the first file's raw text for single-file setups
-            if len(self._files) != 1:
-                self._last_raw_text = None
-
             self._secrets_cache = merged_secrets
             return merged_secrets
 
     def save_secrets(self, secrets_content: str):
         """Save secrets content to file and update cache"""
+        try:
+            from helpers import plugin_capabilities
+
+            plugin_capabilities.require("secrets.write", self._files[0] if self._files else "")
+        except Exception as exc:
+            from helpers import plugin_capabilities as _pc
+
+            if isinstance(exc, _pc.PluginCapabilityDenied):
+                raise
         if len(self._files) != 1:
             raise RuntimeError(
                 "Saving secrets is disabled when multiple files are configured"
@@ -217,6 +321,15 @@ class SecretsManager:
         self._invalidate_all_caches()
 
     def save_secrets_with_merge(self, submitted_content: str):
+        try:
+            from helpers import plugin_capabilities
+
+            plugin_capabilities.require("secrets.write", self._files[0] if self._files else "")
+        except Exception as exc:
+            from helpers import plugin_capabilities as _pc
+
+            if isinstance(exc, _pc.PluginCapabilityDenied):
+                raise
         """Merge submitted content with existing file preserving comments, order and supporting deletion.
         - Existing keys keep their value when submitted as MASK_VALUE (***).
         - Keys present in existing but omitted from submitted are deleted.
@@ -227,22 +340,15 @@ class SecretsManager:
                 "Merging secrets is disabled when multiple files are configured"
             )
         with self._lock:
-            # Prefer in-memory snapshot to avoid disk reads during save
-            primary_path = self._files[0]
-            if self._last_raw_text is not None:
-                existing_text = self._last_raw_text
-            else:
-                try:
-                    existing_text = files.read_file(primary_path)
-                    self._raw_snapshots[primary_path] = existing_text
-                except Exception as e:
-                    # If read fails and submitted contains masked values, abort to avoid losing values/comments
-                    if self.MASK_VALUE in submitted_content:
-                        raise RepairableException(
-                            "Saving secrets failed because existing secrets could not be read to preserve masked values and comments. Please retry."
-                        ) from e
-                    # No masked values, safe to treat as new file
-                    existing_text = ""
+            # Resolve masks against current values, including rotations since the editor opened.
+            try:
+                existing_text = files.read_file(self._files[0])
+            except FileNotFoundError:
+                existing_text = ""
+            except Exception as e:
+                raise RepairableException(
+                    "Saving secrets failed because existing secrets could not be read. Please retry."
+                ) from e
             merged_lines = self._merge_env(existing_text, submitted_content)
             merged_text = self._serialize_env_lines(merged_lines)
             self._write_secrets_raw(merged_text)
@@ -254,24 +360,40 @@ class SecretsManager:
         return list(secrets.keys())
 
     def get_secrets_for_prompt(self) -> str:
-        """Get formatted string of secret keys for system prompt"""
+        """Get non-empty secret aliases from their effective last definitions."""
         content = self.read_secrets_raw()
         if not content:
             return ""
 
-        env_lines = self.parse_env_lines(content)
+        seen: Set[str] = set()
+        env_lines: List[EnvLine] = []
+        for line in reversed(self.parse_env_lines(content)):
+            if line.type == "pair" and line.key is not None:
+                key = line.key.upper()
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not line.value:
+                    continue
+            env_lines.append(line)
+
+        if not any(line.type == "pair" for line in env_lines):
+            return ""
+        env_lines.reverse()
         return self._serialize_env_lines(
             env_lines,
             with_values=False,
             with_comments=True,
             with_blank=True,
-            with_other=True,
+            with_other=False,
             key_formatter=alias_for_key,
         )
 
     def create_streaming_filter(self) -> "StreamingSecretsFilter":
         """Create a streaming-aware secrets filter snapshotting current secret values."""
-        return StreamingSecretsFilter(self.load_secrets())
+        return StreamingSecretsFilter(
+            {k: v for k, v in self.load_secrets().items() if should_mask(k, v)}
+        )
 
     def replace_placeholders(self, text: str) -> str:
         """Replace secret placeholders with actual values"""
@@ -318,16 +440,29 @@ class SecretsManager:
             return text
 
         secrets = self.load_secrets()
+        if not secrets:
+            return _mask_provider_keys(text)
+
         result = text
+        # Hoist per-line invariants out of the per-secret loop. `should_mask` used
+        # to re-read A0_SECRETS_NOMASK and call getpass.getuser() once per secret
+        # per line; with 40 secrets that cost ~1.1 ms per logged line, and every
+        # state push logs a line.
+        nomask = _nomask_keys()
+        username = _current_username()
 
         # Sort by length (longest first) to avoid partial replacements
         for key, value in sorted(
-            secrets.items(), key=lambda x: len(x[1]), reverse=True
+            _masking_values(secrets), key=lambda x: len(x[1]), reverse=True
         ):
-            if value and len(value.strip()) >= min_length:
+            if (
+                value
+                and len(value.strip()) >= min_length
+                and should_mask(key, value, nomask=nomask, username=username)
+            ):
                 result = result.replace(value, alias_for_key(key, placeholder))
 
-        return result
+        return _mask_provider_keys(result)
 
     def get_masked_secrets(self) -> str:
         """Get content with values masked for frontend display (preserves comments and unrecognized lines)"""
@@ -335,15 +470,13 @@ class SecretsManager:
         if not content:
             return ""
 
-        # Parse content for known keys using python-dotenv
-        secrets_map = self.parse_env_content(content)
         env_lines = self.parse_env_lines(content)
 
-        # Replace values with mask for keys present
+        # Mask each populated line, including values shadowed by later empty entries.
         for ln in env_lines:
             if ln.type == "pair" and ln.key is not None:
                 ln.key = ln.key.upper()
-                if ln.key in secrets_map and secrets_map[ln.key] != "":
+                if ln.value:
                     ln.value = self.MASK_VALUE
 
         return self._serialize_env_lines(env_lines)
@@ -364,8 +497,6 @@ class SecretsManager:
         """Clear the secrets cache"""
         with self._lock:
             self._secrets_cache = None
-            self._raw_snapshots = {}
-            self._last_raw_text = None
 
     @classmethod
     def _invalidate_all_caches(cls):
@@ -375,45 +506,22 @@ class SecretsManager:
     # ---------------- Internal helpers for parsing/merging ----------------
 
     def parse_env_lines(self, content: str) -> List[EnvLine]:
-        """Parse env file into EnvLine objects using python-dotenv, preserving comments and order.
-        We reconstruct key_part and inline_comment based on the original string.
-        """
+        """Parse env file using python-dotenv, preserving comments and order."""
         lines: List[EnvLine] = []
         for binding in parse_stream(StringIO(content)):
             orig = getattr(binding, "original", None)
             raw = getattr(orig, "string", "") if orig is not None else ""
             if binding.key and not binding.error:
-                # Determine key_part and inline_comment from original line
                 line_text = raw.rstrip("\n")
-                # Fallback to composed key_part if original not available
-                if "=" in line_text:
-                    left, right = line_text.split("=", 1)
-                else:
-                    right = ""
-                # Try to extract inline comment by scanning right side to comment start, respecting quotes
-                in_single = False
-                in_double = False
-                esc = False
-                comment_index = None
-                for i, ch in enumerate(right):
-                    if esc:
-                        esc = False
-                        continue
-                    if ch == "\\":
-                        esc = True
-                        continue
-                    if ch == "'" and not in_double:
-                        in_single = not in_single
-                        continue
-                    if ch == '"' and not in_single:
-                        in_double = not in_double
-                        continue
-                    if ch == "#" and not in_single and not in_double:
-                        comment_index = i
-                        break
                 inline_comment = None
-                if comment_index is not None:
-                    inline_comment = right[comment_index:]
+                # A comment can be removed without changing the parsed key or value.
+                for match in re.finditer("#", line_text):
+                    prefix = next(parse_stream(StringIO(line_text[:match.start()])), None)
+                    if prefix and not prefix.error and (
+                        prefix.key, prefix.value
+                    ) == (binding.key, binding.value):
+                        inline_comment = line_text[match.start():]
+                        break
                 lines.append(
                     EnvLine(
                         raw=line_text,

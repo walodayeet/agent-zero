@@ -1,5 +1,7 @@
 import html
+import os
 import sys
+import time
 from collections.abc import Mapping
 
 import webcolors
@@ -8,6 +10,99 @@ from . import files  # Load before strings; helpers.files imports sanitize_strin
 from .strings import sanitize_string
 
 _runtime_module = None
+
+# Under `StandardOutput=journal` systemd hands the service a *non-blocking*
+# socket. A burst of output (A0_WS_DEBUG / dev mode) can fill journald's buffer,
+# at which point print() raises BlockingIOError(errno.EAGAIN). That used to
+# propagate out of logging and kill whatever async task was logging -- e.g. the
+# state push that was reporting progress -- so the turn died on a log line.
+#
+# Written with os.write rather than print(): a buffered TextIOWrapper keeps its
+# pending bytes after a failed flush, so retrying print() re-emits already
+# attempted text (observed as duplicated log lines). os.write gives exact
+# partial-write accounting. If the buffer stays full we drop the line:
+# diagnostics must never take down real work.
+#
+# Fail-fast: this runs inside the event loop (state_monitor pushes log a line per
+# push under A0_WS_DEBUG), so it must never sleep. One EAGAIN marks stdout as
+# backed up and further lines are dropped until the window expires; retrying in
+# the same window only adds syscalls and stalls the loop the drains would need.
+#
+# Suppression applies only to chatty output. `error`/`warning` always attempt a
+# write: swallowing the one line that explains a failure is worse than paying a
+# syscall, and a journald socket usually drains in a few milliseconds.
+_SUPPRESS_SECONDS = 0.05
+_suppress_until = 0.0
+_dropped_writes = 0
+
+
+def _stdout_needs_stream_write() -> bool:
+    """True when stdout must be written through its stream object, not the fd.
+
+    `os.write` is the right tool only for a POSIX pipe/socket that can EAGAIN.
+    For a real console the object owns the encoding and translation:
+    Windows is `io._WindowsConsoleIO` (UTF-16, emoji-safe), and a POSIX tty
+    handled by a wrapper (macOS console, `sys.stdout` replaced by an encoder)
+    would otherwise receive raw bytes.
+    """
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        # A stream that cannot answer is not a plain POSIX pipe we may bypass.
+        return True
+
+
+def _emit_stdout(text, end, flush, critical=False):
+    """Write to stdout, tolerating a full non-blocking pipe/socket."""
+    global _dropped_writes, _suppress_until
+    payload = (text + (end or ""))
+    if not payload:
+        return True
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, ValueError, OSError):
+        # No real descriptor (StringIO, pytest's capsys). Nothing can block, so
+        # write through the object and keep captured output intact.
+        try:
+            sys.stdout.write(payload)
+            if flush:
+                sys.stdout.flush()
+            return True
+        except (OSError, ValueError):
+            _dropped_writes += 1
+            return False
+    # `os.write` bypasses the stream object, which is wrong on Windows: stdout is
+    # an `io._WindowsConsoleIO` that translates to UTF-16 for the console. Raw
+    # bytes there give mojibake or UnicodeEncodeError for the box/emoji characters
+    # this module prints. Windows console writes do not EAGAIN the way a
+    # non-blocking journald socket does, so there is nothing to guard either.
+    if os.name == "nt" or _stdout_needs_stream_write():
+        try:
+            sys.stdout.write(payload)
+            if flush:
+                sys.stdout.flush()
+            return True
+        except (OSError, ValueError):
+            _dropped_writes += 1
+            return False
+    if not critical and time.monotonic() < _suppress_until:
+        # Known backed up: drop without a syscall.
+        _dropped_writes += 1
+        return False
+    data = payload.encode("utf-8", "replace")
+    while data:
+        try:
+            written = os.write(fd, data)
+        except BlockingIOError:
+            _suppress_until = time.monotonic() + _SUPPRESS_SECONDS
+            _dropped_writes += 1
+            return False
+        except (OSError, ValueError):
+            # Broken pipe / closed stdout: nothing useful left to do.
+            _dropped_writes += 1
+            return False
+        data = data[written:]
+    return True
 
 
 def _get_runtime():
@@ -30,6 +125,9 @@ class PrintStyle:
         self.padding = padding
         self.padding_added = False  # Flag to track if padding was added
         self.log_only = log_only
+        # Error/warning output must not be swallowed by the stdout
+        # back-pressure suppression window: it is the line that explains a fault.
+        self.critical = False
 
     def _get_rgb_color_code(self, color, is_background=False):
         try:
@@ -82,7 +180,7 @@ class PrintStyle:
     def _add_padding_if_needed(self):
         if self.padding and not self.padding_added:
             if not self.log_only:
-                print()  # Print an empty line for padding
+                _emit_stdout("", "\n", True)  # Blank line for padding
             self.padding_added = True
 
     @staticmethod
@@ -136,17 +234,17 @@ class PrintStyle:
         self._add_padding_if_needed()
         if not PrintStyle.last_endline:
             if not self.log_only:
-                print()
+                _emit_stdout("", "\n", flush, critical=self.critical)
         _, styled_text, _ = self.get(*args, sep=sep)
         if not self.log_only:
-            print(styled_text, end=end, flush=flush)
+            _emit_stdout(styled_text, end, flush, critical=self.critical)
         PrintStyle.last_endline = end.endswith('\n')
 
     def stream(self, *args, sep=' ', flush=True):
         self._add_padding_if_needed()
         _, styled_text, _ = self.get(*args, sep=sep)
         if not self.log_only:
-            print(styled_text, end='', flush=flush)
+            _emit_stdout(styled_text, "", flush, critical=self.critical)
         PrintStyle.last_endline = False
 
     def is_last_line_empty(self):
@@ -175,7 +273,9 @@ class PrintStyle:
     @staticmethod
     def warning(*args, sep=' ', end='\n', flush=True):
         prefixed = PrintStyle._prefixed_args("Warning", args)
-        PrintStyle(font_color="#FFA500", padding=True).print(*prefixed, sep=sep, end=end, flush=flush)
+        style = PrintStyle(font_color="#FFA500", padding=True)
+        style.critical = True
+        style.print(*prefixed, sep=sep, end=end, flush=flush)
 
     @staticmethod
     def debug(*args, sep=' ', end='\n', flush=True):
@@ -193,4 +293,6 @@ class PrintStyle:
     @staticmethod
     def error(*args, sep=' ', end='\n', flush=True):
         prefixed = PrintStyle._prefixed_args("Error", args)
-        PrintStyle(font_color="red", padding=True).print(*prefixed, sep=sep, end=end, flush=flush)
+        style = PrintStyle(font_color="red", padding=True)
+        style.critical = True
+        style.print(*prefixed, sep=sep, end=end, flush=flush)

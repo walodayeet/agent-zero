@@ -23,7 +23,13 @@ _apt_lock = threading.RLock()
 def run_runtime_apt(command: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
     """Run runtime repairs with the Docker build's Kali package sources."""
     with _apt_lock:
-        if platform.freedesktop_os_release().get("ID") == "kali":
+        is_kali = False
+        try:
+            is_kali = platform.freedesktop_os_release().get("ID") == "kali"
+        except (OSError, AttributeError):
+            pass
+
+        if is_kali:
             for source in KALI_SOURCE_FILES:
                 if source.is_file():
                     original = source.read_text(encoding="utf-8")

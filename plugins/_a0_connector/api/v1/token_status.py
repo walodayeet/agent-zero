@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/token_status."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 from helpers.api import Request, Response
 import plugins._a0_connector.api.v1.base as connector_base
@@ -19,7 +20,7 @@ class TokenStatus(connector_base.ProtectedConnectorApiHandler):
                 mimetype="application/json",
             )
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return Response(
                 response='{"error":"Context not found"}',

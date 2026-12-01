@@ -6,6 +6,7 @@
 - `prepare_groups` reads visible rendered records and durable result metadata without changing stored history. `project_history` replaces only exact prepared spans. `prefix_hashes` binds stable visible prefixes to transport/tool scope in linear input size.
 
 - `start_prompt`, `remember_prompt`, and `prepare_call` keep replay bookkeeping in existing `LoopData.params_temporary`, without adding transport fields to `LoopData`. Capture after prompt construction and validate after model-call hooks; retain explicit prompt-replacement overrides.
+- `uses_responses_api(agent)` decides whether the replay snapshot is worth capturing. Only `prepare_call` reads it, and only in Responses mode, so `Agent.prepare_prompt` skips `remember_prompt` when no candidate chat model (primary plus configured fallbacks, including provider-default `a0_api_mode`) can use Responses. Reservation is conservative: unknown configuration, missing provider config, or any exception keeps capturing. Skipping saves a full history conversion per Chat-Completions model iteration and must never change Responses replay or Chat request text.
 
 ## Contracts
 

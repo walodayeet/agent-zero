@@ -1,9 +1,6 @@
 from helpers.extension import Extension
 from agent import LoopData
 
-# Direct import - this extension lives inside the memory plugin
-from plugins._memory.helpers import memory
-
 
 class MemoryInit(Extension):
 
@@ -19,4 +16,8 @@ class MemoryInit(Extension):
                 return
         except Exception:
             pass
+        # Import only when the feature is actually enabled: the vector/embedding
+        # stack costs seconds to import and is dead weight when recall and
+        # memorization are both disabled.
+        from plugins._memory.helpers import memory
         db = await memory.Memory.get(self.agent)

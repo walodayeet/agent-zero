@@ -216,7 +216,6 @@ async def test_manual_compaction_preserves_summary_and_clears_responses_state(
         lambda *args: {"txt": "/tmp/pre.txt"},
     )
     monkeypatch.setattr(compactor, "save_tmp_chat", lambda *args: None)
-    monkeypatch.setattr(compactor, "remove_msg_files", lambda *args: None)
     monkeypatch.setattr(compactor, "mark_dirty_all", lambda *args, **kwargs: None)
 
     await compactor.run_compaction(context)
@@ -225,6 +224,14 @@ async def test_manual_compaction_preserves_summary_and_clears_responses_state(
     assert len(prompt_history) == 1
     assert isinstance(prompt_history[0], HumanMessage)
     assert "## Context compacted\n\nsummary" in prompt_history[0].content
+
+    # The visible transcript must survive compaction: only the model-facing
+    # history is replaced, otherwise a reload shows an empty chat.
+    assert context.log.reset_called is False
+    assert any(
+        entry.get("heading") == "Context compacted" and entry.get("type") == "info"
+        for entry in context.log.entries
+    )
 
     state = agent.data["responses_state"]
     assert "response_id" not in state

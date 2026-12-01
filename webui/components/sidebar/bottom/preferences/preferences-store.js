@@ -66,6 +66,15 @@ const model = {
   },
   _showUtils: false,
 
+  get showLlmCalls() {
+    return this._showLlmCalls;
+  },
+  set showLlmCalls(value) {
+    this._showLlmCalls = value;
+    this._applyShowLlmCalls(value);
+  },
+  _showLlmCalls: true,
+
   get showToolArgs() {
     return this._showToolArgs;
   },
@@ -197,6 +206,12 @@ const model = {
         this._showToolArgs = false; // Default to hidden if localStorage is unavailable
       }
 
+      try {
+        this._showLlmCalls = localStorage.getItem("showLlmCalls") !== "false";
+      } catch {
+        this._showLlmCalls = true;
+      }
+
       this._isMobileViewport = globalThis.innerWidth <= 768;
       globalThis.addEventListener("resize", () => {
         this._isMobileViewport = globalThis.innerWidth <= 768;
@@ -208,6 +223,7 @@ const model = {
       this._applySpeech(this._speech);
       this._applyShowUtils(this._showUtils);
       this._applyShowToolArgs(this._showToolArgs);
+      this._applyShowLlmCalls(this._showLlmCalls);
       this._applyChatWidth(this._chatWidth);
       this._applyDetailMode(this._detailMode);
     } catch (e) {
@@ -244,8 +260,19 @@ const model = {
     );
   },
 
+  _applyShowLlmCalls(value) {
+    localStorage.setItem("showLlmCalls", value);
+    document.documentElement.classList.toggle("hide-llm-calls", !value);
+  },
+
   _applyShowToolArgs(value) {
     localStorage.setItem("showToolArgs", value);
+    // Tool args are drawn INTO each step's kvps, so already-painted steps must be
+    // rebuilt; the message render cache would otherwise reuse them unchanged and
+    // the toggle would appear dead until a step's content next changed.
+    void import("/js/messages.js")
+      .then((messages) => messages.rerenderVisibleMessages?.())
+      .catch(() => {});
   },
 
   _applyChatWidth(value) {

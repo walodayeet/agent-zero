@@ -144,6 +144,10 @@ def preset_to_config(preset: dict) -> dict:
             if isinstance(slot_config, dict)
             else {}
         )
+    for extra in ("fallback", "roles", "utility_models"):
+        value = preset.get(extra) if isinstance(preset, dict) else None
+        if isinstance(value, (list, dict)):
+            config[extra] = deepcopy(value)
     return config
 
 
@@ -154,6 +158,10 @@ def config_to_preset(config: dict, name: str = DEFAULT_PRESET_NAME) -> dict:
         slot_config = config.get(section) if isinstance(config, dict) else None
         if isinstance(slot_config, dict):
             preset[slot] = _strip_ui_fields(slot_config, strip_api_key=True)
+    for extra in ("fallback", "roles", "utility_models"):
+        value = config.get(extra) if isinstance(config, dict) else None
+        if isinstance(value, (list, dict)):
+            preset[extra] = deepcopy(value)
     return preset
 
 
@@ -277,7 +285,7 @@ def _clean_preset_for_file(preset: dict) -> dict:
     cleaned = {
         "name": name,
     }
-    for extra in ("fallback", "roles"):
+    for extra in ("fallback", "roles", "utility_models"):
         value = preset.get(extra)
         if isinstance(value, (list, dict)):
             cleaned[extra] = deepcopy(value)
@@ -538,7 +546,7 @@ def update_preset_from_config(name: str, config: dict) -> dict:
         raise ValueError(f"Preset '{name}' was not found.")
     canonical_name = str(target.get("name") or DEFAULT_PRESET_NAME)
     replacement = config_to_preset(config, canonical_name)
-    for extra in ("fallback", "roles"):
+    for extra in ("fallback", "roles", "utility_models"):
         if extra in target:
             replacement[extra] = deepcopy(target[extra])
     if canonical_name == DEFAULT_PRESET_NAME:
@@ -737,6 +745,10 @@ def build_config_from_preset(
             strip_api_key=strip_api_key,
         )
 
+    for extra in ("fallback", "roles", "utility_models"):
+        if isinstance(preset, dict) and extra in preset:
+            config[extra] = deepcopy(preset[extra])
+
     return config
 
 
@@ -849,8 +861,34 @@ def get_vision_model_config(agent=None) -> dict:
     )
 
 
-def get_utility_model_config(agent=None) -> dict:
-    """Get utility model config, with optional role and per-chat override."""
+def get_utility_model_config(agent=None, purpose: str | None = None) -> dict:
+    """Get utility model config, with optional purpose, role, and per-chat override."""
+    if purpose:
+        purpose_key = str(purpose).strip()
+        # 1. Check purpose-specific role override ("utility:<purpose>" or "<purpose>")
+        role = _role_override(agent, f"utility:{purpose_key}", "utility") or _role_override(agent, purpose_key, "utility")
+        if role:
+            return role
+        # 2. Check scoped utility_models section in preset or effective config
+        try:
+            preset = resolve_preset(get_effective_preset_name(agent)) or {}
+            utility_models = preset.get("utility_models")
+            if not isinstance(utility_models, dict):
+                utility_models = get_effective_config(agent).get("utility_models")
+            if isinstance(utility_models, dict) and purpose_key in utility_models:
+                candidate = utility_models[purpose_key]
+                if isinstance(candidate, dict):
+                    return deepcopy(candidate)
+                if isinstance(candidate, str) and candidate.strip():
+                    named = resolve_preset(candidate.strip())
+                    if isinstance(named, dict):
+                        selected = named.get("utility") or named.get("chat")
+                        if isinstance(selected, dict):
+                            return deepcopy(selected)
+        except Exception:
+            pass
+
+    # Fallback to default utility slot or utility role
     role = _role_override(agent, "utility", "utility")
     if role:
         return role
@@ -965,9 +1003,9 @@ def build_chat_model(agent=None):
     return build_chat_model_from_config(cfg)
 
 
-def build_utility_model(agent=None):
+def build_utility_model(agent=None, purpose: str | None = None):
     """Build and return a LiteLLMChatWrapper for utility tasks."""
-    cfg = get_utility_model_config(agent)
+    cfg = get_utility_model_config(agent, purpose=purpose)
     mc = build_model_config(cfg, models.ModelType.CHAT)
     return models.get_chat_model(
         mc.provider, mc.name, model_config=mc, **mc.build_kwargs()

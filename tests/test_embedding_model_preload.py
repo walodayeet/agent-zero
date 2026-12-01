@@ -43,6 +43,9 @@ def _clear_local_embedding_models():
 def startup_runtime(monkeypatch):
     import run_ui
 
+    # Any in-process `runtime.initialize()` seeds A0_PRELOAD_WAIT=0 for bare-metal
+    # launches; these tests assert the 10s default, so pin the ambient value.
+    monkeypatch.delenv("A0_PRELOAD_WAIT", raising=False)
     monkeypatch.setattr(run_ui, "configure_process_environment", lambda: None)
     monkeypatch.setattr(run_ui, "run_migration_checks", lambda: None)
     monkeypatch.setattr(run_ui, "prepare_web_runtime", lambda: (None, "localhost", 0))

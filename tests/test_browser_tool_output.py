@@ -370,20 +370,24 @@ async def test_browser_worker_propagates_cancellation_and_waits_for_cleanup(monk
             await asyncio.sleep(0.01)
             cleaned.append(True)
 
+    async def pending():
+        # Runs inside the runtime's worker loop, so it sees that loop's tasks:
+        # the runtime's own idle-cleanup task plus anything a call left behind.
+        return len([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
+
+    monkeypatch.setattr(runtime._core, "state", pending)
     monkeypatch.setattr(runtime._core, "evaluate", work)
     try:
+        baseline = await runtime.call("state")
         task = asyncio.create_task(runtime.call("evaluate"))
         await asyncio.wait_for(started, 1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 2)
         assert cleaned == [True]
-
-        async def pending():
-            return len([task for task in asyncio.all_tasks() if task is not asyncio.current_task()])
-
-        monkeypatch.setattr(runtime._core, "state", pending)
-        assert await runtime.call("state") == 0
+        # Cancellation must not leak work: the worker's task count returns to
+        # the pre-call baseline (the runtime's cleanup task is already counted).
+        assert await runtime.call("state") == baseline
     finally:
         runtime._worker.kill(terminate_thread=True)
 

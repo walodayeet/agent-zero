@@ -25,6 +25,39 @@ def remember_prompt(loop_data: Any, text: str, system_message: Any, protocol: li
     }
 
 
+def uses_responses_api(agent: Any) -> bool:
+    """True when any chat model candidate for this turn may use the Responses API.
+
+    Only :func:`prepare_call` reads the recorded prompt, and only for Responses
+    mode, so Chat Completions turns do not need it. Recording costs a second
+    full history conversion per model iteration. Any ambiguity resolves to
+    ``True`` so the recorded prompt is never silently dropped when it could be
+    consumed.
+    """
+    from helpers.litellm_transport import TransportMode
+
+    try:
+        from plugins._model_config.helpers import model_config as _mc
+        from models import get_provider_config
+
+        configs = [_mc.get_chat_model_config(agent), *_mc.get_chat_fallback_configs(agent)]
+        for cfg in configs:
+            if not isinstance(cfg, dict):
+                return True
+            kwargs = cfg.get("kwargs")
+            mode = kwargs.get("a0_api_mode") if isinstance(kwargs, dict) else None
+            if mode is None:
+                # `models._merge_provider_defaults` may supply the mode per provider.
+                provider_cfg = get_provider_config("chat", str(cfg.get("provider") or "")) or {}
+                provider_kwargs = provider_cfg.get("kwargs") if isinstance(provider_cfg, dict) else None
+                mode = provider_kwargs.get("a0_api_mode") if isinstance(provider_kwargs, dict) else None
+            if TransportMode.from_value(mode) is TransportMode.RESPONSES:
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def prepare_call(agent: Any, call_data: dict) -> dict:
     from langchain_core.prompts import ChatPromptTemplate
     from helpers import history

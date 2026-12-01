@@ -2,7 +2,7 @@ import { createStore } from "/js/AlpineStore.js";
 import { getNamespacedClient } from "/js/websocket.js";
 import { invalidateCsrfToken } from "/js/api.js";
 import { getMessageCacheKey } from "/js/message-window.js";
-import { applySnapshot, buildStateRequestPayload } from "/index.js";
+import { applySnapshot, buildStateRequestPayload, resetLogCursor } from "/index.js";
 import { store as chatTopStore } from "/components/chat/top-section/chat-top-store.js";
 import { store as notificationStore } from "/components/notifications/notification-store.js";
 import * as Extensions from "/js/extensions.js"
@@ -39,6 +39,7 @@ function debug(...args) {
   // eslint-disable-next-line no-console
   console.debug(...args);
 }
+
 
 function isRestartToastActive() {
   return (
@@ -77,6 +78,271 @@ const model = {
   runtimeEpoch: null,
   seqBase: 0,
   lastSeq: 0,
+
+  // --- stall watchdog -------------------------------------------------------
+  // The server can keep streaming while the chat pane stops reflecting it (a
+  // dropped merge/redraw leaves the last answer spinning until the chat is
+  // reopened). Watch the rendered log while a turn is active and, if it stops
+  // changing although pushes keep arriving, drop the render state and ask for a
+  // full snapshot.
+  _watchdogTimer: null,
+  _lastPushAt: 0,
+  _lastProgressActive: false,
+  _lastResyncAt: 0,
+  _lastRenderedLen: -1,
+  _lastRenderedChangeAt: 0,
+  _lastResponseText: "",
+  _lastResponseKey: "",
+  _settleTimer: null,
+  _settledKey: "",
+  _quietHealedKey: "",
+  _lastContext: null,
+  _healedKey: "",
+  WATCHDOG_INTERVAL_MS: 2000,
+  STALL_MS: 4000,
+  PUSH_RECENT_MS: 3000,
+  STALL_RESYNC_COOLDOWN_MS: 10000,
+  QUIET_STALL_MS: 5000,
+
+  _startWatchdog() {
+    if (this._watchdogTimer || typeof setInterval !== "function") return;
+    // Browser-only: headless harnesses (Node) have no DOM to watch, and a live
+    // interval would keep their event loop busy forever.
+    if (typeof document === "undefined") return;
+    this._watchdogTimer = setInterval(() => this._checkStall(), this.WATCHDOG_INTERVAL_MS);
+    this._watchdogTimer?.unref?.();
+  },
+
+  _heal(reason) {
+    const now = Date.now();
+    // Callers must know whether the resync actually ran: marking work "healed"
+    // while the cooldown suppressed it leaves that row unverified forever.
+    if (now - this._lastResyncAt < this.STALL_RESYNC_COOLDOWN_MS) return false;
+    this._lastResyncAt = now;
+    this._lastRenderedChangeAt = now;
+    console.warn(`[syncStore] ${reason}; forcing full resync`);
+    // Non-destructive: keep the painted rows while the authoritative snapshot
+    // arrives, so recovery never blanks the pane.
+    resetLogCursor();
+    this.sendStateRequest({ forceFull: true }).catch((error) => {
+      console.error("[syncStore] resync failed:", error);
+    });
+    return true;
+  },
+
+  /** Verify once per answer row that it actually reached the DOM.
+
+   * Structural on purpose: the rendered container carries
+   * `data-message-key="<id>:<type>"`, while a text probe can be satisfied by the
+   * user's own message echoing the same words.
+   *
+   * Deferred on purpose: `applySnapshot` resolves after the stores were mutated,
+   * not after Alpine flushed the effects, so a synchronous probe ran against the
+   * pre-push DOM and "healed" a row that was about to paint — a full resync
+   * (render-state reset + forced snapshot) fired at the end of healthy turns.
+   */
+  _nextPaint() {
+    return new Promise((resolve) => {
+      if (typeof requestAnimationFrame !== "function") {
+        setTimeout(resolve, 16);
+        return;
+      }
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+  },
+
+  _answerRowText(key) {
+    try {
+      const row = document.querySelector(`[data-message-key="${CSS.escape(key)}"]`);
+      if (!row) return null;
+      const body = row.querySelector(".msg-content[data-streaming='1']") ||
+        row.querySelector(".msg-content") || row;
+      return body.textContent || "";
+    } catch (_error) {
+      return ""; // Cannot prove absence: treat as present.
+    }
+  },
+
+  async _verifyAnswerRendered() {
+    const key = this._lastResponseKey;
+    if (!key || this._healedKey === key) return;
+    const expected = String(this._lastResponseText || "").trim();
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await this._nextPaint();
+      if (this._lastResponseKey !== key) return; // superseded by a newer answer
+      const rendered = this._answerRowText(key);
+      if (rendered === null) continue; // not painted yet
+      // A row that exists but stops short of the pushed content means a push was
+      // consumed without reaching the pane (dropped delta, skipped snapshot,
+      // renderer behind). Resync instead of leaving a truncated answer that only
+      // a manual reload fixes.
+      const painted = rendered.trim();
+      const complete = !expected ||
+        painted.length >= expected.length * 0.98 ||
+        painted.endsWith(expected.slice(-40));
+      if (complete) {
+        this._healedKey = key;
+        return;
+      }
+    }
+    if (this._heal("answer row missing or truncated in the DOM")) {
+      this._healedKey = key;
+    }
+  },
+
+  /**
+   * Confirm the finished answer against the server's own copy.
+   *
+   * A turn's last content write can be consumed by the client without reaching
+   * the pane (delta applied while the renderer was behind, snapshot skipped,
+   * profile hook throwing). Nothing in the pushed stream can prove that, so at
+   * turn end ask the server for the newest response row and repair once when the
+   * rendered row is shorter. One cheap request per turn; the repair is a forced
+   * full snapshot, which re-merges the row from the authoritative log.
+   */
+  _scheduleSettleFinalAnswer() {
+    if (this._settleTimer) return;
+    const key = this._lastResponseKey;
+    if (key && this._settledKey === key) return; // already verified this answer
+    this._settleTimer = setTimeout(() => {
+      this._settleTimer = null;
+      void this._settleFinalAnswer();
+    }, 1200);
+  },
+
+  /** Newest non-empty answer row currently painted, as `{key, text}`. */
+  _paintedAnswer() {
+    try {
+      const rows = [...document.querySelectorAll('[data-message-key*=":response"]')];
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        const row = rows[index];
+        const body = row.querySelector(".msg-content[data-streaming='1']") ||
+          row.querySelector(".msg-content") || row;
+        const text = String(body.textContent || "").trim();
+        if (text) return { key: row.dataset.messageKey || "", text };
+      }
+    } catch (_error) {}
+    return null;
+  },
+
+  /**
+   * Confirm the finished answer against the server's own copy.
+   *
+   * A turn's last content write can reach the client and still not reach the pane
+   * (delta consumed while the renderer was behind, snapshot skipped, profile hook
+   * throwing). Nothing in the pushed stream can prove that, so at turn end ask
+   * the server for the newest response row and repair once when the painted row
+   * is shorter. One cheap request per turn; the repair is a forced full snapshot,
+   * which re-merges the row from the authoritative log — the reload the user
+   * should not have to do.
+   */
+  async _settleFinalAnswer() {
+    const send = globalThis.sendJsonData;
+    if (typeof send !== "function") return;
+    if (typeof document === "undefined" || document.visibilityState !== "visible") return;
+    const painted = this._paintedAnswer();
+    if (!painted) return;
+    let server = "";
+    try {
+      // Reuse the app's own request values: a literal here would differ from the
+      // browser timezone every real snapshot sends, and the server fires the
+      // `_office` timezone_changed hook whenever a request's timezone differs
+      // from the previous one.
+      const base = buildStateRequestPayload();
+      const tail = await send("/poll", {
+        ...base,
+        context: this._lastContext || base.context,
+        log_from: 0,
+        log_limit: 6,
+      });
+      for (const row of tail?.logs || []) {
+        if (row?.type !== "response") continue;
+        const body = String(row.content || "").trim();
+        if (body) server = body;
+      }
+    } catch (_error) {
+      return; // Cannot verify: leave the painted row alone.
+    }
+    if (!server) return;
+    // Markdown rendering legitimately shortens the text (syntax markers, list
+    // bullets), so length is not proof. The answer's own ending is: when the
+    // painted row does not end where the server's copy ends, content is missing.
+    const norm = (value) => String(value || "").replace(/\s+/g, " ").trim();
+    const paintedNorm = norm(painted.text);
+    const serverNorm = norm(server);
+    const ending = serverNorm.slice(-48);
+    if (paintedNorm.endsWith(ending) || paintedNorm.endsWith(ending.slice(-24))) return;
+    // A row that is merely formatted differently (markdown markers, trailing
+    // whitespace) is not truncated. Require real missing content: the painted row
+    // must be materially shorter than the server copy as well as mistailed.
+    if (paintedNorm.length > serverNorm.length - 40) return;
+    if (this._settledKey === painted.key) return; // already repaired this row
+    this._settledKey = painted.key;
+    debug("[syncStore] answer truncated in pane, repairing", {
+      painted: painted.text.length,
+      server: server.length,
+    });
+    resetLogCursor();
+    try {
+      await this.sendStateRequest({ forceFull: true });
+    } catch (_error) {
+      // Fall back to the polling path (the only channel while DEGRADED).
+      if (typeof globalThis.poll === "function") {
+        try {
+          await globalThis.poll();
+        } catch (_err) {}
+      }
+    }
+  },
+
+  /** Key of the newest answer row while it is still marked as streaming. */
+  _streamingAnswerKey() {
+    try {
+      const rows = [...document.querySelectorAll('[data-message-key*=":response"]')];
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        const row = rows[index];
+        if (row.querySelector(".msg-content[data-streaming='1']")) {
+          return row.dataset.messageKey || "";
+        }
+      }
+    } catch (_error) {}
+    return "";
+  },
+
+  _checkStall() {
+    try {
+      if (!this.initialized || this.mode !== SYNC_MODES.HEALTHY) return;
+      if (typeof document === "undefined" || document.visibilityState !== "visible") return;
+      const now = Date.now();
+      const history = document.getElementById("chat-history");
+      const text = history ? history.textContent || "" : "";
+
+      // 1. Quiet stall: the row still shows the live-stream node but pushes have
+      //    stopped. That is the "turn ended, answer stuck mid-stream until reload"
+      //    shape, and no later push will repair it, so ask the server once.
+      const streamingKey = this._streamingAnswerKey();
+      if (streamingKey && now - this._lastPushAt > this.QUIET_STALL_MS) {
+        if (this._quietHealedKey !== streamingKey) {
+          if (this._heal("answer still streaming after the stream went quiet")) {
+            this._quietHealedKey = streamingKey;
+          }
+        }
+        return;
+      }
+
+      // 2. Streaming stall: the server keeps pushing but nothing renders.
+      if (now - this._lastPushAt > this.PUSH_RECENT_MS) return;
+      const length = text.length;
+      if (length !== this._lastRenderedLen) {
+        this._lastRenderedLen = length;
+        this._lastRenderedChangeAt = now;
+        return;
+      }
+      if (!this._lastRenderedChangeAt) this._lastRenderedChangeAt = now;
+      if (now - this._lastRenderedChangeAt < this.STALL_MS) return;
+      this._heal("log render stalled");
+    } catch (_error) {}
+  },
 
   _setMode(newMode, reason = "") {
     const oldMode = this.mode;
@@ -456,38 +722,56 @@ const model = {
     return await this.handshakePromise;
   },
 
-  _enqueuePush(envelope) {
-    const pending = this._pendingPush;
-    const data = envelope?.data;
+  /**
+   * Fold a newly arrived push into the one still waiting for the renderer.
+   *
+   * The server advances *its* cursor when it emits a push, so a queued push that
+   * is thrown away takes its rows with it: if a row's last content change only
+   * travelled in that push, the pane keeps the stale row until a reload — the
+   * frozen mid-stream answer. Rows are keyed by message cache key, so the union
+   * keeps every touched row with the newest content, `firstSeq` keeps the
+   * earliest unrendered sequence (so the gap check stays meaningful), and the
+   * newest snapshot supplies context/guid/version/collections.
+   */
+  _mergePendingPush(pending, envelope) {
     const previous = pending?.data?.snapshot;
+    const data = envelope?.data;
     const snapshot = data?.snapshot;
-    // Coalesce only contiguous pushes for the same runtime and log.
-    if (
-      previous && snapshot &&
-      data.runtime_epoch === pending.data.runtime_epoch &&
-      Number.isFinite(data.seq) && data.seq === pending.data.seq + 1 &&
-      snapshot.context === previous.context &&
-      snapshot.log_guid === previous.log_guid
-    ) {
-      const logs = snapshot.logs?.[0]?.no === 0
-        ? snapshot.logs
-        : [...new Map([...(previous.logs || []), ...(snapshot.logs || [])]
-            .map((log) => [getMessageCacheKey(log), log])).values()];
-      const notifications = snapshot.notifications_guid !== previous.notifications_guid
-        ? snapshot.notifications
-        : [...(previous.notifications || []), ...(snapshot.notifications || [])];
-      pending.data = {
-        ...data,
-        snapshot: {
-          ...snapshot,
-          logs,
-          notifications,
-          contexts: snapshot.contexts ?? previous.contexts,
-          tasks: snapshot.tasks ?? previous.tasks,
-        },
-      };
-      return;
-    }
+    if (!previous || !snapshot) return false;
+    // Different runtime, chat or log: merging would mix separate logs.
+    if (data.runtime_epoch !== pending.data.runtime_epoch) return false;
+    if (snapshot.context !== previous.context) return false;
+    if (snapshot.log_guid !== previous.log_guid) return false;
+    // A late/replayed push carries older content; folding it would move rows
+    // backwards. Only strictly newer sequences may merge.
+    if (!(Number(data.seq) > Number(pending.data.seq))) return false;
+
+    const logs = snapshot.logs?.[0]?.no === 0
+      ? snapshot.logs
+      : [...new Map([...(previous.logs || []), ...(snapshot.logs || [])]
+          .map((log) => [getMessageCacheKey(log), log])).values()];
+    const notifications = snapshot.notifications_guid !== previous.notifications_guid
+      ? snapshot.notifications
+      : [...(previous.notifications || []), ...(snapshot.notifications || [])];
+    pending.data = {
+      ...data,
+      snapshot: {
+        ...snapshot,
+        logs,
+        notifications,
+        contexts: snapshot.contexts ?? previous.contexts,
+        tasks: snapshot.tasks ?? previous.tasks,
+      },
+    };
+    return true;
+  },
+
+  _enqueuePush(envelope) {
+    const data = envelope?.data;
+    // Any waiting batch must be folded, never discarded: the server advanced its
+    // cursor when it emitted that push, so rows that only travelled in it would
+    // be lost for good (the frozen mid-stream answer that needed a reload).
+    if (this._mergePendingPush(this._pendingPush, envelope)) return;
 
     // Keep one pending batch behind the in-flight render.
     this._pendingPush = { ...envelope, firstSeq: data?.seq };
@@ -503,6 +787,8 @@ const model = {
   },
 
   async _handlePush(envelope) {
+    this._startWatchdog();
+    this._lastPushAt = Date.now();
     if (this.mode === SYNC_MODES.DEGRADED) {
       debug("[syncStore] ignoring state_push while DEGRADED");
       return;
@@ -518,35 +804,86 @@ const model = {
           incoming: data.runtime_epoch,
         });
         this._setMode(SYNC_MODES.HANDSHAKE_PENDING, "runtime_epoch mismatch");
+        resetLogCursor();
         await this.sendStateRequest({ forceFull: true });
         return;
       }
       this.runtimeEpoch = data.runtime_epoch;
     }
 
-    if (typeof data.seq === "number" && Number.isFinite(data.seq)) {
+    const incomingSeq = typeof data.seq === "number" && Number.isFinite(data.seq)
+      ? data.seq
+      : null;
+    if (incomingSeq !== null) {
       const expected = this.lastSeq + 1;
-      if (this.lastSeq > 0 && (envelope.firstSeq ?? data.seq) !== expected) {
+      if (this.lastSeq > 0 && (envelope.firstSeq ?? incomingSeq) !== expected) {
         debug("[syncStore] seq gap/out-of-order -> resync", {
           lastSeq: this.lastSeq,
           expected,
-          incoming: data.seq,
+          incoming: incomingSeq,
         });
         this._setMode(SYNC_MODES.HANDSHAKE_PENDING, "seq gap");
+        // The forced full snapshot carries the version we already claim; without
+        // dropping the cursor `applySnapshot` skips setMessages and the pane keeps
+        // the pre-gap rows. Only the cursor is dropped — clearing the painted
+        // window here blanked the chat mid-turn.
+        resetLogCursor();
         await this.sendStateRequest({ forceFull: true });
         return;
       }
-      this.lastSeq = data.seq;
     }
 
     if (data.snapshot && typeof data.snapshot === "object") {
-      await applySnapshot(data.snapshot, {
+      const applied = await applySnapshot(data.snapshot, {
         onLogGuidReset: async () => {
           debug("[syncStore] log_guid reset -> resync (forceFull)");
+          resetLogCursor();
           await this.sendStateRequest({ forceFull: true });
         },
       });
+      // A snapshot that never reached the pane (deselect, a chat switch racing the
+      // push, an extension skip) must not advance the cursor. The server advanced
+      // *its* cursor when it emitted this push, so claiming the seq made the lost
+      // rows look delivered forever: the pane kept the pre-push rows and only a
+      // reload (fresh full snapshot) showed the answer. Leaving `lastSeq` behind
+      // makes the next push read as a seq gap, which already forces a full resync.
+      if (applied?.skipped) {
+        this._heal("push snapshot skipped without rendering");
+        return;
+      }
+      // `applySnapshot` already performed a full handshake for this log-guid reset;
+      // keep its new seq_base instead of overwriting it with this stale push seq.
+      if (applied?.resynced) return;
+      // Advance the cursor only AFTER the snapshot applied. Advancing first meant
+      // a throwing applySnapshot left the client claiming a seq it never painted,
+      // so the next push looked in-order and was merged onto stale state.
+      if (incomingSeq !== null) this.lastSeq = incomingSeq;
       if (!stateSocket.isConnected()) return;
+      const wasProgressActive = this._lastProgressActive;
+      this._lastProgressActive = !!data.snapshot?.log_progress_active;
+      if (data.snapshot?.context) this._lastContext = data.snapshot.context;
+      try {
+        const rows = data.snapshot?.logs || [];
+        for (let index = rows.length - 1; index >= 0; index -= 1) {
+          const row = rows[index];
+          if (row?.type !== "response") continue;
+          const body = String(row.content || "").trim();
+          if (body) {
+            this._lastResponseText = body;
+            this._lastResponseKey = getMessageCacheKey(row) || "";
+            break;
+          }
+        }
+      } catch (_error) {}
+      if (!this._lastProgressActive) {
+        void this._verifyAnswerRendered();
+        // Only the true→false transition is a turn end. Scheduling on every
+        // progress-inactive push (sidebar/notification pushes from any chat) made
+        // the settle run continuously: one HTTP poll per second and, whenever the
+        // tail test was unhappy, a full render-state reset — the pane visibly
+        // "reloaded" over and over.
+        if (wasProgressActive) this._scheduleSettleFinalAnswer();
+      }
       this._setMode(SYNC_MODES.HEALTHY, "push applied");
       await this._flushPendingReconnectToast();
     }

@@ -204,14 +204,6 @@
   --step-accent: #4f46e5;
 }
 
-/* WAIT - progress type (slate) */
-.process-group .HDL {
-  --step-accent: #94a3b8;
-}
-.light-mode .process-group .HDL {
-  --step-accent: #475569;
-}
-
 /* INF - info type (gray) */
 .process-group .INF {
   --step-accent: #94a3b8;
@@ -407,6 +399,10 @@
   transition: background-color 0.15s ease;
   max-width: 100%;
   overflow: hidden;
+}
+
+.hide-llm-calls .process-step[data-log-type="agent"] {
+  display: none;
 }
 
 .process-step.message-util {
@@ -904,5 +900,16 @@
 
 /* Hide View Details button when step is collapsed */
 .process-step:not(.expanded) > .process-step-detail > .step-detail-actions {
+  display: none;
+}
+
+/* Plugin action slot: buttons appended by process_group_actions extensions. */
+.process-group-header .process-group-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.process-group-header .process-group-actions:empty {
   display: none;
 }

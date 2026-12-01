@@ -1,1 +1,1 @@
-Message from subordinate {{name}}: {{message}}
+Message from subagent {{name}}: {{message}}

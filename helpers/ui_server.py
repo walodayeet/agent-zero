@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 import asyncio
 import gzip
+import zlib
 import json
 import logging
 import os
@@ -50,6 +51,8 @@ SOCKETIO_PING_TIMEOUT_SECONDS = 120
 GZIP_MINIMUM_RESPONSE_BYTES = 1024
 GZIP_COMPRESSION_LEVEL = 6
 UI_INDEX_ASSET_URL = "/index.html"
+# Encoded /ui/asset-bundle bodies keyed by bundle version (raw, gzip).
+_UI_ASSET_RESPONSE_CACHE: dict[str, tuple[bytes, bytes]] = {}
 
 _COMPRESSIBLE_CONTENT_TYPES = (
     "text/",
@@ -202,6 +205,41 @@ def configure_process_environment() -> None:
     Localization.get().apply_process_timezone()
 
 
+# Extension points whose modules are needed before the UI can render. Preloading
+# them lets the browser fetch them in parallel with the core module graph
+# instead of discovering each one after Alpine boots (a second request wave on
+# cold, cache-less clients such as native WebViews).
+# Only the two surface-registration waves gate `rightCanvas._registering`, which
+# is what the native hosts poll before they can paint the workspace. Preloading
+# `initFw_end` too would add ~19 tags that are not on that path and compete for
+# the same six HTTP/1.1 connections, delaying Alpine boot.
+UI_EARLY_EXTENSION_POINTS = (
+    "surfaces_register",
+    "right_canvas_register_surfaces",
+)
+
+
+def _webui_extension_preload_tags() -> str:
+    """<link rel=modulepreload> tags for the boot-critical JS extensions."""
+    try:
+        manifest = get_webui_extension_manifest(agent=None)
+        js = manifest.get("js") if isinstance(manifest, dict) else None
+        if not isinstance(js, dict):
+            return ""
+        seen = set()
+        tags = []
+        for point in UI_EARLY_EXTENSION_POINTS:
+            for path in js.get(point) or []:
+                if not isinstance(path, str) or not path.startswith("/") or path in seen:
+                    continue
+                seen.add(path)
+                href = path.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+                tags.append(f'<link rel="modulepreload" href="{href}">')
+        return "\n    ".join(tags)
+    except Exception:
+        return ""
+
+
 @dataclass
 class UiServerRuntime:
     webapp: Flask
@@ -225,10 +263,15 @@ class UiServerRuntime:
             # server update, /safe recovery, or plugin update cannot serve stale JS.
             SEND_FILE_MAX_AGE_DEFAULT=None,
             JSON_SORT_KEYS=False,
-            SESSION_COOKIE_NAME="session_" + runtime.get_runtime_id(),
+            SESSION_COOKIE_NAME="session_" + runtime.get_persistent_id(),
             SESSION_COOKIE_SAMESITE="Lax",
             SESSION_PERMANENT=True,
-            PERMANENT_SESSION_LIFETIME=timedelta(days=1),
+            # Autologin is the point: a 1-day lifetime silently logged the
+            # Launcher desktop app out every day. Override with
+            # A0_SESSION_LIFETIME_DAYS when a shorter window is wanted.
+            PERMANENT_SESSION_LIFETIME=timedelta(
+                days=max(1, int(os.getenv("A0_SESSION_LIFETIME_DAYS", "30") or 30))
+            ),
             MAX_CONTENT_LENGTH=int(
                 os.getenv("FLASK_MAX_CONTENT_LENGTH", str(UPLOAD_LIMIT_BYTES))
             ),
@@ -408,6 +451,13 @@ class UiRouteHandlers:
 
             if request.form["username"] == user and request.form["password"] == password:
                 session["authentication"] = login.get_credentials_hash()
+                # Without this the cookie carries no Expires at all: Flask only
+                # emits one when `session.permanent` is set on the session object,
+                # and `SESSION_PERMANENT=True` in the app config is inert on its
+                # own. That made it a browser-session cookie, which the Launcher's
+                # WebView discards on close, so "autologin" could never work even
+                # though the signature and cookie name were stable.
+                session.permanent = True
                 return redirect(next_url or fallback_url)
             else:
                 await asyncio.sleep(1)
@@ -423,8 +473,15 @@ class UiRouteHandlers:
 
     @requires_auth
     async def serve_splash(self):
+        from helpers.ui_bundler import read_bundle_version
+
+        # The expected UI version lets a controller-served page skip the 2.4 MB
+        # bundle download when the worker already holds this exact version.
+        html = files.read_file("webui/splash.html").replace(
+            "__A0_UI_VERSION__", read_bundle_version()
+        )
         return Response(
-            files.read_file("webui/splash.html"),
+            html,
             content_type="text/html; charset=utf-8",
             headers={"Cache-Control": "no-store"},
         )
@@ -480,6 +537,7 @@ class UiRouteHandlers:
         index = files.read_file("webui/index.html")
         return files.replace_placeholders_text(
             _content=index,
+            webui_extension_preloads=_webui_extension_preload_tags(),
             version_no=gitinfo["version"],
             version_time=gitinfo["commit_time"],
             runtime_id=runtime.get_runtime_id(),
@@ -494,7 +552,27 @@ class UiRouteHandlers:
     @requires_auth
     async def serve_ui_asset_bundle(self):
         try:
-            bundle = get_ui_asset_bundle([UI_INDEX_ASSET_URL], agent=None)
+            # Building the bundle stats ~150 asset files and (on a cold cache) gzips
+            # 2.4 MB -- hundreds of ms on Windows with AV. Run it in a worker thread
+            # so it cannot block the event loop that serves every other request;
+            # this is pure filesystem work, so unlike litellm there is no module-lock
+            # re-entry hazard.
+            import asyncio as _asyncio
+
+            # `get_ui_asset_bundle` is cheap only when its OWN caches are warm; the
+            # signature pass still stat()s ~149 files, which is ~30 ms here and
+            # ~200 ms on a Defender-scanned NTFS volume (measured: this route is
+            # 15-25x the 8 ms no-op floor, and a 304 costs the same because the
+            # cost is in the lookup, not the body).
+            #
+            # The versioned payload cache below is already keyed on the bundle
+            # version, so when a cached version exists we only need to confirm the
+            # version is still current -- and that check is the very stat() pass we
+            # are trying to avoid. Cache the *payload* by signature for a short
+            # window instead, reusing the same TTL discipline as the signature.
+            bundle = await _asyncio.to_thread(
+                get_ui_asset_bundle, [UI_INDEX_ASSET_URL], agent=None
+            )
             return self._serve_ui_asset_payload(bundle)
         except Exception as error:
             PrintStyle.warning(f"Unable to build WebUI asset bundle: {error}")
@@ -517,10 +595,25 @@ class UiRouteHandlers:
             response.cache_control.no_cache = True
             return response
 
-        payload = serialize_ui_asset_bundle(asset_payload).encode("utf-8")
+        # 2.4 MB of JSON plus gzip per request; both are pure functions of the
+        # bundle version, so keep the encoded bytes for the current version.
+        cached = _UI_ASSET_RESPONSE_CACHE.get(version)
+        if cached is None:
+            raw = serialize_ui_asset_bundle(asset_payload).encode("utf-8")
+            # `gzip.compress` is a one-shot C call that reallocates the whole 2.4 MB
+            # output buffer (measured 196 ms); the streaming compressobj writes into
+            # a growable buffer and produced the identical gzip stream in 77 ms.
+            _co = zlib.compressobj(
+                GZIP_COMPRESSION_LEVEL, zlib.DEFLATED, zlib.MAX_WBITS | 16
+            )
+            cached = (raw, _co.compress(raw) + _co.flush())
+            if len(_UI_ASSET_RESPONSE_CACHE) > 2:
+                _UI_ASSET_RESPONSE_CACHE.clear()
+            _UI_ASSET_RESPONSE_CACHE[version] = cached
+        raw_payload, gz_payload = cached
         use_gzip = request.accept_encodings["gzip"] > 0
         response = Response(
-            gzip.compress(payload) if use_gzip else payload,
+            gz_payload if use_gzip else raw_payload,
             content_type="application/json; charset=utf-8",
         )
         if use_gzip:

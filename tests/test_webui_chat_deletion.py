@@ -106,43 +106,40 @@ model.expandedParents = {{}};
 model.applyContexts(tree.map((context) => ({{ ...context }})));
 assert(model.contexts === unchangedTree, "unchanged chat trees must preserve identity");
 assert(
-  model.expandedParents.parent === true,
-  "selection synchronization must still run for unchanged contexts",
+  Object.keys(model.expandedParents).length === 0,
+  "snapshots must never expand a chat tree on their own",
 );
 for (const selected of ["parent", "child", "grandchild"]) {{
   model.expandedParents = {{}};
   reset(tree.slice(0, tree.findIndex(context => context.id === selected) + 1), selected);
-  assert(!model.isExpanded(selected), "a chat without children remains collapsed");
+  model.applyContexts(tree);
+  assert(
+    !model.isExpanded(selected),
+    "selecting a chat must not open its children",
+  );
+  const collapsed = model.expandedParents;
+  model.applyContexts(tree);
+  assert(model.expandedParents === collapsed, "unchanged expansion preserves identity");
+  model.toggleChildren(selected);
+  assert(model.isExpanded(selected), "the chevron is the only thing that opens a list");
   model.applyContexts(tree);
   assert(
     model.isExpanded(selected),
-    "a selected agent must reveal its children at every depth",
+    "snapshot refresh must preserve an explicit toggle",
   );
-  const expanded = model.expandedParents;
-  model.applyContexts(tree);
-  assert(model.expandedParents === expanded, "unchanged expansion preserves identity");
   model.toggleChildren(selected);
   model.applyContexts(tree);
   assert(
     !model.isExpanded(selected),
-    "snapshot refresh must preserve manually collapsed children",
+    "snapshot refresh must preserve an explicit collapse",
   );
 }}
 model.expandedParents = {{}};
 model.setSelected("greatgrandchild");
 assert(
-  ["parent", "child", "grandchild"].every(id => model.isExpanded(id)),
-  "selecting a deep worker opens every ancestor",
+  ["parent", "child", "grandchild"].every(id => !model.isExpanded(id)),
+  "selecting a deep worker must not open its ancestors",
 );
-model.expandedParents = {{}};
-model.applyContexts(tree);
-assert(
-  ["parent", "child", "grandchild"].every(id => model.isExpanded(id)),
-  "restoring a deep selection opens every ancestor",
-);
-const expanded = model.expandedParents;
-model.applyContexts(tree);
-assert(model.expandedParents === expanded, "unchanged expansion does not republish state");
 
 reset(chats, "b");
 globalThis.__context = "a";
@@ -245,7 +242,7 @@ assert(model.selected === "b", "rollback must not override the fallback or a lat
 """
 
     subprocess.run(
-        ["node", "--input-type=module"], input=script,
+        ["node", "--input-type=module", "-e", script],
         check=True,
         text=True,
     )
@@ -279,8 +276,9 @@ for (const phase of ['extension', 'messages']) {{
   vm.createContext(sandbox);
   vm.runInContext({json.dumps(source)}, sandbox);
   const result = await sandbox.applySnapshot({{context:'old', contexts:[], tasks:[], logs:[], log_version:1, log_guid:'guid'}});
+  assert.equal(result.skipped, true);
   assert.equal(result.updated, false);
   assert.equal(sandbox.context, 'new');
 }}
 """
-    subprocess.run(["node", "--input-type=module"], input=script, check=True, capture_output=True, text=True)
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, capture_output=True, text=True)

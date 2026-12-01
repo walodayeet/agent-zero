@@ -14,7 +14,7 @@ class PluginValidatorQueue(ApiHandler):
         if not ctxid or not text:
             return Response("Missing 'context' or 'text'.", 400)
 
-        context = AgentContext.get(ctxid)
+        context = AgentContext.use(ctxid)
         if context is None:
             return Response(f"Context {ctxid} not found.", 404)
 

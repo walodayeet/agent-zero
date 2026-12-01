@@ -54,8 +54,10 @@ def initialize_chats():
         import os
         import time
 
+        from helpers.dotenv import env_flag
+
         started = time.perf_counter()
-        if os.environ.get("A0_LAZY_CHATS", "0") == "1":
+        if env_flag("A0_LAZY_CHATS"):
             index = persist_chat.refresh_chat_index() or {}
             count = len(index.get("entries") or {})
             elapsed = time.perf_counter() - started
@@ -123,7 +125,9 @@ def initialize_preload():
         # when the embedding/vector-store preload is disabled (Linux default).
         defer.DeferredTask().start_task(preload.warm_skills)
         return None
-    if _llm_warmup_task is None:
+    if _llm_warmup_task is None and not (
+        __import__("os").environ.get("A0_PRELOAD_LLM_SYNC", "0") == "1"
+    ):
         # Separate task: importing LiteLLM must not delay the embedding/vector
         # store readiness that startup (and tests) wait on.
         _llm_warmup_task = defer.DeferredTask().start_task(preload.warmup_llm)

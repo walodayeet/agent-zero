@@ -5,8 +5,13 @@ from helpers import tokens
 
 class GetCtxWindow(ApiHandler):
     async def process(self, input: Input, request: Request) -> Output:
-        ctxid = input.get("context", [])
-        context = self.use_context(ctxid)
+        ctxid = input.get("context", "")
+        if not ctxid:
+            return {"content": "", "tokens": 0}
+        try:
+            context = self.use_context(ctxid, create_if_not_exists=False)
+        except Exception:
+            return {"content": "", "tokens": 0}
         agent = context.streaming_agent or context.agent0
         window = agent.get_data(agent.DATA_NAME_CTX_WINDOW)
         if not window or not isinstance(window, dict):

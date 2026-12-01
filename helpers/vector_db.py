@@ -123,8 +123,9 @@ class VectorDB:
             ids
         )  # existing docs to remove (prevents error)
         if rem_docs:
-            rem_ids = [doc.metadata["id"] for doc in rem_docs]  # ids to remove
-            await self.db.adelete(ids=rem_ids)
+            rem_ids = [doc.metadata.get("id") for doc in rem_docs if isinstance(getattr(doc, "metadata", None), dict) and doc.metadata.get("id")]
+            if rem_ids:
+                await self.db.adelete(ids=rem_ids)
         return rem_docs
 
 

@@ -1,7 +1,6 @@
 import re
 import sys
 import time
-from helpers import files
 
 def sanitize_string(s: str, encoding: str = "utf-8") -> str:
     # Replace surrogates and invalid unicode with replacement character
@@ -12,11 +11,12 @@ def sanitize_string(s: str, encoding: str = "utf-8") -> str:
 def calculate_valid_match_lengths(first: bytes | str, second: bytes | str, 
                                   deviation_threshold: int = 5, 
                                   deviation_reset: int = 5, 
-                                  ignore_patterns: list[bytes|str] = [],
+                                  ignore_patterns: list[bytes|str] | None = None,
                                   debug: bool = False) -> tuple[int, int]:
     
     first_length = len(first)
     second_length = len(second)
+    patterns = ignore_patterns or []
 
     i, j = 0, 0
     deviations = 0
@@ -26,8 +26,11 @@ def calculate_valid_match_lengths(first: bytes | str, second: bytes | str,
     def skip_ignored_patterns(s, index):
         """Skip characters in `s` that match any pattern in `ignore_patterns` starting from `index`."""
         while index < len(s):
-            for pattern in ignore_patterns:
-                match = re.match(pattern, s[index:])
+            for pattern in patterns:
+                try:
+                    match = re.match(pattern, s[index:])
+                except TypeError:
+                    continue
                 if match:
                     index += len(match.group(0))
                     break
@@ -99,6 +102,9 @@ def calculate_valid_match_lengths(first: bytes | str, second: bytes | str,
 def format_key(key: str) -> str:
     """Format a key string to be more readable.
     Converts camelCase and snake_case to Title Case with spaces."""
+    key = str(key or "")
+    if not key:
+        return ""
     # First replace non-alphanumeric with spaces
     result = ''.join(' ' if not c.isalnum() else c for c in key)
     
@@ -114,6 +120,8 @@ def format_key(key: str) -> str:
     return ' '.join(word.capitalize() for word in formatted.split())
 
 def dict_to_text(d: dict) -> str:
+    if not isinstance(d, dict):
+        return str(d or "")
     parts = []
     for key, value in d.items():
         parts.append(f"{format_key(str(key))}:")
@@ -126,10 +134,12 @@ def truncate_text(text: str, length: int, at_end: bool = True, replacement: str 
     orig_length = len(text)
     if orig_length <= length:
         return text
+    if length <= 0:
+        return replacement
     if at_end:
-         return text[:length] + replacement
+        return text[:length] + replacement
     else:
-        return replacement + text[-length:]
+        return replacement + (text[-length:] if length > 0 else "")
     
 def truncate_text_by_ratio(text: str, threshold: int, replacement: str = "...", ratio: float = 0.5) -> str:
     """Truncate text with replacement at a specified ratio position."""
@@ -148,7 +158,7 @@ def truncate_text_by_ratio(text: str, threshold: int, replacement: str = "...", 
     # Handle edge cases for efficiency
     if ratio == 0.0:
         # Replace from start: "...text"
-        return replacement + text[-available_space:]
+        return replacement + (text[-available_space:] if available_space > 0 else "")
     elif ratio == 1.0:
         # Replace from end: "text..."
         return text[:available_space] + replacement
@@ -156,10 +166,13 @@ def truncate_text_by_ratio(text: str, threshold: int, replacement: str = "...", 
         # Replace in middle based on ratio
         start_len = int(available_space * ratio)
         end_len = available_space - start_len
-        return text[:start_len] + replacement + text[-end_len:]
+        return text[:start_len] + replacement + (text[-end_len:] if end_len > 0 else "")
 
 
 def replace_file_includes(text: str, placeholder_pattern: str = r"§§include\(([^)]+)\)") -> str:
+    # Imported here because helpers.files imports sanitize_string from this module
+    from helpers import files
+
     # Replace include aliases with file content
     if not text:
         return text

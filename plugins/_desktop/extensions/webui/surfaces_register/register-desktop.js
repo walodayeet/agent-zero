@@ -1,4 +1,10 @@
-import { store as desktopStore } from "/plugins/_desktop/webui/desktop-store.js";
+// Registration runs before the workspace paints; desktop-store is ~100 KB of
+// websocket/api surface code. Load it on first use only.
+let desktopStorePromise = null;
+function desktopStore() {
+  desktopStorePromise ||= import("/plugins/_desktop/webui/desktop-store.js").then((m) => m.store);
+  return desktopStorePromise;
+}
 
 function waitForElement(selector, timeoutMs = 10000) {
   const found = document.querySelector(selector);
@@ -27,23 +33,24 @@ export default async function registerDesktopSurface(surfaces) {
     order: 20,
     modalPath: "/plugins/_desktop/webui/main.html",
     async beginDockHandoff() {
-      desktopStore.beforeDesktopHostHandoff?.();
+      (await desktopStore()).beforeDesktopHostHandoff?.();
     },
     async finishDockHandoff(payload = {}) {
-      if (payload.opened !== false) desktopStore.afterDesktopHostShown?.({ source: "dock" });
+      if (payload.opened !== false) (await desktopStore()).afterDesktopHostShown?.({ source: "dock" });
     },
     async cancelDockHandoff() {
-      desktopStore.cancelDesktopHostHandoff?.();
+      (await desktopStore()).cancelDesktopHostHandoff?.();
     },
     async open(payload = {}) {
       const panel = await waitForElement('[data-surface-id="desktop"] .office-panel');
       if (!panel) throw new Error("Desktop surface panel did not mount.");
-      await desktopStore.onMount?.(panel, { mode: "canvas" });
-      await desktopStore.onOpen?.(payload);
-      desktopStore.afterDesktopHostShown?.({ source: payload?.source || "canvas" });
+      const store = await desktopStore();
+      await store.onMount?.(panel, { mode: "canvas" });
+      await store.onOpen?.(payload);
+      store.afterDesktopHostShown?.({ source: payload?.source || "canvas" });
     },
     async close(payload = {}) {
-      desktopStore.beforeHostHidden?.({ unloadDesktop: payload?.reason === "mobile" });
+      (await desktopStore()).beforeHostHidden?.({ unloadDesktop: payload?.reason === "mobile" });
     },
   });
 }

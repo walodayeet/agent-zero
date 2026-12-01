@@ -1,4 +1,10 @@
-import { store as fileBrowserStore } from "/components/modals/file-browser/file-browser-store.js";
+// Registration runs before the workspace paints; the file browser store is
+// ~80 KB plus ace/file-tree. Load it on first use only.
+let fileBrowserStorePromise = null;
+function fileBrowserStore() {
+  fileBrowserStorePromise ||= import("/components/modals/file-browser/file-browser-store.js").then((m) => m.store);
+  return fileBrowserStorePromise;
+}
 
 function waitForElement(selector, timeoutMs = 3000) {
   const found = document.querySelector(selector);
@@ -26,19 +32,20 @@ export default async function registerFilesSurface(surfaces) {
     icon: "folder",
     order: 5,
     modalPath: "modals/file-browser/file-browser.html",
-    beginDockHandoff() {
-      fileBrowserStore.beginSurfaceHandoff?.();
+    async beginDockHandoff() {
+      (await fileBrowserStore()).beginSurfaceHandoff?.();
     },
-    finishDockHandoff(payload = {}) {
-      fileBrowserStore.finishSurfaceHandoff?.(payload);
+    async finishDockHandoff(payload = {}) {
+      (await fileBrowserStore()).finishSurfaceHandoff?.(payload);
     },
-    cancelDockHandoff() {
-      fileBrowserStore.cancelSurfaceHandoff?.();
+    async cancelDockHandoff() {
+      (await fileBrowserStore()).cancelSurfaceHandoff?.();
     },
     async open(payload = {}) {
       const panel = await waitForElement('[data-surface-id="files"] .file-browser-root');
       if (!panel) throw new Error("Files surface panel did not mount.");
-      await fileBrowserStore.openSurface(payload.path || payload.filePath || payload.directory || "");
+      const store = await fileBrowserStore();
+      await store.openSurface(payload.path || payload.filePath || payload.directory || "");
     },
   });
 }

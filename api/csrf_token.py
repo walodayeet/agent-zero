@@ -42,7 +42,10 @@ class GetCsrfToken(ApiHandler):
         return {
             "ok": True,
             "token": session["csrf_token"],
-            "runtime_id": runtime.get_runtime_id(),
+            # Must match the cookie name `csrf_protect` reads and the session
+            # cookie's prefix: a per-process id rotated both on restart, which
+            # 403'd every CSRF-protected POST until the client refetched.
+            "runtime_id": runtime.get_persistent_id(),
         }
 
     async def check_allowed_origin(self, request: Request):

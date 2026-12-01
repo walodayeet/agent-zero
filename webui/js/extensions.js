@@ -38,9 +38,12 @@ export const API_EXTENSION_EXCLUDED_ENDPOINTS = new Set([
   "/api/load_webui_extensions",
 ]);
 
+const _pendingJsImports = new Map();
+
 export function clearCache() {
   cache.clear(JS_CACHE_AREA);
   cache.clear(HTML_CACHE_AREA);
+  _pendingJsImports.clear();
 }
 
 function manifestExtensionPaths(assetType, extensionPoint) {
@@ -53,6 +56,21 @@ function manifestExtensionPaths(assetType, extensionPoint) {
 }
 
 /**
+ * Synchronously checks if an extension point has any registered JS extensions.
+ * Provides a zero-cost fast path on streaming/render hot paths when no extensions exist.
+ *
+ * @param {string} extensionPoint
+ * @returns {boolean}
+ */
+export function hasJsExtensions(extensionPoint) {
+  const cached = cache.get(JS_CACHE_AREA, extensionPoint, null);
+  if (cached != null) return cached.length > 0;
+  const manifest = manifestExtensionPaths("js", extensionPoint);
+  if (manifest != null) return manifest.length > 0;
+  return true; // Unknown until loaded via API
+}
+
+/**
  * Call all JS extensions for a given extension point.
  *
  * @param {string} extensionPoint
@@ -60,10 +78,22 @@ function manifestExtensionPaths(assetType, extensionPoint) {
  * @returns {Promise<void>}
  */
 export async function callJsExtensions(extensionPoint, ...data){
-  const extensions = cache.get(JS_CACHE_AREA, extensionPoint, null) || await loadJsExtensions(extensionPoint);
+  const cached = cache.get(JS_CACHE_AREA, extensionPoint, null);
+  if (cached != null && cached.length === 0) return;
+  const manifest = manifestExtensionPaths("js", extensionPoint);
+  if (manifest != null && manifest.length === 0) {
+    cache.add(JS_CACHE_AREA, extensionPoint, []);
+    return;
+  }
+
+  const extensions = cached || await loadJsExtensions(extensionPoint);
+  if (!extensions || extensions.length === 0) return;
+
   for(const extension of extensions){
     try{
-      await extension.module.default(...data);
+      if (typeof extension?.module?.default === "function") {
+        await extension.module.default(...data);
+      }
     }catch(error){
       console.error(`Error calling extension: ${extension.path}`, error);
     }
@@ -81,26 +111,57 @@ export async function loadJsExtensions(extensionPoint) {
     const cached = cache.get(JS_CACHE_AREA, extensionPoint, null);
     if (cached != null) return cached;
 
-    const manifestExtensions = manifestExtensionPaths("js", extensionPoint);
-    /** @type {WebuiExtension[]} */
-    let extensionPaths = manifestExtensions;
-    if (extensionPaths == null) {
-      /** @type {LoadWebuiExtensionsResponse} */
-      const response = await api.callJsonApi(`/api/load_webui_extensions`, {
-        extension_point: extensionPoint,
-        filters: ["*.js", "*.mjs"],
-      });
-      extensionPaths = response.extensions;
+    if (_pendingJsImports.has(extensionPoint)) {
+      return await _pendingJsImports.get(extensionPoint);
     }
-    /** @type {JsExtensionImport[]} */
-    const imports = await Promise.all(
-      extensionPaths.map(async (path) => ({
-        path,
-        module: await import(normalizePath(path))
-      }))
-    );
-    cache.add(JS_CACHE_AREA, extensionPoint, imports);
-    return imports;
+
+    const loadPromise = (async () => {
+      const manifestExtensions = manifestExtensionPaths("js", extensionPoint);
+      /** @type {WebuiExtension[]} */
+      let extensionPaths = manifestExtensions;
+      if (extensionPaths == null) {
+        /** @type {LoadWebuiExtensionsResponse} */
+        const response = await api.callJsonApi(`/api/load_webui_extensions`, {
+          extension_point: extensionPoint,
+          filters: ["*.js", "*.mjs"],
+        });
+        extensionPaths = response.extensions;
+      }
+      if (!Array.isArray(extensionPaths) || extensionPaths.length === 0) {
+        cache.add(JS_CACHE_AREA, extensionPoint, []);
+        return [];
+      }
+
+      // Per-extension load isolation: one failed import must not discard sibling contributions
+      const results = await Promise.allSettled(
+        extensionPaths.map(async (path) => {
+          const module = await import(normalizePath(path));
+          return { path, module };
+        })
+      );
+
+      /** @type {JsExtensionImport[]} */
+      const imports = [];
+      for (let i = 0; i < results.length; i++) {
+        const item = results[i];
+        if (item.status === "fulfilled" && item.value?.module) {
+          imports.push(item.value);
+        } else {
+          console.error(
+            `Error loading JS extension: ${extensionPaths[i]}`,
+            item.reason || "Module did not export a valid module object"
+          );
+        }
+      }
+
+      cache.add(JS_CACHE_AREA, extensionPoint, imports);
+      return imports;
+    })().finally(() => {
+      _pendingJsImports.delete(extensionPoint);
+    });
+
+    _pendingJsImports.set(extensionPoint, loadPromise);
+    return await loadPromise;
   } catch (error) {
     console.error("Error loading JS extensions:", error);
     return [];

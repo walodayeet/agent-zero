@@ -1,4 +1,5 @@
-import asyncio, contextvars, json, random, re, string, threading, time
+import asyncio, contextvars, json, os, random, re, string, sys, threading, time
+import inspect
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -22,6 +23,12 @@ from helpers import extension
 from helpers.turn_metrics import TurnMetrics
 from helpers import turn_journal
 from helpers.print_style import PrintStyle
+from helpers.native_preview import (
+    native_stream_display,
+    native_visible_text,
+    response_partial_text,
+    tool_preview_state,
+)
 
 from langchain_core.prompts import (
     ChatPromptTemplate,
@@ -36,6 +43,7 @@ from helpers.localization import Localization
 from helpers import extension
 from helpers.errors import RepairableException, InterventionException, HandledException
 from helpers.llm_result import (
+    unwrap_envelope_arguments,
     LLMResult,
     RESPONSE_METADATA_KEY,
     function_call_output_item,
@@ -45,8 +53,46 @@ from helpers.llm_result import (
 from helpers.litellm_transport import ResponsesTransport, TransportMode
 from helpers.responses_tools import build_responses_function_tools, original_tool_name
 
-_RESPONSE_STREAM_UPDATE_CHARS = 128
-_RESPONSE_STREAM_UPDATE_SECONDS = 0.05
+_NATIVE_TOOL_DESC_CHARS = 240
+_TOOL_DOC_HEADING = re.compile(r"^#{1,6}\s")
+
+
+def _compact_tool_description(description: str, *, has_parameters: bool = True) -> str:
+    """Shorten a tool doc for the native chat schema.
+
+    Sending the whole markdown doc a second time inside every function schema
+    costs ~20k prompt tokens per request (measured). Only compact when the schema
+    already declares the arguments; when `parameters.properties` is empty the prose
+    is the only place the argument names appear, so it must be kept verbatim.
+    """
+    text = str(description or "").strip()
+    if not text or not has_parameters:
+        return text
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    # Drop a leading markdown heading ("### tool_name"); other first lines are
+    # real purpose text (MCP/plugin tools) and must survive.
+    if _TOOL_DOC_HEADING.match(lines[0]):
+        lines = lines[1:]
+    summary = "\n".join(lines[:2])
+    limit = _NATIVE_TOOL_DESC_CHARS
+    if len(summary) > limit:
+        summary = summary[: limit - 1].rstrip() + "\u2026"
+    return summary
+
+
+_RESPONSE_STREAM_UPDATE_CHARS = 20
+_RESPONSE_STREAM_UPDATE_SECONDS = 0.04
+# Every emitted update re-masks and re-renders the entire accumulated text, so the
+# update count per stream must stay bounded; otherwise long reasoning is quadratic
+# and the UI freezes.
+_STREAM_MAX_UPDATES = 120
+
+
+def _stream_step(accumulated: int) -> int:
+    """Character step for the next stream update, widening with stream length."""
+    return max(_RESPONSE_STREAM_UPDATE_CHARS, accumulated // _STREAM_MAX_UPDATES)
 
 
 class AgentContextType(Enum):
@@ -59,6 +105,8 @@ class AgentContext:
 
     _contexts: dict[str, "AgentContext"] = {}
     _contexts_lock = threading.RLock()
+    # Ids handed out by `generate_id` but not registered yet.
+    _reserved_ids: set[str] = set()
     _counter: int = 0
     _notification_manager = None
 
@@ -87,6 +135,8 @@ class AgentContext:
             if existing:
                 AgentContext._contexts.pop(self.id, None)
             AgentContext._contexts[self.id] = self
+            # The id is now registered, so the reservation has done its job.
+            AgentContext._reserved_ids.discard(self.id)
         if existing and existing.task:
             existing.task.kill()
         if set_current:
@@ -104,8 +154,12 @@ class AgentContext:
         self.task: DeferredTask | None = None
         self.created_at = created_at or Localization.get().now()
         self.type = type
-        AgentContext._counter += 1
-        self.no = AgentContext._counter
+        # Assign the display number under the lock: two contexts created at the same
+        # moment used to read-modify-write `_counter` unsynchronised and could get
+        # the SAME `no`, which the sidebar uses as a row identity/fallback label.
+        with AgentContext._contexts_lock:
+            AgentContext._counter += 1
+            self.no = AgentContext._counter
         self.last_message = last_message or Localization.get().now()
 
         # initialize agent at last (context is complete now)
@@ -131,6 +185,21 @@ class AgentContext:
             AgentContext.set_current(id)
         else:
             AgentContext.set_current("")
+        return context
+
+    @staticmethod
+    def resolve(id: str):
+        """Return a live context, hydrating a saved chat on demand.
+
+        Unlike :meth:`use`, this never switches the thread's current context:
+        background handlers (integrations, schedulers, plugins) resolve a target
+        chat by id and must not retarget whatever is currently active.
+        """
+        context = AgentContext.get(id)
+        if not context and id:
+            from helpers import persist_chat
+
+            context = persist_chat.load_chat(id)
         return context
 
     @staticmethod
@@ -165,11 +234,18 @@ class AgentContext:
 
         while True:
             short_id = generate_short_id()
+            # Reserve the id INSIDE the lock so two concurrent callers cannot both
+            # observe it free. Returning from inside the `with` looked safe but did
+            # not reserve anything: the caller registers the context only later, so
+            # a second thread could pass the same check in between.
             with AgentContext._contexts_lock:
-                if short_id not in AgentContext._contexts:
-                    # Lazy chats: never reuse an id that still has a saved chat.
-                    if not persist_chat.chat_file_exists(short_id):
-                        return short_id
+                if short_id in AgentContext._contexts or short_id in AgentContext._reserved_ids:
+                    continue
+                # Lazy chats: never reuse an id that still has a saved chat.
+                if persist_chat.chat_file_exists(short_id):
+                    continue
+                AgentContext._reserved_ids.add(short_id)
+                return short_id
 
     @classmethod
     def get_notification_manager(cls):
@@ -184,8 +260,15 @@ class AgentContext:
     def remove(id: str):
         with AgentContext._contexts_lock:
             context = AgentContext._contexts.pop(id, None)
+            AgentContext._reserved_ids.discard(id)
         if context and context.task:
             context.task.kill()
+        if context:
+            # Never leave a background terminal/subordinate task running after its
+            # owning context is gone.
+            from helpers.task_runtime import cancel_context_tasks_sync
+
+            cancel_context_tasks_sync(context)
         return context
 
     def get_data(self, key: str, recursive: bool = True):
@@ -206,7 +289,12 @@ class AgentContext:
 
     # @extension.extensible
     def output(self):
+        # `output_data` is free-form, persisted per chat, and survives resets. It goes
+        # FIRST so it cannot shadow the canonical fields below: a stale
+        # `output_data["name"]` used to permanently override a real rename (and
+        # `id`, `running`, `paused` were hijackable the same way).
         return {
+            **self.output_data,
             "id": self.id,
             "name": self.name,
             "created_at": (
@@ -226,7 +314,6 @@ class AgentContext:
             ),
             "type": self.type.value,
             "running": self.is_running(),
-            **self.output_data,
         }
 
     @staticmethod
@@ -249,13 +336,59 @@ class AgentContext:
         return items
 
     @extension.extensible
+    def status_step(
+        self,
+        heading: str = "",
+        content: str = "",
+        type: str = "util",
+        kvps: dict | None = None,
+        id: str | None = None,
+        bind_to_turn: bool = False,
+        **kwargs,
+    ):
+        """Create a collapsible process/status step bound to this context."""
+        from helpers.status_step import StatusStep
+
+        return StatusStep(
+            context=self,
+            heading=heading,
+            content=content,
+            type=type,
+            kvps=kvps,
+            step_id=id,
+            bind_to_turn=bind_to_turn,
+            **kwargs,
+        )
+
+    @extension.extensible
     def kill_process(self):
         if self.task:
             self.task.kill()
 
     @extension.extensible
     def reset(self):
+        from helpers import message_queue as _message_queue
+        from helpers import task_runtime
+
+        task_runtime.clear_pending_wakes(self)
+        task_runtime.resume_wakes(self)
+        # A reset chat must not inherit a backlog of queued messages. Clearing the
+        # log drops the chat's visible history; the queue is dropped with it, and
+        # the UI mirror is refreshed by the dirty mark below.
+        _message_queue.clear(self)
+        try:
+            from helpers.state_monitor_integration import mark_dirty_for_context
+
+            mark_dirty_for_context(self.id, reason="chat_reset")
+        except Exception:
+            pass
         self.kill_process()
+        try:
+            from helpers.status_step import finalize_status_steps_for_context
+
+            finalize_status_steps_for_context(self, status="stopped")
+        except Exception:
+            pass
         self.log.reset()
         self.agent0 = Agent(0, self.config, self)
         self.streaming_agent = None
@@ -283,17 +416,21 @@ class AgentContext:
 
         current_agent = self.get_agent()
 
-        if self.task and self.task.is_alive():
-            # set intervention messages to agent(s):
-            intervention_agent = current_agent
-            while intervention_agent and broadcast_level != 0:
-                intervention_agent.intervention = msg
-                broadcast_level -= 1
-                intervention_agent = intervention_agent.data.get(
-                    Agent.DATA_NAME_SUPERIOR, None
-                )
-        else:
-            self.task = self.run_task(self._process_chain, current_agent, msg)
+        # Atomic check-then-start: two concurrent sends both saw "not alive" and
+        # both started a monologue, which cancelled one turn and interleaved the
+        # journal. The second message must go down the intervention branch.
+        with AgentContext._contexts_lock:
+            if self.task and self.task.is_alive():
+                # set intervention messages to agent(s):
+                intervention_agent = current_agent
+                while intervention_agent and broadcast_level != 0:
+                    intervention_agent.intervention = msg
+                    broadcast_level -= 1
+                    intervention_agent = intervention_agent.data.get(
+                        Agent.DATA_NAME_SUPERIOR, None
+                    )
+            else:
+                self.task = self.run_task(self._process_chain, current_agent, msg)
 
         return self.task
 
@@ -403,6 +540,66 @@ def _is_fallback_error(exc: Exception) -> bool:
     return False
 
 
+def _loop_timing_mark(stage: str) -> None:
+    """Opt-in stage marks for inter-call latency (A0_PROMPT_TIMING=1)."""
+    if os.environ.get("A0_PROMPT_TIMING") != "1":
+        return
+    try:
+        import tempfile
+
+        with open(os.path.join(tempfile.gettempdir(), "a0-prompt-timing.log"), "a") as fh:
+            fh.write(f"{time.time():.3f} loop {stage}\n")
+    except Exception:
+        pass
+
+
+def _journal_args(tool_args: dict | None) -> dict:
+    """Compact, maskable arg signature for the turn journal (failure clustering).
+
+    Kept small: keys plus a JSON-shaped rendering capped at 400 chars. The
+    diagnostics `failure_audit` tool groups failures by this, so an error class
+    stays recognisable without storing whole commands.
+    """
+    if not isinstance(tool_args, dict) or not tool_args:
+        return {}
+    try:
+        rendered = json.dumps(tool_args, sort_keys=True, default=str)
+    except Exception:
+        rendered = str(tool_args)
+    if len(rendered) > 400:
+        rendered = rendered[:400] + "…"
+    try:
+        from helpers.secrets import get_secrets_manager
+
+        rendered = get_secrets_manager(AgentContext.current()).mask_values(rendered)
+    except Exception:
+        pass
+    return {"args": rendered, "arg_keys": sorted(str(key) for key in tool_args)}
+
+
+def _response_item_slot(loop_data):
+    """Persistent home for the live answer bubble (params_temporary resets per iteration)."""
+    params = getattr(loop_data, "params_persistent", None)
+    return params if isinstance(params, dict) else loop_data.params_temporary
+
+
+def get_response_item(loop_data):
+    """The answer-bubble log item for this turn, wherever it currently lives."""
+    slot = _response_item_slot(loop_data)
+    item = slot.get("log_item_response")
+    if item is None:
+        item = loop_data.params_temporary.get("log_item_response")
+        if item is not None:
+            slot["log_item_response"] = item
+    return item
+
+
+def set_response_item(loop_data, item):
+    """Store the answer-bubble log item for the rest of the turn."""
+    _response_item_slot(loop_data)["log_item_response"] = item
+    loop_data.params_temporary["log_item_response"] = item
+
+
 class Agent:
 
     DATA_NAME_SUPERIOR = "_superior"
@@ -434,31 +631,105 @@ class Agent:
 
         extension.call_extensions_sync("agent_init", self)
 
+    def _persist_post_mortem(self, status: str) -> None:
+        """Persist the chat when the turn ended without running extension hooks."""
+        task = getattr(self.context, "task", None)
+        if status not in ("stopped", "error") and task and task.is_alive():
+            return
+        from helpers import persist_chat
+
+        persist_chat.save_tmp_chat(self.context)
+
+    def _finalize_generating_step(self, status: str) -> None:
+        """Close every still-spinning step when the turn left it behind."""
+        # A completed turn is not a stop: superseded steps read "Superseded", the
+        # last step of a stopped/failed turn reads "Stopped"/"Failed".
+        label = {"stopped": "Stopped", "error": "Failed"}.get(status, "Done")
+        markers = ("Reasoning", "Thinking", "Calling LLM", "Running")
+
+        loop_data = getattr(self, "loop_data", None)
+        current = None
+        if loop_data is not None:
+            current = (getattr(loop_data, "params_temporary", None) or {}).get(
+                "log_item_generating"
+            )
+
+        targets = []
+        if current is not None:
+            targets.append(current)
+        try:
+            for other in list(getattr(getattr(self.context, "log", None), "logs", []) or [])[getattr(self, "_turn_log_start", 0):]:
+                if other is not current:
+                    targets.append(other)
+        except Exception:
+            pass
+
+        for item in targets:
+            heading = str(getattr(item, "heading", "") or "")
+            if not heading or "Responded" in heading or heading.endswith(label):
+                continue
+            post_mortem = status in ("stopped", "error")
+            if item is not current and not any(marker in heading for marker in markers):
+                continue
+            if item is current and not post_mortem and not any(
+                marker in heading for marker in markers
+            ):
+                continue
+            step_label = label if item is current else "Superseded"
+            try:
+                item.update(heading=f"{self.agent_name}: {step_label}")
+            except Exception:
+                pass
+
+    def _reset_turn_counters(self) -> None:
+        """Per-turn budgets: errors/strikes from an earlier turn must not carry over."""
+        self._repairable_tool_errors = 0
+        self._empty_answer_strikes = 0
+
     def _journal_ctx(self) -> str:
         return getattr(getattr(self, "context", None), "id", "")
 
     @extension.extensible
     async def monologue(self):
-        # The static system prompt is stable for the duration of one turn.
-        # Reuse it so tool-result -> next-model-call does not re-render tools,
-        # skills, presets and prompt includes every iteration.
+        # The static system prompt is stable for the duration of ONE turn.
+        # Do NOT carry it across turns: `system_prompt` extensions also write
+        # `loop_data.protocol_persistent` (project instructions, AGENTS.md) and
+        # `params_temporary["responses_prompt_replacements"]`, and `loop_data` is
+        # rebuilt per monologue — a cross-turn cache hit would silently drop those.
         self._system_prompt_cache = None
+        # One fingerprint per turn: a mid-turn change (a skill load, a config
+        # touch) must not rebuild the system prompt in the middle of a tool loop.
+        self._prompt_fingerprint_turn = ""
+        self._prompt_token_ratio = None
         self._turn_started = time.perf_counter()
+        self._turn_active = True
+        self._reset_turn_counters()
+        # Log index at the start of this monologue (not of each retry attempt):
+        # cleanup must still see rows minted by an attempt that failed and was
+        # retried, or a dangling "Calling LLM..." row survives the turn and the
+        # WebUI keeps showing a phantom working step.
+        self._turn_log_start = len(
+            getattr(getattr(self.context, "log", None), "logs", ())
+        )
         try:
             _metrics_model = getattr(self.get_chat_model(), "model_name", "")
         except Exception:
             _metrics_model = ""
-        self._turn_metrics = TurnMetrics(self._journal_ctx(), _metrics_model)
-        turn_journal.append(self._journal_ctx(), "turn_start")
-        _turn_status = "ok"
         while True:
+            # Each outer iteration is a turn attempt: an intervention restarts the
+            # loop, so start/journal/metrics must live inside it to pair up.
+            self._turn_metrics = TurnMetrics(self._journal_ctx(), _metrics_model)
+            turn_journal.append(self._journal_ctx(), "turn_start")
+            _turn_status = "ok"
             try:
                 # loop data dictionary to pass to extensions
                 self.loop_data = LoopData(user_message=self.last_user_message)
                 # call monologue_start extensions
+                _loop_timing_mark("monologue_start_begin")
                 await extension.call_extensions_async(
                     "monologue_start", self, loop_data=self.loop_data
                 )
+                _loop_timing_mark("monologue_start_done")
 
                 printer = PrintStyle(italic=True, font_color="#b3ffd9", padding=False)
 
@@ -467,17 +738,27 @@ class Agent:
 
                     self.context.streaming_agent = self  # mark self as current streamer
                     self.loop_data.iteration += 1
+                    _loop_timing_mark(f"iter_start it={self.loop_data.iteration}")
                     self.loop_data.params_temporary = {}  # clear temporary params
                     last_response_stream_full = ""
                     last_response_stream_chars = 0
                     last_response_stream_at = time.monotonic()
                     response_stream_pending = False
+                    last_reasoning_stream_full = ""
+                    last_reasoning_stream_chars = 0
+                    last_reasoning_stream_at = time.monotonic()
+                    reasoning_stream_pending = False
+                    # Per-turn transport decision; never inherit it from the last turn.
+                    self._native_chat_tools = False
+                    self._native_responses_turn = False
 
                     # call message_loop_start extensions
                     await extension.call_extensions_async(
                         "message_loop_start", self, loop_data=self.loop_data
                     )
+                    _loop_timing_mark(f"loop_start_ext_done it={self.loop_data.iteration}")
                     await self.handle_intervention()
+                    _loop_timing_mark(f"intervention_done it={self.loop_data.iteration}")
 
                     try:
                         try:
@@ -504,6 +785,7 @@ class Agent:
                             ) or int(__import__("os").environ.get("A0_TURN_TIMEOUT", "0"))
                         except Exception:
                             _turn_timeout = int(__import__("os").environ.get("A0_TURN_TIMEOUT", "0"))
+                        _loop_timing_mark(f"limits_done it={self.loop_data.iteration}")
                         if _turn_timeout > 0 and time.perf_counter() - self._turn_started > _turn_timeout:
                             _turn_status = "timeout"
                             turn_journal.append(self._journal_ctx(), "turn_timeout", limit=_turn_timeout)
@@ -517,15 +799,27 @@ class Agent:
 
                         # prepare LLM chain (model, system, history)
                         prompt = await self.prepare_prompt(loop_data=self.loop_data)
+                        _loop_timing_mark(f"prompt_ready it={self.loop_data.iteration}")
 
                         # call before_main_llm_call extensions
                         await extension.call_extensions_async(
                             "before_main_llm_call", self, loop_data=self.loop_data
                         )
                         await self.handle_intervention()
-
+                        # Prompt is built; the next visible wait is the provider.
+                        # Keep the label honest so "Building prompt" cannot cover
+                        # a slow model call. Stub contexts in tests may have no log.
+                        try:
+                            log = getattr(self.context, "log", None)
+                            if log is not None:
+                                log.set_progress("Calling model", active=True)
+                        except Exception:
+                            pass
+                        _loop_timing_mark(f"llm_call it={self.loop_data.iteration}")
 
                         async def reasoning_callback(chunk: str, full: str):
+                            nonlocal last_reasoning_stream_full, last_reasoning_stream_chars
+                            nonlocal last_reasoning_stream_at, reasoning_stream_pending
                             await self.handle_intervention()
                             if chunk == full:
                                 printer.print("Reasoning: ")  # start of reasoning
@@ -540,8 +834,24 @@ class Agent:
                             # Stream masked chunk after extensions processed it
                             if stream_data.get("chunk"):
                                 printer.stream(stream_data["chunk"])
-                            # Use the potentially modified full text for downstream processing
-                            await self.handle_reasoning_stream(stream_data["full"])
+                            # Log/UI updates re-render the whole reasoning text, so they
+                            # must stay bounded: a per-token update is quadratic and
+                            # froze the UI on long reasoning blocks.
+                            last_reasoning_stream_full = stream_data["full"]
+                            reasoning_stream_pending = True
+                            now = time.monotonic()
+                            if (
+                                len(full) - last_reasoning_stream_chars
+                                >= _stream_step(len(full))
+                                or now - last_reasoning_stream_at
+                                >= _RESPONSE_STREAM_UPDATE_SECONDS
+                            ):
+                                await self.handle_reasoning_stream(last_reasoning_stream_full)
+                                last_reasoning_stream_chars = len(full)
+                                last_reasoning_stream_at = time.monotonic()
+                                reasoning_stream_pending = False
+
+                        tool_scanner = extract_tools.ToolRequestScanner()
 
                         async def stream_callback(chunk: str, full: str):
                             nonlocal last_response_stream_full, last_response_stream_chars
@@ -558,26 +868,108 @@ class Agent:
                                 loop_data=self.loop_data,
                                 stream_data=stream_data,
                             )
-                            tool_request = extract_tools.extract_tool_request(full)
-                            if tool_request is not None:
-                                try:
-                                    await self.validate_tool_request(tool_request)
-                                except Exception:
-                                    pass
-                                else:
-                                    await self.handle_response_stream(stream_data["full"])
-                                    response_stream_pending = False
-                                    return full.strip()
+                            # Only pay for a full scan/parse once the stream has
+                            # actually closed one complete root object. Native turns
+                            # dispatch through function_calls; their streamed preview
+                            # is a balanced envelope and must not stop the stream.
+                            if not getattr(self, "_native_chat_tools", False) and tool_scanner.feed(full):
+                                tool_request = extract_tools.extract_tool_request(full)
+                                if tool_request is not None:
+                                    try:
+                                        await self.validate_tool_request(tool_request)
+                                    except Exception:
+                                        pass
+                                    else:
+                                        await self.handle_response_stream(stream_data["full"])
+                                        response_stream_pending = False
+                                        return full.strip()
 
                             # Stream masked chunk after extensions processed it
                             if stream_data.get("chunk"):
                                 printer.stream(stream_data["chunk"])
                             last_response_stream_full = stream_data["full"]
                             response_stream_pending = True
+                            if getattr(self, "_native_chat_tools", False):
+                                # Retitle the live step as soon as the tool call's
+                                # arguments start streaming; otherwise the row only
+                                # appears once the call already finished.
+                                preview_state = tool_preview_state(
+                                    stream_data.get("chunk")
+                                ) or tool_preview_state(full)
+                                if preview_state:
+                                    self._native_tool_step(preview_state)
+                                now_native = time.monotonic()
+                                if (
+                                    len(full) - last_response_stream_chars
+                                    >= _stream_step(len(full))
+                                    or now_native - last_response_stream_at
+                                    >= _RESPONSE_STREAM_UPDATE_SECONDS
+                                ):
+                                    # The bubble shows public text only. `full` is
+                                    # the raw provider stream and can include the
+                                    # tool-call envelope, so it is never written verbatim.
+                                    #
+                                    # Precedence matters: commentary is the text that
+                                    # *preceded* the envelope and stops growing the moment
+                                    # the answer call starts. Letting it win left the
+                                    # bubble frozen on a "Let me ..." preamble while the
+                                    # answer streamed invisibly — the "answer shows up out
+                                    # of nowhere" report. The partial `text` argument is
+                                    # the answer, live, so it wins once it has content.
+                                    display = native_stream_display(full)
+                                    # Keep the meanings apart for the two other readers:
+                                    # `tools/response.py::_fallback_text` wants the answer
+                                    # when the call arrives empty, while the step detail
+                                    # (`message_loop_result/_40_native_thoughts`) wants the
+                                    # preamble it always showed.
+                                    self.loop_data.params_temporary[
+                                        "_native_answer_preview"
+                                    ] = response_partial_text(full)
+                                    self.loop_data.params_temporary[
+                                        "_native_commentary"
+                                    ] = native_visible_text(full)
+                                    if display and not self.loop_data.params_temporary.get(
+                                        "_native_heading_set"
+                                    ):
+                                        # Title the generation log once, instead of
+                                        # leaving "Calling LLM..." for the whole turn.
+                                        self.loop_data.params_temporary[
+                                            "_native_heading_set"
+                                        ] = True
+                                        from extensions.python.before_main_llm_call._10_log_for_stream import (
+                                            build_heading,
+                                        )
+
+                                        gen_item = self.loop_data.params_temporary.get(
+                                            "log_item_generating"
+                                        )
+                                        if gen_item is not None:
+                                            gen_item.update(
+                                                heading=build_heading(
+                                                    self, "Responding..."
+                                                )
+                                            )
+                                    if display:
+                                        await self._native_bubble_write(display)
+                                        await extension.call_extensions_async(
+                                            "response_stream",
+                                            self,
+                                            loop_data=self.loop_data,
+                                            text=display,
+                                            parsed={
+                                                "headline": "Responding",
+                                                "tool_name": "response",
+                                                "tool_args": {"text": display},
+                                            },
+                                        )
+                                    last_response_stream_chars = len(full)
+                                    last_response_stream_at = now_native
+                                response_stream_pending = False
+                                return None
                             now = time.monotonic()
                             if (
                                 len(full) - last_response_stream_chars
-                                >= _RESPONSE_STREAM_UPDATE_CHARS
+                                >= _stream_step(len(full))
                                 or now - last_response_stream_at
                                 >= _RESPONSE_STREAM_UPDATE_SECONDS
                             ):
@@ -592,8 +984,12 @@ class Agent:
                             response_callback=stream_callback,
                             reasoning_callback=reasoning_callback,
                         )
+                        _loop_timing_mark(f"llm_returned it={self.loop_data.iteration}")
                         agent_response = llm_result.response
                         await self.handle_intervention(agent_response)
+
+                        if reasoning_stream_pending:
+                            await self.handle_reasoning_stream(last_reasoning_stream_full)
 
                         if response_stream_pending:
                             await self.handle_response_stream(last_response_stream_full)
@@ -607,6 +1003,7 @@ class Agent:
                         await extension.call_extensions_async(
                             "response_stream_end", self, loop_data=self.loop_data
                         )
+                        _loop_timing_mark(f"stream_end it={self.loop_data.iteration}")
 
                         await self.handle_intervention(agent_response)
 
@@ -617,17 +1014,36 @@ class Agent:
                             loop_data=self.loop_data,
                             result_data=result_data,
                         )
+                        _loop_timing_mark(f"loop_result it={self.loop_data.iteration}")
                         if result_data.get("skip_default_processing"):
+                            # An extension may already have delivered the answer
+                            # (reasoning-only turns: the model wrote it inside its
+                            # reasoning). Return it to end the turn rather than
+                            # iterating into another model call for the same text.
+                            if result_data.get("answer_attempted"):
+                                delivered = result_data.get("response_delivered")
+                                if not isinstance(delivered, str) or not delivered:
+                                    # Returning an empty string does not break the
+                                    # loop, which silently reinstates the extra
+                                    # model call this path exists to prevent. Fail
+                                    # loudly instead of looping forever.
+                                    raise RuntimeError(
+                                        "response delivery was attempted but produced "
+                                        "no text; refusing to re-call the model"
+                                    )
+                                return delivered
                             continue
 
                         agent_response = llm_result.response
                         log_item = self.loop_data.params_temporary.get("log_item_generating")
+                        _loop_timing_mark(f"hist_ai_begin it={self.loop_data.iteration}")
                         assistant_message = self.hist_add_ai_response(
                             agent_response,
                             id=log_item.id if log_item else "",
                             llm_result=llm_result,
                         )
                         tools_result = await self.process_llm_result_tools(llm_result)
+                        _loop_timing_mark(f"tools_done it={self.loop_data.iteration}")
                         if tools_result:  # final response of message loop available
                             return tools_result  # break the execution if the task is done
 
@@ -645,16 +1061,61 @@ class Agent:
 
 
             # exceptions outside message loop:
+            except asyncio.CancelledError:
+                # User stop (context.kill_process -> task.cancel). Not a success.
+                _turn_status = "stopped"
+                raise
             except Exception as e:
-                _turn_status = "error"
+                # A user message arriving mid-turn is an intervention, not a
+                # failure: label it so metrics/failure_audit do not count it.
+                _turn_status = (
+                    "intervened" if isinstance(e, InterventionException) else "error"
+                )
                 await self.handle_exception("monologue", e)
             finally:
+                # Finalize any status steps created during the turn before marking turn inactive
+                try:
+                    from helpers.status_step import finalize_status_steps_for_agent
+
+                    finalize_status_steps_for_agent(self, status=_turn_status)
+                except Exception:
+                    pass
+                self._turn_active = False
                 self.context.streaming_agent = None  # unset current streamer
+                # A stopped turn kills the task, so the post-mortem gate below skips
+                # monologue_end extensions and the step would spin forever.
+                try:
+                    self._finalize_generating_step(_turn_status)
+                except Exception:
+                    pass
+                # A killed task skips message_loop_end/_90_save_chat as well, so a chat
+                # stopped on its first turn would never reach disk. Sync save only:
+                # awaiting here during cancellation unwind can skip turn_end.
+                try:
+                    self._persist_post_mortem(_turn_status)
+                except Exception:
+                    pass
                 # call monologue_end extensions
                 if self.context.task and self.context.task.is_alive(): # don't call extensions post mortem
                     await extension.call_extensions_async(
-                        "monologue_end", self, loop_data=self.loop_data
+                        "monologue_end",
+                        self,
+                        loop_data=self.loop_data,
+                        turn_status=_turn_status,
                     )  # type: ignore
+                # Authoritative end-of-turn reset. `Log.set_progress(..., active=True)`
+                # is the default for EVERY logged item, and plugins emit
+                # informational steps from their own monologue_end hook (LCM turn
+                # node, skill self-evolve, subagent status). Relying on an ordered
+                # extension to clear the flag was fragile: renaming it to `_99`
+                # still loses to any later hook, and while the flag stayed set the
+                # WebUI never rendered END, the final step count, or the duration.
+                # Clearing it here, after every extension has run, cannot be
+                # overtaken.
+                try:
+                    self.context.log.set_initial_progress()
+                except Exception:
+                    pass
                 try:
                     await extension.call_extensions_async(
                         "turn_metrics", self, metrics=self._turn_metrics
@@ -680,71 +1141,115 @@ class Agent:
             except Exception:
                 pass
 
-        # call extensions before setting prompts
-        await extension.call_extensions_async(
-            "message_loop_prompts_before", self, loop_data=loop_data
-        )
-        _pt("prompts_before done")
+        # Memoize subagent path resolution for the whole prompt build, not just
+        # `get_system_prompt`. The system prompt is cached across iterations, so
+        # on warm turns its path scope never opens -- and every later hook that
+        # resolves paths (`RecallRelevantSkills` most of all) paid full disk
+        # resolution: 1.1 s of pre-LLM latency in `message_loop_prompts_after`.
+        from helpers import subagents as _subagents
 
-        # set system prompt and message history
-        responses_history.start_prompt(loop_data)
-        cached_system = getattr(self, "_system_prompt_cache", None)
-        if cached_system is None:
-            cached_system = await self.get_system_prompt(self.loop_data)
-            self._system_prompt_cache = list(cached_system)
-        loop_data.system = list(cached_system)
-        loop_data.history_output = self.history.output()
-        _pt("system+history done")
+        _path_scope = _subagents.path_scope()
+        _path_scope.__enter__()
+        try:
+            # call extensions before setting prompts
+            await extension.call_extensions_async(
+                "message_loop_prompts_before", self, loop_data=loop_data
+            )
+            _pt("prompts_before done")
 
-        # and allow extensions to edit them
-        await extension.call_extensions_async(
-            "message_loop_prompts_after", self, loop_data=loop_data
-        )
-        _pt("prompts_after done")
+            # set system prompt and message history
+            responses_history.start_prompt(loop_data)
+            from helpers import prompt_cache
 
-        # concatenate system prompt and remove JSON fence markers from examples
-        system_text = files.remove_code_fences(
-            "\n\n".join(loop_data.system), language="json"
-        )
+            fingerprint = getattr(self, "_prompt_fingerprint_turn", "") or prompt_cache.fingerprint(self)
+            self._prompt_fingerprint_turn = fingerprint
+            previous = getattr(self, "_system_prompt_fingerprint", "")
+            if previous and previous != fingerprint:
+                self._system_prompt_cache = None
+            self._system_prompt_fingerprint = fingerprint
+            # Per-Agent on purpose: `system_prompt` extensions inject per-context state
+            # (superordinate parent/children/roles, email handler context), so the
+            # fingerprint — which only covers files, profile, project and model — is
+            # NOT a sufficient key for sharing the built prompt across agents.
+            _pt("fingerprint done")
+            cached_system = getattr(self, "_system_prompt_cache", None)
+            if cached_system is None:
+                cached_system = await self.get_system_prompt(self.loop_data)
+                self._system_prompt_cache = list(cached_system)
+            loop_data.system = list(cached_system)
+            _pt("system done")
+            loop_data.history_output = self.history.output()
+            _pt("history done")
+            _pt("system+history done")
 
-        # join protocol and extras
-        protocol = self._build_context_message(
-            "agent.context.protocol.md",
-            "protocol",
-            {**loop_data.protocol_persistent, **loop_data.protocol_temporary},
-            include_empty=False,
-        )
-        extras = self._build_context_message(
-            "agent.context.extras.md",
-            "extras",
-            {**loop_data.extras_persistent, **loop_data.extras_temporary},
-            include_empty=True,
-        )
-        loop_data.protocol_temporary.clear()
-        loop_data.extras_temporary.clear()
+            # and allow extensions to edit them
+            await extension.call_extensions_async(
+                "message_loop_prompts_after", self, loop_data=loop_data
+            )
+            _pt("prompts_after done")
 
-        # convert protocol + history + extras to LLM format
-        history_langchain: list[BaseMessage] = history.output_langchain(
-            protocol + loop_data.history_output + extras
-        )
+            # concatenate system prompt and remove JSON fence markers from examples
+            system_text = files.remove_code_fences(
+                "\n\n".join(loop_data.system), language="json"
+            )
 
-        # build full prompt from system prompt, protocol, message history and extras
-        full_prompt: list[BaseMessage] = [
-            SystemMessage(content=system_text),
-            *history_langchain,
-        ]
-        full_text = ChatPromptTemplate.from_messages(full_prompt).format()
-        responses_history.remember_prompt(loop_data, full_text, full_prompt[0], protocol)
+            # join protocol and extras
+            protocol = self._build_context_message(
+                "agent.context.protocol.md",
+                "protocol",
+                {**loop_data.protocol_persistent, **loop_data.protocol_temporary},
+                include_empty=False,
+            )
+            extras = self._build_context_message(
+                "agent.context.extras.md",
+                "extras",
+                {**loop_data.extras_persistent, **loop_data.extras_temporary},
+                include_empty=True,
+            )
+            loop_data.protocol_temporary.clear()
+            loop_data.extras_temporary.clear()
+
+            # convert protocol + history + extras to LLM format
+            history_langchain: list[BaseMessage] = history.output_langchain(
+                protocol + loop_data.history_output + extras
+            )
+
+            # build full prompt from system prompt, protocol, message history and extras
+            full_prompt: list[BaseMessage] = [
+                SystemMessage(content=system_text),
+                *history_langchain,
+            ]
+            full_text = ChatPromptTemplate.from_messages(full_prompt).format()
+            # Chat Completions never reads this replay snapshot; recording it costs a
+            # second full history conversion on every model iteration.
+            if responses_history.uses_responses_api(self):
+                responses_history.remember_prompt(loop_data, full_text, full_prompt[0], protocol)
+
+        finally:
+            _path_scope.__exit__(None, None, None)
 
         # store as last context window content
         _pt("render done")
+        # Exact counting is a cold tiktoken encode of the whole prompt (~1.2 s at
+        # 150k tokens) and the cache misses on every iteration because tool
+        # results change the text. Iteration 0 keeps the exact count — auto
+        # compaction and the UI read it once per turn — and later iterations
+        # scale the chars-per-token ratio measured on it.
+        if loop_data.iteration <= 0 or not getattr(self, "_prompt_token_ratio", None):
+            prompt_tokens = tokens.approximate_prompt_tokens(full_text)
+            self._prompt_token_ratio = (
+                prompt_tokens / len(full_text) if full_text else 0.0
+            )
+        else:
+            prompt_tokens = int(len(full_text) * self._prompt_token_ratio)
         self.set_data(
             Agent.DATA_NAME_CTX_WINDOW,
             {
                 "text": full_text,
-                "tokens": tokens.approximate_prompt_tokens(full_text),
+                "tokens": prompt_tokens,
             },
         )
+        _pt("tokens done")
 
         return full_prompt
 
@@ -955,11 +1460,36 @@ class Agent:
         return self.history.output_text(human_label="user", ai_label="assistant")
 
     @extension.extensible
+    def status_step(
+        self,
+        heading: str = "",
+        content: str = "",
+        type: str = "util",
+        kvps: dict | None = None,
+        id: str | None = None,
+        bind_to_turn: bool = True,
+        **kwargs,
+    ):
+        """Create a collapsible process/status step bound to this agent."""
+        from helpers.status_step import StatusStep
+
+        return StatusStep(
+            agent=self,
+            heading=heading,
+            content=content,
+            type=type,
+            kvps=kvps,
+            step_id=id,
+            bind_to_turn=bind_to_turn,
+            **kwargs,
+        )
+
+    @extension.extensible
     def get_chat_model(self):
         return None
 
     @extension.extensible
-    def get_utility_model(self):
+    def get_utility_model(self, purpose: str | None = None):
         return None
 
     @extension.extensible
@@ -973,8 +1503,15 @@ class Agent:
         message: str,
         callback: Callable[[str], Awaitable[None]] | None = None,
         background: bool = False,
+        purpose: str | None = None,
     ):
-        model = self.get_utility_model()
+        sig = inspect.signature(self.get_utility_model)
+        if "purpose" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            model = self.get_utility_model(purpose=purpose)
+        else:
+            model = self.get_utility_model()
 
         # call extensions
         call_data = {
@@ -983,6 +1520,7 @@ class Agent:
             "message": message,
             "callback": callback,
             "background": background,
+            "purpose": purpose,
         }
         await extension.call_extensions_async(
             "util_model_call_before", self, call_data=call_data
@@ -990,15 +1528,16 @@ class Agent:
 
         # propagate stream to callback if set
         async def stream_callback(chunk: str, total: str):
-            if call_data["callback"]:
+            if call_data.get("callback"):
                 await call_data["callback"](chunk)
 
-        response, _reasoning = await call_data["model"].unified_call(
+        target_model = call_data.get("model") or model
+        response, _reasoning = await target_model.unified_call(
             system_message=call_data["system"],
             user_message=call_data["message"],
-            response_callback=stream_callback if call_data["callback"] else None,
+            response_callback=stream_callback if call_data.get("callback") else None,
             rate_limiter_callback=(
-                self.rate_limiter_callback if not call_data["background"] else None
+                self.rate_limiter_callback if not call_data.get("background") else None
             ),
         )
 
@@ -1063,6 +1602,7 @@ class Agent:
     ) -> LLMResult:
         metrics = getattr(self, "_turn_metrics", None)
         started = time.perf_counter()
+        first_chunk_at = None
         turn_journal.append(self._journal_ctx(), "model_start")
 
         from plugins._model_config.helpers import model_config as _mc
@@ -1071,15 +1611,19 @@ class Agent:
         got_chunk = False
 
         async def _resp_wrapped(*args):
-            nonlocal got_chunk
+            nonlocal got_chunk, first_chunk_at
             got_chunk = True
+            if first_chunk_at is None:
+                first_chunk_at = time.perf_counter()
             if response_callback:
                 return await response_callback(*args)
             return None
 
         async def _reason_wrapped(*args):
-            nonlocal got_chunk
+            nonlocal got_chunk, first_chunk_at
             got_chunk = True
+            if first_chunk_at is None:
+                first_chunk_at = time.perf_counter()
             if reasoning_callback:
                 await reasoning_callback(*args)
 
@@ -1089,6 +1633,7 @@ class Agent:
                 candidates.append(_mc.build_chat_model_from_config(cfg))
             except Exception:
                 continue
+        _loop_timing_mark("candidates_ready")
 
         for index, candidate in enumerate(candidates):
             try:
@@ -1100,6 +1645,22 @@ class Agent:
                     explicit_caching=explicit_caching,
                     model_override=candidate,
                 )
+            except asyncio.CancelledError:
+                # Stop/kill during a model call: close the span so latency and
+                # failure accounting does not see an unterminated model_start.
+                turn_journal.append(
+                    self._journal_ctx(),
+                    "model_end",
+                    cancelled=True,
+                    duration_s=round(time.perf_counter() - started, 4),
+                )
+                if metrics:
+                    metrics.api(
+                        time.perf_counter() - started,
+                        error=True,
+                        iteration=getattr(getattr(self, "loop_data", None), "iteration", None),
+                    )
+                raise
             except Exception as exc:
                 can_retry = (
                     not got_chunk
@@ -1128,15 +1689,22 @@ class Agent:
                 )
                 continue
 
+            _first_chunk_s = (
+                round(first_chunk_at - started, 4) if first_chunk_at is not None else None
+            )
             turn_journal.append(
                 self._journal_ctx(),
                 "model_end",
                 duration_s=round(time.perf_counter() - started, 4),
+                usage=getattr(result, "usage", None) or {},
+                **({"first_chunk_s": _first_chunk_s} if _first_chunk_s is not None else {}),
             )
             if metrics:
                 metrics.api(
                     time.perf_counter() - started,
                     iteration=getattr(getattr(self, "loop_data", None), "iteration", None),
+                    usage=getattr(result, "usage", None),
+                    first_chunk_s=_first_chunk_s,
                 )
             return result
 
@@ -1155,13 +1723,20 @@ class Agent:
         model_kwargs = getattr(model, "kwargs", {}) if model else {}
         if isinstance(model_kwargs, dict) and model_kwargs.get("responses_delete_on_chat_delete") is False:
             self.set_data("responses_delete_on_chat_delete", False)
-        # native function tools are only sent through the Responses API
+        # Native tools: always for Responses, opt-in for Chat Completions.
         api_mode = model_kwargs.get("a0_api_mode") if isinstance(model_kwargs, dict) else None
-        response_tools, name_map = (
-            build_responses_function_tools(self)
-            if TransportMode.from_value(api_mode) is TransportMode.RESPONSES
-            else ([], {})
+        is_responses = TransportMode.from_value(api_mode) is TransportMode.RESPONSES
+        import os as _os
+
+        native_tools = (
+            is_responses
+            or _os.environ.get("A0_NATIVE_TOOLS", "0") == "1"
+            or bool(model_kwargs.get("a0_native_tools"))
         )
+        response_tools, name_map = (
+            build_responses_function_tools(self) if native_tools else ([], {})
+        )
+        _loop_timing_mark("function_tools_built")
         self.set_data(Agent.DATA_NAME_RESPONSES_TOOL_NAME_MAP, name_map)
 
         call_data = {
@@ -1182,14 +1757,19 @@ class Agent:
                 model,
                 history_counter,
             )
-        call_data["responses_local_input_items"] = ResponsesTransport.input_from_model_messages(
-            model,
-            messages,
-        )
+        # Only the Responses transports read these items; converting 300+ messages
+        # into Responses format on every Chat-Completions call costs ~0.8 s at
+        # 150k tokens and the result is dropped by _drop_responses_only_kwargs.
+        if is_responses or previous_state:
+            call_data["responses_local_input_items"] = (
+                ResponsesTransport.input_from_model_messages(model, messages)
+            )
+        _loop_timing_mark("input_items_ready")
 
         await extension.call_extensions_async(
             "chat_model_call_before", self, call_data=call_data
         )
+        _loop_timing_mark("model_call_hooks_done")
 
         turn_kwargs = {
             **responses_history.prepare_call(self, call_data),
@@ -1200,6 +1780,40 @@ class Agent:
                 "responses_local_input_items"
             ),
         }
+        _loop_timing_mark("tools_built")
+        self._native_chat_tools = bool(native_tools and not is_responses)
+        self._native_responses_turn = bool(native_tools and is_responses)
+        if native_tools and response_tools and not is_responses:
+            # `response` is excluded on purpose: Agent Zero answers with plain
+            # assistant content (which streams token-by-token) and the agent routes
+            # that text through the `response` tool itself. Providers that burst
+            # tool-call arguments at the end would otherwise freeze the answer pane.
+            action_tools = []
+            for t in response_tools:
+                if t.get("name") == "response":
+                    continue
+                # OpenAI /v1/chat/completions requires tools nested under `function`
+                if "function" not in t and "name" in t:
+                    action_tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": t["name"],
+                            "description": _compact_tool_description(
+                                t.get("description", ""),
+                                has_parameters=bool(
+                                    (t.get("parameters") or {}).get("properties")
+                                ),
+                            ),
+                            "parameters": t.get("parameters", {}),
+                        },
+                    })
+                else:
+                    action_tools.append(t)
+            turn_kwargs["tools"] = action_tools
+            turn_kwargs["tool_choice"] = "auto"
+            if _os.environ.get("A0_NATIVE_PARALLEL", "1") != "0":
+                turn_kwargs["parallel_tool_calls"] = True
+            turn_kwargs["a0_native_tools_prompt"] = True
         for key in (
             "responses_builtin_tools",
             "responses_state",
@@ -1330,7 +1944,9 @@ class Agent:
             await asyncio.sleep(0.1)
 
     async def process_llm_result_tools(self, llm_result: LLMResult):
+        _loop_timing_mark("builtin_items_begin")
         await self._log_response_builtin_items(llm_result)
+        _loop_timing_mark("builtin_items_done")
         if llm_result.function_calls:
             import os as _os
 
@@ -1347,7 +1963,9 @@ class Agent:
                 calls.append(
                     {
                         "tool_name": tool_name,
-                        "tool_args": function_call.arguments,
+                        "tool_args": unwrap_envelope_arguments(
+                            tool_name, function_call.arguments
+                        ),
                         "message": llm_result.response,
                         "raw_tool_name": tool_name,
                         "responses_item_factory": response_item_factory,
@@ -1387,6 +2005,11 @@ class Agent:
                     )
                     for call, tool in zip(calls, resolved)
                 ):
+                    PrintStyle.debug(
+                        "tool batch: "
+                        + ", ".join(call["tool_name"] for call in calls)
+                        + " (concurrent)"
+                    )
                     return await self._execute_tool_request_batch(
                         calls, prepared_tools=resolved
                     )
@@ -1403,7 +2026,10 @@ class Agent:
                 if result:
                     return result
             return None
-        if llm_result.builtin_items and not llm_result.response:
+        if (
+            llm_result.builtin_items
+            and extract_tools.extract_tool_request(llm_result.response) is None
+        ):
             return None
         message = llm_result.response
         if not message and llm_result.reasoning:
@@ -1412,27 +2038,73 @@ class Agent:
                 or extract_tools.is_misformatted_tool_request(llm_result.reasoning)
             ):
                 message = llm_result.reasoning
-        if (
-            llm_result.mode == "responses"
-            and isinstance(message, str)
-            and bool(message.strip())
-            and extract_tools.extract_tool_request(message) is None
-            and not extract_tools.is_misformatted_tool_request(message)
-        ):
-            return await self._execute_tool_request(
-                tool_name="response",
-                tool_args={"text": message},
-                message=message,
-            )
+        # Plain answers on native/Responses turns are delivered by process_tools
+        # (it sees the same text and owns the misformat fallback), so no promotion
+        # happens here: providers may also send a real tool call as text.
+        # Only native Chat-Completions turns answer as bare text that must become
+        # the response tool. Responses turns keep upstream's behaviour (the answer
+        # starts as thoughts and the repair extensions decide what to do next).
+        # A plain-text answer on a native turn is the answer, in every transport.
+        # Deferring it to the Responses repair path made a greeting cost two full
+        # model calls: the first answer was logged as a misformat warning and the
+        # model was asked again for the same text.
+        self._promote_plain_text = bool(
+            getattr(self, "_native_chat_tools", False)
+            or getattr(self, "_native_responses_turn", False)
+        )
         return await self.process_tools(message)
 
-    def _begin_tool_span(self, tool_name: str):
+    def _tool_error_response(self, exc: Exception):
+        """Repairable tool failure surfaced to the model instead of ending the turn.
+
+        Keep the text short: a formatted traceback in the tool result is noise the
+        model cannot act on and it floods the UI log.
+        """
+        from helpers.tool import Response as ToolResponse
+
+        detail = str(exc).strip() or type(exc).__name__
+        message = f"Error: {detail}"
+        try:
+            limit = int(os.environ.get("A0_REPAIRABLE_TOOL_ERROR_LIMIT", "3") or 3)
+        except ValueError:
+            limit = 3
+        self._repairable_tool_errors = int(getattr(self, "_repairable_tool_errors", 0)) + 1
+        if self._repairable_tool_errors >= max(1, limit):
+            # Repeated unusable tool calls mean the model cannot make progress;
+            # end the turn with a visible message instead of looping forever.
+            final = (
+                f"Stopped: {self._repairable_tool_errors} consecutive tool calls failed "
+                f"on invalid arguments. Last error: {detail}"
+            )
+            try:
+                PrintStyle(font_color="red", padding=True).print(final)
+            except Exception:
+                pass
+            return ToolResponse(message=final, break_loop=True)
+        PrintStyle(font_color="red", padding=True).print(message)
+        try:
+            log = getattr(self.loop_data, "current_tool", None)
+            if log is not None and getattr(log, "log", None) is not None:
+                log.log.update(content=message)
+        except Exception:
+            pass
+        return ToolResponse(message=message, break_loop=False)
+
+    def _begin_tool_span(self, tool_name: str, tool_args: dict | None = None):
         metrics = getattr(self, "_turn_metrics", None)
         started = time.perf_counter()
-        turn_journal.append(self._journal_ctx(), "tool_start", tool=tool_name)
+        turn_journal.append(
+            self._journal_ctx(),
+            "tool_start",
+            tool=tool_name,
+            **_journal_args(tool_args),
+        )
         return started, metrics
 
-    def _end_tool_span(self, tool_name: str, started: float, metrics, *, error: bool = False):
+    def _end_tool_span(
+        self, tool_name: str, started: float, metrics, *, error: bool = False,
+        tool_args: dict | None = None,
+    ):
         duration = round(time.perf_counter() - started, 4)
         turn_journal.append(
             self._journal_ctx(),
@@ -1440,6 +2112,7 @@ class Agent:
             tool=tool_name,
             error=error,
             duration_s=duration,
+            **_journal_args(tool_args),
         )
         if metrics:
             metrics.tool(
@@ -1458,7 +2131,7 @@ class Agent:
         responses_item_factory: Callable[[Any], dict[str, Any]] | None = None,
         prepared_tool: Any = None,
     ):
-        started, metrics = self._begin_tool_span(tool_name)
+        started, metrics = self._begin_tool_span(tool_name, tool_args)
         try:
             result = await self._execute_tool_request_impl(
                 tool_name=tool_name,
@@ -1468,10 +2141,12 @@ class Agent:
                 responses_item_factory=responses_item_factory,
                 prepared_tool=prepared_tool,
             )
-        except Exception:
-            self._end_tool_span(tool_name, started, metrics, error=True)
+        except BaseException:
+            # A stop (CancelledError) must close the span too, or the journal
+            # keeps the tool open forever and latency stats skew.
+            self._end_tool_span(tool_name, started, metrics, error=True, tool_args=tool_args)
             raise
-        self._end_tool_span(tool_name, started, metrics)
+        self._end_tool_span(tool_name, started, metrics, tool_args=tool_args)
         return result
 
     def _resolve_tool_for_call(
@@ -1561,21 +2236,79 @@ class Agent:
             PrintStyle(font_color="red", padding=True).print(error_detail)
             self.context.log.log(
                 type="warning",
-                content=f"{self.agent_name}: {error_detail}",
+                content=error_detail,
                 id=wmsg.id,
             )
             return None
 
+        async def _notify_tool_error(exc: Exception, *, repairable: bool) -> None:
+            try:
+                await extension.call_extensions_async(
+                    "tool_execute_error",
+                    self,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                    exception=exc,
+                    repairable=repairable,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
         try:
             await self._run_tool_before(tool, tool_name, tool_args)
-            response = await tool.execute(**tool_args)
+            try:
+                response = await tool.execute(**tool_args)
+            except RepairableException as exc:
+                # The model can fix these (bad/missing args). Killing the turn
+                # would discard the whole answer, so report it as a tool result.
+                await _notify_tool_error(exc, repairable=True)
+                response = self._tool_error_response(exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await _notify_tool_error(exc, repairable=False)
+                raise
             await self._run_tool_after(tool, tool_name, response, responses_item_factory)
         finally:
             self.loop_data.current_tool = None
         if response.break_loop:
             self._clear_responses_pending_state()
-            return response.message
+            message = str(getattr(response, "message", "") or "")
+            if not message.strip():
+                # Never end a turn with nothing; let the model try again with a
+                # real answer. Bounded, or a model stuck emitting empty answers
+                # retries forever, one full model call per iteration.
+                return self._empty_answer_strike()
+            self._empty_answer_strikes = 0
+            return message
         return None
+
+    def _empty_answer_strike(self) -> str | None:
+        """Count empty answers; on the limit, end the turn with a visible note."""
+        strikes = int(getattr(self, "_empty_answer_strikes", 0) or 0) + 1
+        self._empty_answer_strikes = strikes
+        try:
+            limit = max(1, int(os.environ.get("A0_EMPTY_ANSWER_LIMIT", "3") or 3))
+        except ValueError:
+            limit = 3
+        if strikes < limit:
+            return None
+        self._empty_answer_strikes = 0
+        final = (
+            f"Stopped after {strikes} empty answers in a row: the model returned "
+            "no answer text. Send the message again or rephrase it."
+        )
+        try:
+            self.context.log.log(
+                type="response",
+                heading=f"icon://chat {self.agent_name}: Responded",
+                content=final,
+            )
+        except Exception:
+            pass
+        return final
 
     async def _execute_tool_request_batch(
         self,
@@ -1621,16 +2354,45 @@ class Agent:
             started, metrics = self._begin_tool_span(call["tool_name"])
             self.loop_data.current_tool = tool  # task-local ContextVar
             try:
-                if semaphore is None:
-                    response = await tool.execute(**call["tool_args"])
-                else:
-                    async with semaphore:
+                try:
+                    if semaphore is None:
                         response = await tool.execute(**call["tool_args"])
+                    else:
+                        async with semaphore:
+                            response = await tool.execute(**call["tool_args"])
+                except RepairableException as exc:
+                    try:
+                        await extension.call_extensions_async(
+                            "tool_execute_error",
+                            self,
+                            tool_name=call["tool_name"],
+                            tool_args=call.get("tool_args") or {},
+                            exception=exc,
+                            repairable=True,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    response = self._tool_error_response(exc)
             except asyncio.CancelledError:
                 self._end_tool_span(call["tool_name"], started, metrics, error=True)
                 raise
-            except Exception:
+            except Exception as exc:
                 self._end_tool_span(call["tool_name"], started, metrics, error=True)
+                try:
+                    await extension.call_extensions_async(
+                        "tool_execute_error",
+                        self,
+                        tool_name=call["tool_name"],
+                        tool_args=call.get("tool_args") or {},
+                        exception=exc,
+                        repairable=False,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
                 raise
             finally:
                 self.loop_data.current_tool = None
@@ -1640,9 +2402,17 @@ class Agent:
         tasks = [
             asyncio.create_task(run(call, tool)) for call, tool in prepared
         ]
-        done, pending = await asyncio.wait(
-            tasks, return_when=asyncio.FIRST_EXCEPTION
-        )
+        try:
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_EXCEPTION
+            )
+        except asyncio.CancelledError:
+            # User stop: cancel the tools too, or their spans stay open forever
+            # and the tasks keep running after the turn is gone.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         intervention = next(
             (
                 task.exception()
@@ -1688,8 +2458,11 @@ class Agent:
             )
             if response.break_loop:
                 self._clear_responses_pending_state()
-                if final is None:
-                    final = response.message
+                if str(getattr(response, "message", "") or "").strip():
+                    if final is None:
+                        final = response.message
+                elif final is None:
+                    final = self._empty_answer_strike()
 
         if final is not None:
             return final
@@ -1896,11 +2669,20 @@ class Agent:
                 raw_tool_name, tool_args = extract_tools.normalize_tool_request(
                     tool_request
                 )
+                # Same envelope repair as the native dispatch path: providers may
+                # nest the real arguments inside `tool_args`.
+                tool_args = unwrap_envelope_arguments(raw_tool_name, tool_args)
             except ValueError:
                 tool_request = None  # treat structural validation errors as misformat
 
         if tool_request is not None:
             tool_name = raw_tool_name  # Initialize tool_name with raw_tool_name
+            if tool_name != "response":
+                item = self.loop_data.params_temporary.get("log_item_generating")
+                if item is not None:
+                    kvps = {**(item.kvps or {}), "tool_name": tool_name, "tool_args": tool_args}
+                    kvps.pop("step", None)
+                    item.update(heading=f"{self.agent_name}: Using {tool_name}", kvps=kvps)
             tool_method = None  # Initialize tool_method
 
             tool = None  # Initialize tool to None
@@ -1951,19 +2733,61 @@ class Agent:
                         tool_name=tool_name,
                     )
 
-                    response = await tool.execute(**tool_args)
-                    await self.handle_intervention()
+                    response = None
+                    started, span_metrics = self._begin_tool_span(tool_name)
+                    try:
+                        try:
+                            response = await tool.execute(**tool_args)
+                        except RepairableException as exc:
+                            try:
+                                await extension.call_extensions_async(
+                                    "tool_execute_error",
+                                    self,
+                                    tool_name=tool_name,
+                                    tool_args=tool_args or {},
+                                    exception=exc,
+                                    repairable=True,
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
+                            response = self._tool_error_response(exc)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            try:
+                                await extension.call_extensions_async(
+                                    "tool_execute_error",
+                                    self,
+                                    tool_name=tool_name,
+                                    tool_args=tool_args or {},
+                                    exception=exc,
+                                    repairable=False,
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
+                            raise
+                        await self.handle_intervention()
 
-                    # Allow extensions to postprocess tool response
-                    await extension.call_extensions_async(
-                        "tool_execute_after",
-                        self,
-                        response=response,
-                        tool_name=tool_name,
-                    )
+                        # Allow extensions to postprocess tool response
+                        await extension.call_extensions_async(
+                            "tool_execute_after",
+                            self,
+                            response=response,
+                            tool_name=tool_name,
+                        )
 
-                    await tool.after_execution(response)
-                    await self.handle_intervention()
+                        await tool.after_execution(response)
+                        await self.handle_intervention()
+                    except BaseException:
+                        # BaseException, not Exception: a stop (CancelledError) must
+                        # close the span too or the journal keeps it open forever.
+                        self._end_tool_span(tool_name, started, span_metrics, error=True)
+                        raise
+                    self._end_tool_span(tool_name, started, span_metrics)
 
                     if response.break_loop:
                         return response.message
@@ -1976,23 +2800,154 @@ class Agent:
                 wmsg = self.hist_add_warning(error_detail)
                 PrintStyle(font_color="red", padding=True).print(error_detail)
                 self.context.log.log(
-                    type="warning", content=f"{self.agent_name}: {error_detail}", id=wmsg.id
+                    type="warning", content=error_detail, id=wmsg.id
                 )
         else:
+            # Native/Responses turns carry the answer as plain text. Deliver it as
+            # the response tool here instead of warning about a missing request and
+            # paying another model round-trip for the same text.
+            if (
+                getattr(self, "_promote_plain_text", False)
+                and isinstance(msg, str)
+                and msg.strip()
+                and not extract_tools.is_misformatted_tool_request(msg)
+            ):
+                answer_text = self._envelope_answer_text(msg) or msg
+                return await self._execute_tool_request(
+                    tool_name="response",
+                    tool_args={"text": answer_text},
+                    message=answer_text,
+                )
             warning_msg_misformat = self.read_prompt("fw.msg_misformat.md")
             wmsg = self.hist_add_warning(warning_msg_misformat)
             PrintStyle(font_color="red", padding=True).print(warning_msg_misformat)
             self.context.log.log(
                 type="warning",
-                content=f"{self.agent_name}: Message misformat, no valid tool request found.",
+                content="Message misformat, no valid tool request found.",
                 id=wmsg.id,
             )
+
+    @staticmethod
+    def _envelope_answer_text(message: str) -> str:
+        """Extract the intended answer from an A0-style JSON envelope in plain text.
+
+        Models sometimes answer with the envelope itself
+        (``{"thoughts": [...], "tool_name": "response", "tool_args": {"text": ...}}``)
+        instead of calling the tool. Promoting that verbatim shows raw JSON in the
+        answer bubble.
+        """
+        text = message.strip()
+        if not text.startswith("{"):
+            return ""
+        from helpers import extract_tools
+
+        for root in extract_tools.extract_json_root_strings(text):
+            try:
+                import json as _json
+
+                payload = _json.loads(root)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            args = payload.get("tool_args", payload.get("args"))
+            if isinstance(args, str):
+                try:
+                    import json as _json
+
+                    args = _json.loads(args)
+                except Exception:
+                    args = None
+            tool_name = payload.get("tool_name") or payload.get("tool")
+            if isinstance(args, dict):
+                for key in ("text", "message", "response"):
+                    value = args.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+            if tool_name in (None, "", "response"):
+                thoughts = payload.get("thoughts")
+                if isinstance(thoughts, str):
+                    return thoughts.strip()
+                if isinstance(thoughts, list):
+                    joined = "\n\n".join(
+                        part for part in thoughts if isinstance(part, str) and part.strip()
+                    ).strip()
+                    if joined:
+                        return joined
+        return ""
 
     @extension.extensible
     async def validate_tool_request(self, tool_request: Any):
         extract_tools.normalize_tool_request(tool_request)
 
 
+
+
+    def _native_tool_step(self, state: dict) -> None:
+        """Live "Using <tool>" step while a native call's arguments stream."""
+        name = str(state.get("tool_name") or "")
+        # The answer tool streams through the response bubble; retitling the step
+        # to "Using response" would fight the "Responding..." heading.
+        if not name or name == "response":
+            return
+        preview = str(state.get("tool_args_preview") or "")
+        step = str(state.get("step") or f"Using {name}...")
+        stamp = (name, step, len(preview) // 48)
+        now = time.monotonic()
+        last = getattr(self, "_native_preview_state", None)
+        if last is not None and last[0] == stamp and now - last[1] < 0.5:
+            return
+        self._native_preview_state = (stamp, now)
+        item = self.loop_data.params_temporary.get("log_item_generating")
+        if item is None:
+            item = self.context.log.log(
+                type="agent",
+                heading=f"{self.agent_name}: Using {name}",
+            )
+            self.loop_data.params_temporary["log_item_generating"] = item
+        kvps = {**(item.kvps or {})}
+        kvps["step"] = step
+        kvps["tool_name"] = name
+        if preview:
+            kvps["tool_args"] = {"_preview": preview}
+        # Commentary already titled this row "Responding...": keep that heading
+        # (the prior fix exists so the step never stays on "Calling LLM...") and
+        # only publish the live tool progress in the step detail.
+        heading_set = bool(self.loop_data.params_temporary.get("_native_heading_set"))
+        if name == "parallel_tool_calls":
+            label = str(step).replace("Starting ", "Using ").replace(" tools...", " tools")
+        else:
+            label = f"Using {name}"
+        if heading_set:
+            item.update(kvps=kvps)
+        else:
+            item.update(heading=f"{self.agent_name}: {label}", kvps=kvps)
+
+    async def _native_bubble_write(self, text: str) -> None:
+        """Render in-progress commentary for a native turn.
+
+        Create-only: empty text never creates a bubble and never clears one that
+        already has content — a stream that flips to a text envelope mid-iteration
+        used to wipe the bubble and leave an empty "Responding" row. The heading
+        marks the bubble as in progress so commentary is not read as the final
+        answer; `tools/response.py::after_execution` rewrites it when it lands.
+        """
+        value = str(text or "")
+        if not value.strip():
+            return
+        try:
+            item = get_response_item(self.loop_data)
+            if item is None:
+                gen_item = self.loop_data.params_temporary.get("log_item_generating")
+                item = self.context.log.log(
+                    type="response",
+                    heading=f"{self.agent_name}: Working…",
+                    id=(gen_item.id if gen_item and gen_item.id else ""),
+                )
+                set_response_item(self.loop_data, item)
+            item.update(content=value, kvps={**(item.kvps or {}), "finished": False})
+        except Exception:
+            pass
 
     async def handle_reasoning_stream(self, stream: str):
         await self.handle_intervention()

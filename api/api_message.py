@@ -83,6 +83,11 @@ class ApiMessage(ApiHandler):
         # Get or create context
         if context_id:
             context = AgentContext.use(context_id)
+            from helpers import task_runtime
+
+            # External clients (CLI/mobile) re-arm autonomous wakes on a new message,
+            # same as the WebUI path.
+            task_runtime.resume_wakes(context)
             if not context:
                 return Response('{"error": "Context not found"}', status=404, mimetype="application/json")
 
@@ -114,19 +119,21 @@ class ApiMessage(ApiHandler):
                         mimetype="application/json",
                     )
 
-            # Activate project if provided
-            if project_name:
-                try:
-                    projects.activate_project(context_id, project_name)
-                except Exception as e:
-                    return Response(f'{{"error": "Failed to activate project: {str(e)}"}}', status=400, mimetype="application/json")
-
         # Persist API chat lifetime in context data so cleanup survives restarts.
         context.set_data("lifetime_hours", lifetime_hours)
         context.last_message = datetime.now(timezone.utc)
 
         # Process message
         try:
+            # Check for existing message_id to prevent duplicates on client retry
+            incoming_id = input.get("message_id")
+            if incoming_id:
+                try:
+                    if any(str(getattr(item, "id", "")) == str(incoming_id) for item in context.log.logs):
+                        return {"context_id": context_id, "response": "Duplicate message ignored."}
+                except Exception:
+                    pass
+
             # Log the message
             attachment_filenames = [os.path.basename(path) for path in attachment_paths] if attachment_paths else []
 
@@ -140,7 +147,7 @@ class ApiMessage(ApiHandler):
                     PrintStyle(font_color="white", padding=False).print(f"- {filename}")
 
             # Add user message to chat history so it's visible in the UI
-            msg_id = str(uuid.uuid4())
+            msg_id = str(incoming_id) if incoming_id else str(uuid.uuid4())
             context.log.log(
                 type="user",
                 heading="",
@@ -150,6 +157,8 @@ class ApiMessage(ApiHandler):
             )
 
             # Send message to agent
+            from agent import _loop_timing_mark
+            _loop_timing_mark("api_message_received")
             task = context.communicate(UserMessage(message=message, attachments=attachment_paths, id=msg_id))
             result = await task.result()
 

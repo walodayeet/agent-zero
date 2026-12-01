@@ -14,10 +14,14 @@ def truncate_text(agent, output, threshold=1000):
     )
     # placeholder = files.read_file("./prompts/default/fw.msg_truncated.md", length=(len(output) - threshold))
 
-    start_len = (threshold - len(placeholder)) // 2
-    end_len = threshold - len(placeholder) - start_len
+    available_space = threshold - len(placeholder)
+    if available_space <= 0:
+        return placeholder[:threshold]
 
-    truncated_output = output[:start_len] + placeholder + output[-end_len:]
+    start_len = available_space // 2
+    end_len = available_space - start_len
+
+    truncated_output = output[:start_len] + placeholder + (output[-end_len:] if end_len > 0 else "")
     return truncated_output
 
 

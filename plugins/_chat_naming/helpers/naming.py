@@ -15,6 +15,7 @@ MANUAL_NAME_KEY = "chat_naming_manual"
 RECENT_USER_MESSAGES = 4
 GENERATED_NAME_LIMIT = 40
 UTILITY_CONTEXT_INPUT_RATIO = 0.7
+INITIAL_SEED_METADATA = "initial_seed"
 
 
 def get_config(agent: Agent) -> dict[str, Any]:
@@ -32,6 +33,8 @@ def get_user_messages(agent: Agent, *, limit: int | None = RECENT_USER_MESSAGES)
     messages: list[str] = []
     for message in agent.history.all_messages():
         if message.ai:
+            continue
+        if message.metadata.get(INITIAL_SEED_METADATA):
             continue
         text = _user_message_text(message.content)
         if text:
@@ -58,7 +61,15 @@ async def generate_name(
 
     from plugins._model_config.helpers.model_config import get_utility_model_config
 
-    utility_config = get_utility_model_config(agent)
+    try:
+        import inspect
+        sig = inspect.signature(get_utility_model_config)
+        if "purpose" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            utility_config = get_utility_model_config(agent, purpose="naming")
+        else:
+            utility_config = get_utility_model_config(agent)
+    except Exception:
+        utility_config = get_utility_model_config(agent)
     context_length = int(utility_config.get("ctx_length", 128000) or 128000)
     if context_length <= 0:
         context_length = 128000
@@ -106,11 +117,20 @@ async def generate_name(
     if estimated_tokens > input_budget:
         raise ValueError("Chat naming input exceeds the Utility Model context budget.")
 
-    response = await agent.call_utility_model(
-        system=system_prompt,
-        message=user_prompt,
-        background=True,
-    )
+    import inspect
+
+    sig = inspect.signature(agent.call_utility_model)
+    call_kwargs = {
+        "system": system_prompt,
+        "message": user_prompt,
+        "background": True,
+    }
+    if "purpose" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        call_kwargs["purpose"] = "naming"
+
+    response = await agent.call_utility_model(**call_kwargs)
     name = normalize_generated_name(response)
     if not name:
         raise ValueError("The Utility Model did not return a chat name.")

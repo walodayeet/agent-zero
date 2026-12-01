@@ -14,6 +14,7 @@
                 <!-- Modal Header Actions -->
                 <div class="modal-subheader">
                     <div class="notification-header-actions">
+                        <x-extension id="notification-header-actions-start"></x-extension>
                         <button class="notification-action" @click="$store.notificationStore?.clearAll()"
                             :disabled="!$store.notificationStore || $store.notificationStore.getDisplayNotifications().length === 0"
                             title="Clear All">
@@ -28,9 +29,9 @@
                     <template x-for="notification in ($store.notificationStore?.getDisplayNotifications() || [])"
                         :key="notification.id">
                         <div class="notification-item"
-                            x-data="{ expanded: false, toast: { ...notification, toastId: 'toast-' + notification.id } }"
+                            x-data="{ expanded: false, toast: $store.notificationStore?.toastViewFor(notification) || { ...notification } }"
                             :class="$store.notificationStore?.getNotificationItemClass(notification) || 'notification-item'"
-                            @click="$store.notificationStore?.markAsRead(notification.id)">
+                            @click="if (!$store.notificationStore?.isInteractiveClick($event)) $store.notificationStore?.markAsRead(notification.id)">
 
                             <div class="notification-icon"
                                 x-html="$store.notificationStore?.getNotificationIcon(notification.type) || ''">
@@ -42,7 +43,7 @@
                                 <div class="notification-message" x-html="notification.message">
                                 </div>
                                 <div class="notification-timestamp"
-                                    x-text="$store.notificationStore?.formatTimestamp(notification.timestamp) || notification.timestamp">
+                                    x-text="$store.notificationStore?.ageLabel(notification) || notification.timestamp">
                                 </div>
 
                                 <!-- Expand Toggle Button (as last row element) -->
@@ -56,11 +57,11 @@
                                 <!-- Expandable Detail Content -->
                                 <div class="notification-detail" x-show="expanded && notification.detail"
                                     x-transition:enter="transition ease-out duration-200"
-                                    x-transition:enter-start="opacity-0 max-h-0"
-                                    x-transition:enter-end="opacity-100 max-h-96"
+                                    x-transition:enter-start="opacity-0"
+                                    x-transition:enter-end="opacity-100"
                                     x-transition:leave="transition ease-in duration-200"
-                                    x-transition:leave-start="opacity-100 max-h-96"
-                                    x-transition:leave-end="opacity-0 max-h-0">
+                                    x-transition:leave-start="opacity-100"
+                                    x-transition:leave-end="opacity-0">
                                     <div class="notification-detail-content" x-html="notification.detail"></div>
                                 </div>
                             </div>
@@ -203,7 +204,7 @@
         }
 
         .notification-info .notification-icon {
-            color: #2196F3;
+            color: var(--color-highlight);
         }
 
         .notification-success .notification-icon {
@@ -278,7 +279,10 @@
             background: rgba(0, 0, 0, 0.1);
             border-radius: 6px;
             border-left: 3px solid rgba(255, 255, 255, 0.2);
-            overflow: hidden;
+            /* Combining hidden overflow with a capped transition height used to clip
+               a long `detail` with no scrollbar. The panel now grows and scrolls. */
+            overflow-y: auto;
+            max-height: 50vh;
             transition: all 0.2s ease;
         }
 

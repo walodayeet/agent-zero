@@ -190,3 +190,25 @@ def _format_process_error(result: subprocess.CompletedProcess[str]) -> str:
     if details:
         return f"LibreOffice exited with {result.returncode}: {details}"
     return f"LibreOffice exited with {result.returncode}."
+
+
+# LibreOffice runs as a blocking subprocess for up to CONVERT_TIMEOUT_SECONDS.
+# Async tools call these wrappers so a conversion cannot stall the agent loop.
+async def avalidate_docx(path: str | Path) -> dict[str, Any]:
+    from helpers.blocking import run_blocking
+
+    return await run_blocking(validate_docx, path)
+
+
+async def avalidate_odf(path: str | Path) -> dict[str, Any]:
+    from helpers.blocking import run_blocking
+
+    return await run_blocking(validate_odf, path)
+
+
+async def aconvert_document(
+    path: str | Path, target_format: str, output_dir: str | Path | None = None
+) -> dict[str, Any]:
+    from helpers.blocking import run_blocking
+
+    return await run_blocking(convert_document, path, target_format, output_dir)

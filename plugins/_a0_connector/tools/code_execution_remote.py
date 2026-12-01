@@ -5,7 +5,7 @@ import asyncio
 import uuid
 from typing import Any
 
-from helpers.tool import Response, Tool
+from helpers.tool import Response, Tool, coerce_bool
 from helpers.ws_manager import (
     ConnectionNotFoundError,
     WsPayloadTooLargeError,
@@ -43,16 +43,6 @@ class CodeExecutionRemote(Tool):
     @staticmethod
     def _runtime_requires_write_access(runtime: str) -> bool:
         return runtime in {"terminal", "python", "nodejs"}
-
-    @staticmethod
-    def _coerce_bool(value: Any) -> bool:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, (int, float)):
-            return bool(value)
-        if isinstance(value, str):
-            return value.strip().lower() in {"1", "true", "yes", "on"}
-        return False
 
     @staticmethod
     def _timeout_group_for_runtime(
@@ -111,6 +101,31 @@ class CodeExecutionRemote(Tool):
 
     async def execute(self, **kwargs: Any) -> Response:
         runtime = str(self.args.get("runtime", "")).strip().lower()
+
+        # Background execution needs a task id that survives the request, and the
+        # connector protocol returns results in-request only. Accept the flag so a
+        # model that learned `wait`/`background` from `code_execution_tool` gets a
+        # clear answer instead of a silent 30s block or an unknown-arg shrug.
+        wants_background = False
+        background = self.args.get("background")
+        if background is not None:
+            # `background: true` means "do not block".
+            wants_background = coerce_bool(background, False)
+        elif self.args.get("wait") is not None:
+            # `wait: false` means "do not block".
+            wants_background = not coerce_bool(self.args.get("wait"), True)
+        if wants_background and runtime in {"terminal", "python", "nodejs"}:
+            return Response(
+                message=(
+                    "code_execution_remote cannot run in the background: the CLI "
+                    "connector returns output in-request, there is no task id to poll. "
+                    "Run it in the foreground here (omit wait/background), or start it "
+                    "on the Agent Zero server side with code_execution_tool using "
+                    "wait: false and poll with the `task` tool."
+                ),
+                break_loop=False,
+            )
+
         if runtime not in {"terminal", "python", "nodejs", "output", "reset"}:
             return Response(
                 message="runtime is required (terminal, python, nodejs, output, reset)",
@@ -169,7 +184,7 @@ class CodeExecutionRemote(Tool):
             "session": session,
             "context_id": context_id,
         }
-        if runtime != "reset" and self._coerce_bool(self.args.get("reset")):
+        if runtime != "reset" and coerce_bool(self.args.get("reset"), False):
             payload["reset"] = True
 
         if runtime in {"terminal", "python", "nodejs"}:

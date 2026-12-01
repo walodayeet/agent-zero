@@ -1,1 +1,4 @@
-Returning control to agent after {{timeout}} seconds since last output update. Process might be still running. Check previous outputs and decide whether to reset and continue or wait for more output is needed.
+Terminal still running — no output for {{timeout}}s since the last update.
+session {{session}} · command: {{command}} · captured so far: {{bytes}} bytes.
+
+Next step: poll the session with a no-op (`echo`) to collect more output, or `reset` if it is stuck. Do not re-run the command blindly.

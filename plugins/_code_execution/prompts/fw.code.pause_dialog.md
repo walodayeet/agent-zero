@@ -1,1 +1,4 @@
-Potential dialog detected in output. Returning control to agent after {{timeout}} seconds since last output update. Decide whether dialog actually occurred and needs to be addressed, or if it was just a false positive and wait for more output.
+The terminal looks like it is waiting for input (a prompt/dialog is on screen).
+Nothing will change until it gets an answer.
+
+Next step: reply to the prompt (send the expected input), or `reset` if the dialog is stale.

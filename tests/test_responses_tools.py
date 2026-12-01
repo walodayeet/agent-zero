@@ -49,14 +49,11 @@ def test_responses_function_tools_use_prompt_declared_names(monkeypatch, tmp_pat
         prompt_root,
         "agent.system.tool.memory.md",
         """
-        ## memory tools
-        durable memory operations
-        - `memory_load`: args `query`, optional `threshold`, `limit`, `filter`
-        - `memory_save`: args `text`, optional `area`
-        - `memory_delete`: arg `ids`
-        - `memory_forget`: args `query`, optional `threshold`, `filter`
+        ### memory
+        durable memory operations with action dispatch
+        - `action`: load, save, delete, or forget
         ```json
-        {"tool_name": "memory_load", "tool_args": {"query": "responses naming"}}
+        {"tool_name": "memory", "tool_args": {"action": "load", "query": "responses naming"}}
         ```
         """,
     )
@@ -73,9 +70,9 @@ def test_responses_function_tools_use_prompt_declared_names(monkeypatch, tmp_pat
     )
     _write_prompt(
         prompt_root,
-        "agent.system.tool.behaviour.md",
+        "agent.system.tool.behavior.md",
         """
-        ### behaviour_adjustment
+        ### behavior_adjustment
         update persistent behavioral rules
         """,
     )
@@ -96,6 +93,14 @@ def test_responses_function_tools_use_prompt_declared_names(monkeypatch, tmp_pat
         lambda agent, tool_name: True,
     )
     monkeypatch.setattr(responses_tools, "_mcp_tools", lambda agent: [])
+    # Hermetic: a local usr/ tool-access policy must not change which prompt-declared
+    # names this test asserts on (e.g. blocking local:call_subordinate here).
+    monkeypatch.setattr(tool_policy, "get_policy", lambda agent: {"mode": "all"})
+    monkeypatch.setattr(
+        tool_policy,
+        "resolve_tool",
+        lambda agent, name, **kwargs: SimpleNamespace(allowed=True),
+    )
 
     tools, name_map = responses_tools.build_responses_function_tools(
         FakeAgent(prompt_root)
@@ -104,22 +109,16 @@ def test_responses_function_tools_use_prompt_declared_names(monkeypatch, tmp_pat
     names = {tool["name"] for tool in tools}
     assert {
         "code_execution_tool",
-        "memory_load",
-        "memory_save",
-        "memory_delete",
-        "memory_forget",
+        "memory",
         "call_subordinate",
-        "behaviour_adjustment",
+        "behavior_adjustment",
         "filename_only",
     } <= names
-    assert not {"code_exe", "memory", "call_sub", "behaviour"} & names
+    assert not {"code_exe", "call_sub", "behavior"} & names
     assert name_map["code_execution_tool"] == "code_execution_tool"
-    assert name_map["memory_load"] == "memory_load"
-    assert name_map["memory_save"] == "memory_save"
-    assert name_map["memory_delete"] == "memory_delete"
-    assert name_map["memory_forget"] == "memory_forget"
+    assert name_map["memory"] == "memory"
     assert name_map["call_subordinate"] == "call_subordinate"
-    assert name_map["behaviour_adjustment"] == "behaviour_adjustment"
+    assert name_map["behavior_adjustment"] == "behavior_adjustment"
     assert name_map["filename_only"] == "filename_only"
     assert all(isinstance(tool["parameters"].get("properties"), dict) for tool in tools)
 
@@ -202,7 +201,7 @@ def test_response_tool_native_contract_stays_provider_neutral(monkeypatch):
 
 def test_complex_prompt_args_are_not_guessed_as_string_schemas():
     for path in (
-        PROJECT_ROOT / "prompts" / "agent.system.tool.scheduler.md",
+        PROJECT_ROOT / "plugins" / "_scheduler" / "prompts" / "agent.system.tool.scheduler.md",
         PROJECT_ROOT / "prompts" / "agent.system.tool.parallel.md",
     ):
         schema = responses_tools._schema_from_prompt(path.read_text(encoding="utf-8"))
@@ -320,27 +319,22 @@ def test_local_tool_prompts_use_registered_render_kwargs(monkeypatch, tmp_path):
 
 
 def test_explicit_tool_name_precedes_a_generic_heading():
-    prompt = """## memory tools
-durable memory operations
-{"tool_name": "memory_load", "tool_args": {}}
+    prompt = """## call sub
+subordinate delegation
+{"tool_name": "call_subordinate", "tool_args": {}}
 """
 
     assert responses_tools._tool_names_from_prompt(
-        prompt, fallback="memory"
-    ) == ["memory_load"]
+        prompt, fallback="call_sub"
+    ) == ["call_subordinate"]
 
 
-def test_bundled_memory_prompt_exposes_every_memory_tool():
+def test_bundled_memory_prompt_exposes_the_unified_memory_tool():
     prompt = (
         PROJECT_ROOT / "plugins/_memory/prompts/agent.system.tool.memory.md"
     ).read_text(encoding="utf-8")
 
-    assert responses_tools._tool_names_from_prompt(prompt, fallback="memory") == [
-        "memory_load",
-        "memory_save",
-        "memory_delete",
-        "memory_forget",
-    ]
+    assert responses_tools._tool_names_from_prompt(prompt, fallback="memory") == ["memory"]
 
 
 def test_native_description_preserves_guidance_and_projects_only_tool_examples():
@@ -398,3 +392,31 @@ def test_native_system_projection_is_scoped_and_does_not_mutate_inputs():
         assert items == original
     kwargs['a0_responses_function_tools'] = []
     assert litellm_transport.ResponsesTransport.from_chat([], kwargs)['input'] == original
+
+
+def test_native_schemas_expose_background_and_coordination_arguments():
+    """Native turns project prose docs out, so every promised arg must be in the schema."""
+    from helpers import responses_tools
+
+    claimed = {
+        "code_execution_tool": {"runtime", "code", "session", "reset", "allow_running", "wait"},
+        "call_subordinate": {
+            "message", "profile", "name", "reset", "context_id", "attachments", "wait",
+        },
+        "task": {
+            "action", "tool_name", "tool_args", "task_id", "task_ids", "timeout", "tail",
+        },
+        "parallel": {"tool_calls", "job_ids", "wait", "action", "timeout"},
+    }
+    for rel_path, params in responses_tools.BUNDLED_TOOL_PARAMETERS.items():
+        pass  # mapping exists for the tools below
+    bundled = responses_tools.BUNDLED_TOOL_PARAMETERS
+    for tool_file, expected in (
+        ("plugins/_code_execution/tools/code_execution_tool.py", claimed["code_execution_tool"]),
+        ("tools/call_subordinate.py", claimed["call_subordinate"]),
+        ("tools/task.py", claimed["task"]),
+        ("tools/parallel.py", claimed["parallel"]),
+    ):
+        declared = set(bundled[tool_file])
+        missing = expected - declared
+        assert not missing, f"{tool_file} missing native schema keys: {sorted(missing)}"

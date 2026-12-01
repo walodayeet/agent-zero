@@ -66,7 +66,16 @@ class NotificationManager:
     def __init__(self, max_notifications: int = 100):
         self._lock = threading.RLock()
         self.guid: str = str(uuid.uuid4())
-        self.updates: list[int] = []
+        # Cursor space. `updates` holds (event_no, notification_id) pairs where
+        # `event_no` is assigned from a monotonic counter, NOT a list position.
+        # The client's version is `_next_event`. Earlier designs used list indices
+        # into `notifications`, which `_enforce_limit` renumbered: a client at the
+        # cap then asked for indices that were always >= len(notifications) and
+        # received no further notifications at all.
+        self.updates: list[tuple[int, str]] = []
+        self._next_event: int = 0
+        self._next_no: int = 0
+        self._by_id: dict[str, "NotificationItem"] = {}
         self.notifications: list[NotificationItem] = []
         self.max_notifications = max_notifications
 
@@ -103,6 +112,15 @@ class NotificationManager:
                 existing = next((n for n in self.notifications if n.id == id), None)
 
             if existing:
+                # Only a CONTENT change re-opens a notification. Resetting `read`
+                # unconditionally meant an identical re-add (a retry, a plugin that
+                # re-notifies the same id) resurrected an already-read item as
+                # unread, bumping the badge for nothing.
+                content_changed = (
+                    existing.title != title
+                    or existing.message != message
+                    or existing.detail != detail
+                )
                 existing.type = NotificationType(type)
                 existing.priority = NotificationPriority(priority)
                 existing.title = title
@@ -111,14 +129,18 @@ class NotificationManager:
                 existing.timestamp = Localization.get().now()
                 existing.display_time = display_time
                 existing.group = group
-                existing.read = False
-                self.updates.append(existing.no)
+                if content_changed:
+                    existing.read = False
+                self._emit(existing.id)
                 item = existing
             else:
             # Create notification item
                 item = NotificationItem(
                     manager=self,
-                    no=len(self.notifications),
+                    # Monotonic, NOT the list position: `no` used to be
+                    # `len(self.notifications)`, which `_enforce_limit` then renumbered,
+                    # so every trim reshuffled the identity of every remaining item.
+                    no=self._next_notification_no(),
                     type=NotificationType(type),
                     priority=NotificationPriority(priority),
                     title=title,
@@ -131,24 +153,45 @@ class NotificationManager:
                 )
 
                 self.notifications.append(item)
-                self.updates.append(item.no)
+                # Keep the resolution map current from the start, not only after the
+                # first trim: `output_with_state` resolves ids through it.
+                self._by_id[item.id] = item
+                self._emit(item.id)
                 self._enforce_limit()
 
         from helpers.state_monitor_integration import mark_dirty_all
         mark_dirty_all(reason="notification.NotificationManager.add_notification")
         return item
 
+    def _next_notification_no(self) -> int:
+        """Monotonic item number. Never reused, never renumbered on trim."""
+        self._next_no += 1
+        return self._next_no
+
+    def _emit(self, notification_id: str) -> None:
+        """Record a notification as changed. Caller holds the lock."""
+        if not notification_id:
+            return
+        self._next_event += 1
+        self.updates.append((self._next_event, notification_id))
+
     def _enforce_limit(self):
         with self._lock:
-            if len(self.notifications) > self.max_notifications:
-                # Remove oldest notifications
-                to_remove = len(self.notifications) - self.max_notifications
-                self.notifications = self.notifications[to_remove:]
-                # Adjust notification numbers
-                for i, notification in enumerate(self.notifications):
-                    notification.no = i
-                # Adjust updates list
-                self.updates = [no - to_remove for no in self.updates if no >= to_remove]
+            if len(self.notifications) <= self.max_notifications:
+                return
+            # Drop the oldest. `no` is monotonic, so nothing is renumbered, and
+            # `updates` holds notification IDs, so a trimmed id resolves to "gone"
+            # instead of silently pointing at a different item.
+            to_remove = len(self.notifications) - self.max_notifications
+            self.notifications = self.notifications[to_remove:]
+            self._by_id = {n.id: n for n in self.notifications}
+            # Bound memory. `updates` entries are (event_no, id), and
+            # `output_with_state` filters by event_no, so dropping the oldest entries
+            # never hides a newer event from a client (verified by
+            # test_pruned_cursor_still_delivers_surviving_events).
+            limit = self.max_notifications * 4
+            if len(self.updates) > limit:
+                del self.updates[: len(self.updates) - limit]
 
     def get_recent_notifications(self, seconds: int = 30) -> list[NotificationItem]:
         cutoff = Localization.get().now() - timedelta(seconds=seconds)
@@ -164,16 +207,23 @@ class NotificationManager:
         with self._lock:
             if start is None:
                 start = 0
-            if end is None:
-                end = len(self.updates)
-            updates = self.updates[start:end]
-            out = []
-            seen = set()
-            for update in updates:
-                if update not in seen and update < len(self.notifications):
-                    out.append(self.notifications[update].output())
-                    seen.add(update)
-            return out, self.guid, len(self.updates)
+            out: list[dict] = []
+            seen: set[str] = set()
+            # FILTER BY event_no, never by list position: `updates` may drop old
+            # entries, and a positional slice made `version` non-monotonic.
+            for _event_no, notification_id in list(self.updates):
+                if _event_no <= start:
+                    continue
+                if end is not None and _event_no > end:
+                    break
+                if notification_id in seen:
+                    continue
+                item = self._by_id.get(notification_id)
+                if item is None:
+                    continue  # trimmed: gone, nothing to deliver
+                out.append(item.output())
+                seen.add(notification_id)
+            return out, self.guid, self._next_event
 
     def output_all(self) -> list[dict]:
         with self._lock:
@@ -181,25 +231,28 @@ class NotificationManager:
         return [n.output() for n in notifications]
 
     def mark_read_by_ids(self, notification_ids: list[str]) -> int:
-        ids = {nid for nid in notification_ids if isinstance(nid, str) and nid.strip()}
+        # Normalise: the filter used `.strip()` only to test truthiness, so an id with
+        # surrounding whitespace passed it and then never matched `notification.id`,
+        # making the mark silently do nothing.
+        ids = {nid.strip() for nid in notification_ids if isinstance(nid, str) and nid.strip()}
         if not ids:
             return 0
 
-        changed_nos: list[int] = []
+        changed_ids: list[str] = []
         with self._lock:
             for notification in self.notifications:
                 if notification.id in ids and not notification.read:
                     notification.read = True
-                    changed_nos.append(notification.no)
-            if changed_nos:
-                self.updates.extend(changed_nos)
+                    changed_ids.append(notification.id)
+            for notification_id in changed_ids:
+                self._emit(notification_id)
 
-        if not changed_nos:
+        if not changed_ids:
             return 0
 
         from helpers.state_monitor_integration import mark_dirty_all
         mark_dirty_all(reason="notification.NotificationManager.mark_read_by_ids")
-        return len(changed_nos)
+        return len(changed_ids)
 
     def update_item(self, no: int, **kwargs) -> None:
         self._update_item(no, **kwargs)
@@ -207,12 +260,14 @@ class NotificationManager:
     def _update_item(self, no: int, **kwargs):
         changed = False
         with self._lock:
-            if no < len(self.notifications):
-                item = self.notifications[no]
+            # `no` is a monotonic item number, NOT an index: after a trim the two
+            # diverge, and `self.notifications[no]` would update the wrong item.
+            item = next((n for n in self.notifications if n.no == no), None)
+            if item is not None:
                 for key, value in kwargs.items():
                     if hasattr(item, key):
                         setattr(item, key, value)
-                self.updates.append(no)
+                self._emit(item.id)
                 changed = True
 
         if not changed:
@@ -222,16 +277,16 @@ class NotificationManager:
         mark_dirty_all(reason="notification.NotificationManager._update_item")
 
     def mark_all_read(self):
-        changed_nos: list[int] = []
+        changed_ids: list[str] = []
         with self._lock:
             for notification in self.notifications:
                 if not notification.read:
                     notification.read = True
-                    changed_nos.append(notification.no)
-            if changed_nos:
-                self.updates.extend(changed_nos)
+                    changed_ids.append(notification.id)
+            for notification_id in changed_ids:
+                self._emit(notification_id)
 
-        if not changed_nos:
+        if not changed_ids:
             return
 
         from helpers.state_monitor_integration import mark_dirty_all
@@ -241,6 +296,12 @@ class NotificationManager:
         with self._lock:
             self.notifications = []
             self.updates = []
+            # Drop the id map too: leaving it populated kept every cleared
+            # notification resolvable, so a client that polled with an old cursor
+            # could still be handed a notification that no longer exists.
+            self._by_id = {}
+            # `_next_event` deliberately keeps counting: the guid changes, so clients
+            # reset their cursor from scratch and must not see a version rewind.
             self.guid = str(uuid.uuid4())
         from helpers.state_monitor_integration import mark_dirty_all
         mark_dirty_all(reason="notification.NotificationManager.clear_all")

@@ -11,8 +11,8 @@ ssh_user: root
 ssh_pass: ""
 
 # Timeouts for python/nodejs/terminal runtimes (seconds)
-code_exec_first_output_timeout: 30
-code_exec_between_output_timeout: 15
+code_exec_first_output_timeout: 12
+code_exec_between_output_timeout: 10
 code_exec_max_exec_timeout: 240
 code_exec_dialog_timeout: 5
 
@@ -29,12 +29,19 @@ prompt_patterns: |
   root@[^:]+:[^#]+# ?$
   [a-zA-Z0-9_.-]+@[^:]+:[^$#]+[$#] ?$
   \[[^\]]*\][#$] ?$
-  \(?.*\)?\s*PS\s+[^>]+> ?$
+  ^\s*PS\s+[A-Za-z]:\\[^>\r\n]{0,120}>\s*$
 
 # Dialog detection patterns (one regex per line, case-insensitive)
 # When matched after dialog_timeout, control is returned to the agent
 dialog_patterns: |
-  Y/N
-  yes/no
-  ^[A-Za-z][^:/@()]{0,60}:\s*$
-  ^[A-Za-z][^?@:/()]{0,60}\?\s*$
+  # Real prompts only. Generic prose ("Compiling:", "Step 3:") is a log line, and
+  # telling the model to type into a running command corrupts it.
+  \[y/n\]\s*$
+  \[Y/n\]\s*$
+  \by/n\b\s*[:?]?\s*$
+  \byes/no\b\s*[:?]?\s*$
+  \(y\)es/\(n\)o
+  press (any key|enter) to continue
+  password:\s*$
+  passphrase:\s*$
+  \?\s*\[\s*\]\s*$

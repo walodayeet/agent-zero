@@ -32,9 +32,14 @@ class HandleCriticalException(Extension):
         error_message = errors.format_error(exception)
 
         PrintStyle(font_color="red", padding=True).print(error_message)
+        # A failed turn must stay legible after the chat cools down: give the row
+        # a stable heading and a bounded body instead of an unlabelled blob that
+        # gets buried under later "Superseded" steps.
+        summary = error_text.strip().splitlines()[0][:300] if error_text.strip() else str(exception)
         self.agent.context.log.log(
             type="error",
-            content=error_message,
+            heading=f"{self.agent.agent_name}: Turn failed — {summary}",
+            content=error_message[:4000],
         )
         PrintStyle(font_color="red", padding=True).print(
             f"{self.agent.agent_name}: {error_text}"

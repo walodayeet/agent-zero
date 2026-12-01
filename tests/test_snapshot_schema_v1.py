@@ -20,8 +20,10 @@ EXPECTED_SNAPSHOT_KEYS = {
     "logs",
     "log_guid",
     "log_version",
+    "log_start",
     "log_progress",
     "log_progress_active",
+    "turn_active",
     "paused",
     "notifications",
     "notifications_guid",
@@ -54,6 +56,7 @@ async def test_poll_snapshot_matches_contract_schema_key_set_null_context():
     assert payload["log_version"] == 0
     assert payload["log_progress"] == 0
     assert payload["log_progress_active"] is False
+    assert payload["turn_active"] is False
     assert payload["paused"] is False
 
 
@@ -77,6 +80,7 @@ async def test_snapshot_builder_produces_contract_schema_key_set_and_defaults():
     assert payload["log_version"] == 0
     assert payload["log_progress"] == 0
     assert payload["log_progress_active"] is False
+    assert payload["turn_active"] is False
     assert payload["paused"] is False
     assert isinstance(payload["contexts"], list)
     assert isinstance(payload["tasks"], list)
@@ -145,6 +149,7 @@ def test_snapshot_schema_rejects_unexpected_top_level_keys():
         "log_version": 0,
         "log_progress": 0,
         "log_progress_active": False,
+        "turn_active": False,
         "paused": False,
         "notifications": [],
         "notifications_guid": "guid",
@@ -168,3 +173,71 @@ def test_notification_payload_and_cursor_are_captured_together():
     assert [item["message"] for item in notifications] == ["first"]
     assert version == 1
     assert [item["message"] for item in manager.output(start=version)] == ["second"]
+
+
+def test_turn_active_is_not_rearmed_by_a_post_turn_step():
+    """A plugin's post-turn info step must not make the turn look live again.
+
+    Every logged item re-arms `log.progress_active` (log.py:354-359), and plugins
+    emit informational steps from their own `monologue_end` hook (LCM turn node,
+    skill self-evolve, subagent status). Gating the transcript on that display
+    flag left it True forever, so the header never rendered END, the final step
+    count or the duration. `turn_active` is sourced from task liveness instead.
+    """
+    from helpers import state_snapshot
+
+    class _DeadTask:
+        def is_alive(self):
+            return False
+
+    class _AliveTask:
+        def is_alive(self):
+            return True
+
+    class _Log:
+        # display flag: still armed by the post-turn info step
+        progress = "LCM turn node"
+        progress_active = True
+
+    class _Ctx:
+        log = _Log()
+
+        def __init__(self, task):
+            self.task = task
+
+        def is_running(self):
+            return bool(self.task and self.task.is_alive())
+
+    assert state_snapshot._context_turn_active(_Ctx(_DeadTask())) is False
+    assert state_snapshot._context_turn_active(_Ctx(_AliveTask())) is True
+    assert state_snapshot._context_turn_active(None) is False
+
+
+def test_turn_active_follows_the_agent_that_ran_the_turn():
+    """`streaming_agent` wins over `agent0` while a context drives another agent.
+
+    `monologue()` flags the agent it runs on (agent.py:705/:1067) and records it in
+    `ctx.streaming_agent` (:739/:1068). Reading `agent0` unconditionally would
+    report the wrong turn state for a context driving a non-root agent.
+    """
+    from helpers import state_snapshot
+
+    class _Agent:
+        def __init__(self, active):
+            self._turn_active = active
+
+    class _Ctx:
+        def __init__(self, agent0, streaming_agent):
+            self.agent0 = agent0
+            self.streaming_agent = streaming_agent
+
+        def is_running(self):
+            return True
+
+    # Root idle, child streaming -> the context is live.
+    assert state_snapshot._context_turn_active(_Ctx(_Agent(False), _Agent(True))) is True
+    # Root streaming, child polished -> follow the child, which just ended.
+    assert state_snapshot._context_turn_active(_Ctx(_Agent(True), _Agent(False))) is False
+    # Nothing streaming yet -> fall back to the root agent.
+    assert state_snapshot._context_turn_active(_Ctx(_Agent(True), None)) is True
+    assert state_snapshot._context_turn_active(_Ctx(_Agent(False), None)) is False

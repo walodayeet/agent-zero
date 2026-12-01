@@ -1,4 +1,4 @@
-import { createStore } from "/js/AlpineStore.js";
+import { createStore, getStore } from "/js/AlpineStore.js";
 import * as shortcuts from "/js/shortcuts.js";
 import { store as fileBrowserStore } from "/components/modals/file-browser/file-browser-store.js";
 import { openLatest as openLatestSurface } from "/js/surfaces.js";
@@ -10,6 +10,8 @@ const ICON_MARKER_RE = /icon:\/\/([a-zA-Z0-9_]+)(\[(?:\\.|[^\]])*\])?/g;
 const FENCE_LINE_RE = /^```([A-Za-z0-9_-]*)?$/;
 const BLOCK_TAGS = new Set(["DIV", "P", "LI"]);
 const DRAFT_STORAGE_PREFIX = "a0:chat-draft:";
+// Pastes larger than this become a .txt attachment instead of inline text.
+const LARGE_PASTE_ATTACHMENT_THRESHOLD = 3000;
 
 function escapeHTML(value) {
   return String(value ?? "")
@@ -51,6 +53,8 @@ function convertIconMarkersToHtml(value) {
 
 const model = {
   paused: false,
+  _pendingPause: 0,
+  _sending: false,
   _message: "",
   _editorEl: null,
   _history: [],
@@ -94,7 +98,12 @@ const model = {
   },
 
   get inputPlaceholder() {
-    if (!chatsStore.selected) return "Ask anything to start a new chat";
+    if (!chatsStore.selected) {
+      if (getStore("welcomeStore")?.banners.some(b => b.id === "missing-api-key")) {
+        return "Ask anything to set up your models, or click Settings";
+      }
+      return "Ask anything to start a new chat";
+    }
     const state = this._getSendState();
     if ((state === "all" || state === "stop") && messageQueueStore?.hasQueue) {
       return "Press Enter to send queued messages";
@@ -152,19 +161,20 @@ const model = {
 
   async sendMessage() {
     if (this._sending) return;
-    this._syncMessageFromEditor();
-    const pendingMessage = this.message;
-    const hasContent =
-      Boolean(this.message.trim()) ||
-      Boolean(attachmentsStore?.attachments?.length > 0);
-    if (!hasContent) return;
-
     this._sending = true;
+    // Optional JS extensions must never wedge the composer forever: a send that
+    // never settles clears the flag on its own.
     const sendWatchdog = setTimeout(() => {
-      // Optional JS extensions must never wedge the composer forever.
       this._sending = false;
     }, 15000);
     try {
+      this._syncMessageFromEditor();
+      const pendingMessage = this.message;
+
+      const hasContent =
+        Boolean(this.message.trim()) ||
+        Boolean(attachmentsStore?.attachments?.length > 0);
+      if (!hasContent) return;
       if (!chatsStore.selected) {
         const ctxid = await chatsStore.newChat();
         if (!ctxid && !chatsStore.selected) return;
@@ -185,12 +195,39 @@ const model = {
   },
 
   async activateSendButton() {
+    if (this._sending) return;
     this._syncMessageFromEditor();
     if (this._getSendState() === "stop") {
       await this.stopAgent();
       return;
     }
     await this.sendMessage();
+  },
+
+  // Steering delivers text into the running turn (server-side intervention) and
+  // is intentionally explicit: plain Enter still queues a follow-up turn.
+  _canSteer() {
+    return Boolean(chatsStore.selectedContext?.running) && !attachmentsStore?.attachments?.length;
+  },
+
+  async steerMessage() {
+    if (this._sending) return;
+    this._syncMessageFromEditor();
+    if (!this.message.trim()) return;
+    if (!this._canSteer()) {
+      await this.sendMessage();
+      return;
+    }
+    this._sending = true;
+    try {
+      try { this._pushHistory(this.message); } catch (_e) { /* ignore */ }
+      if (globalThis.sendMessage) {
+        // The server turns a message on a live context into an intervention.
+        await globalThis.sendMessage({ steer: true });
+      }
+    } finally {
+      this._sending = false;
+    }
   },
 
   mountEditor(editor) {
@@ -411,6 +448,28 @@ const model = {
   handlePaste($event) {
     const text = $event.clipboardData?.getData("text/plain");
     if (text === undefined) return;
+    // A multi-thousand-line paste makes the contenteditable lag on every edit.
+    // Ship it as a text attachment instead of inline text (nothing is dropped).
+    if (text.length > LARGE_PASTE_ATTACHMENT_THRESHOLD) {
+      $event.preventDefault();
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const name = `pasted-content-${stamp}.txt`;
+      const file = new File([text], name, { type: "text/plain" });
+      attachmentsStore.addAttachment({
+        file,
+        type: "file",
+        name,
+        extension: "txt",
+        displayInfo: attachmentsStore.getAttachmentDisplayInfo?.(file),
+      });
+      if (globalThis.toastFrontendInfo) {
+        globalThis.toastFrontendInfo(
+          `Large paste attached as ${name} (${text.length.toLocaleString()} characters).`,
+          "Large paste attached",
+        );
+      }
+      return;
+    }
     $event.preventDefault();
     this._insertPlainText(text);
     this.handleInput($event);
@@ -422,6 +481,13 @@ const model = {
     if ($event.key === "Enter") {
       if ($event.repeat) return;
       if (this._isInCodeBlock($event.target)) return;
+      // Ctrl/Cmd+Enter steers the running turn (intervention) instead of
+      // queueing a new one. Plain Enter keeps its existing queue behavior.
+      if (($event.ctrlKey || $event.metaKey) && this._canSteer()) {
+        $event.preventDefault();
+        this.steerMessage();
+        return;
+      }
       if (!$event.shiftKey) {
         if (this._tryCreateCodeBlock($event)) return;
         $event.preventDefault();
@@ -442,19 +508,28 @@ const model = {
     }
   },
 
+  applyPausedSnapshot(paused) {
+    // A click in flight owns the pause state until its request settles
+    if ((this._pendingPause || 0) > 0) return;
+    this.paused = paused;
+  },
+
   async pauseAgent(paused) {
     const prev = this.paused;
     this.paused = paused;
+    this._pendingPause = (this._pendingPause || 0) + 1;
     try {
       const context = globalThis.getContext?.();
       if (!globalThis.sendJsonData)
         throw new Error("sendJsonData not available");
       await globalThis.sendJsonData("/pause", { paused, context });
     } catch (e) {
-      this.paused = prev;
+      if ((this._pendingPause || 0) <= 1) this.paused = prev;
       if (globalThis.toastFetchError) {
         globalThis.toastFetchError("Error pausing agent", e);
       }
+    } finally {
+      this._pendingPause = Math.max(0, (this._pendingPause || 0) - 1);
     }
   },
 

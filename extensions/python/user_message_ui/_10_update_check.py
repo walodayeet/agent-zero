@@ -3,6 +3,7 @@ from helpers.extension import Extension
 from agent import LoopData
 from helpers import files, settings, update_check
 from helpers.localization import Localization
+import asyncio
 import datetime
 import json
 
@@ -72,10 +73,15 @@ class UpdateCheck(Extension):
                 return
             last_check = now
             
-            # check for updates
-            version = await update_check.check_version()
+            # Never make the user turn wait on the external update endpoint.
+            asyncio.create_task(self._check_and_notify())
+        except Exception as e:
+            pass  # no need to log if the update server is inaccessible
 
-            # if the user should update, send notification
+    async def _check_and_notify(self):
+        global last_notification_id, last_notification_time
+        try:
+            version = await update_check.check_version()
             if notif := version.get("notification"):
                 now = _now()
                 stored_state = _load_notification_state()
@@ -90,8 +96,8 @@ class UpdateCheck(Extension):
                     except Exception:
                         pass
                     self.send_notification(notif)
-        except Exception as e:
-            pass # no need to log if the update server is inaccessible
+        except Exception:
+            pass
 
 
     def send_notification(self, notif):

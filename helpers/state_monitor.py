@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, TYPE_CHECKING
 
 from helpers import runtime
@@ -33,6 +32,19 @@ class ConnectionProjection:
     dirty_version: int = 0
     pushed_version: int = 0
     collections_dirty_version: int = 0
+    # Collections have their own cursor. `pushed_version` is the LOG cursor and is
+    # advanced by every push, so comparing collections against it made the deferred
+    # retry unreachable: the dirty collection mark was always <= pushed_version.
+    collections_pushed_version: int = 0
+    # When collections were last shipped. Collections are the chat/task/notification
+    # lists (~141 KB here with 277 chats); rebuilding them for every streamed log
+    # item made a turn feel like a slideshow over the tunnel.
+    collections_pushed_at: float = 0.0
+    # Log guid observed in the last emitted snapshot. A reset (chat compaction,
+    # context reset) starts a new guid and restarts item numbering at 0; the
+    # client's cursor belongs to the OLD log, so the next push must be a full
+    # window instead of an incremental delta it can never page from.
+    log_guid: str = ""
     # Development-only diagnostics - last known cause of the most recent dirty wave.
     dirty_reason: str | None = None
     dirty_wave_id: str | None = None
@@ -42,7 +54,13 @@ class ConnectionProjection:
 class StateMonitor:
     """Per-sid dirty tracking with debounced snapshot push scheduling."""
 
-    def __init__(self, debounce_seconds: float = 0.1) -> None:
+    # Minimum seconds between two pushes that carry collections, even if a log item
+    # marked them dirty. A turn creates and updates many log items; only the first
+    # push needs the list, and the last one refreshes it after the turn settles.
+    # (fork) collections throttling; upstream's faster 0.025 s stream debounce wins.
+    COLLECTIONS_MIN_INTERVAL_S = 1.0
+
+    def __init__(self, debounce_seconds: float = 0.025) -> None:
         self.debounce_seconds = float(debounce_seconds)
         self._lock = threading.RLock()
         self._projections: dict[ConnectionIdentity, ConnectionProjection] = {}
@@ -223,7 +241,7 @@ class StateMonitor:
 
             # Throttled coalescing: schedule at most one push per debounce window.
             # Do not postpone the scheduled push on subsequent dirties; this keeps
-            # streaming updates smooth while still capping to <= 1 push / 100ms / sid.
+            # streaming updates live while bounding each connection's push rate.
             existing = self._debounce_handles.get(identity)
             if existing is not None and not existing.cancelled():
                 return
@@ -252,6 +270,21 @@ class StateMonitor:
             task = asyncio.create_task(self._flush_push(identity))
             self._push_tasks[identity] = task
 
+    @staticmethod
+    def _log_reset_pending(request, projection: "ConnectionProjection") -> bool:
+        """True when the context log was reset since the last push to this sid."""
+        ctxid = request.context if isinstance(request.context, str) else ""
+        if not ctxid or not projection.log_guid:
+            return False
+        try:
+            from agent import AgentContext
+
+            ctx = AgentContext.get(ctxid)
+        except Exception:
+            return False
+        guid = getattr(getattr(ctx, "log", None), "guid", "")
+        return bool(guid) and guid != projection.log_guid
+
     async def _flush_push(self, identity: ConnectionIdentity) -> None:
         namespace, sid = identity
         task = asyncio.current_task()
@@ -279,12 +312,24 @@ class StateMonitor:
                 if request is None:
                     return
                 base_version = projection.dirty_version
-                include_collections = (
-                    not request.collections_delta
-                    or projection.collections_dirty_version > projection.pushed_version
+                collections_due = (
+                    projection.collections_dirty_version
+                    > projection.collections_pushed_version
                 )
+                if not request.collections_delta:
+                    # Client cannot patch collections incrementally: it needs them.
+                    include_collections = True
+                else:
+                    include_collections = collections_due and (
+                        time.time() - projection.collections_pushed_at
+                        >= self.COLLECTIONS_MIN_INTERVAL_S
+                    )
                 dirty_reason = projection.dirty_reason
                 dirty_wave_id = projection.dirty_wave_id
+                reset_cursor = self._log_reset_pending(request, projection)
+
+            if reset_cursor:
+                request = replace(request, log_from=0)
 
             snapshot = await build_snapshot_from_request(
                 request=request,
@@ -295,8 +340,18 @@ class StateMonitor:
                 projection = self._projections.get(identity)
                 if projection is None:
                     return
-                if projection.request != request:
+                if projection.request != request and not reset_cursor:
                     return
+                if reset_cursor:
+                    # The client has not seen this guid yet: hand it the fresh
+                    # cursor instead of the one that belonged to the old log.
+                    projection.request = replace(
+                        projection.request or request,
+                        log_from=0,
+                    )
+                guid = snapshot.get("log_guid")
+                if isinstance(guid, str) and guid:
+                    projection.log_guid = guid
 
                 # INVARIANT.STATE.SEQ_MONOTONIC + SEQ_RESET_ON_REQUEST
                 projection.seq += 1
@@ -308,6 +363,12 @@ class StateMonitor:
                 # Mark all dirties up to `base_version` as pushed. If new dirties
                 # arrived while building/emitting, a follow-up push will be scheduled.
                 projection.pushed_version = max(projection.pushed_version, base_version)
+                if include_collections:
+                    projection.collections_pushed_at = time.time()
+                    projection.collections_pushed_version = max(
+                        projection.collections_pushed_version,
+                        projection.collections_dirty_version,
+                    )
 
             payload = {
                 "runtime_epoch": runtime.get_runtime_id(),
@@ -316,14 +377,25 @@ class StateMonitor:
             }
 
             try:
+                # Diagnostics only: a full serialize on every push would re-add the
+                # cost this path exists to avoid.
                 logs_len = (
                     len(snapshot.get("logs", []))
                     if isinstance(snapshot.get("logs"), list)
                     else None
                 )
+                if _ws_debug_enabled():
+                    try:
+                        import json as _json
+
+                        payload_bytes = len(_json.dumps(payload, default=str))
+                    except Exception:
+                        payload_bytes = -1
+                else:
+                    payload_bytes = -1
                 ws_debug(
                     f"[StateMonitor] emit state_push namespace={namespace} sid={sid} seq={seq} "
-                    f"context={request.context!r} logs_len={logs_len} "
+                    f"context={request.context!r} logs_len={logs_len} bytes={payload_bytes} "
                     f"include_collections={include_collections} "
                     f"reason={dirty_reason!r} wave={dirty_wave_id!r}"
                 )
@@ -348,6 +420,7 @@ class StateMonitor:
                 return
         finally:
             follow_up = False
+            collections_wait = 0.0
             dirty_version = 0
             pushed_version = 0
             with self._lock:
@@ -358,23 +431,49 @@ class StateMonitor:
                     dirty_version = projection.dirty_version
                     pushed_version = projection.pushed_version
                     follow_up = dirty_version > pushed_version
+                    # Collections were skipped by the rate cap: make sure a later
+                    # push delivers them instead of waiting for the next log item.
+                    if (
+                        not follow_up
+                        and projection.request is not None
+                        and projection.request.collections_delta
+                        and projection.collections_dirty_version
+                        > projection.collections_pushed_version
+                    ):
+                        wait = self.COLLECTIONS_MIN_INTERVAL_S - (
+                            time.time() - projection.collections_pushed_at
+                        )
+                        collections_wait = max(wait, 0.0)
 
         # More dirties accumulated during push; schedule another coalesced push.
         # IMPORTANT: this must not run from inside the `finally` block (a `return` in
         # `finally` can swallow exceptions from the push task).
-        if not follow_up:
-            return
-
-        ws_debug(
-            f"[StateMonitor] follow_up_push namespace={namespace} sid={sid} dirty={dirty_version} pushed={pushed_version}"
-        )
         try:
             loop = self._dispatcher_loop or asyncio.get_running_loop()
         except RuntimeError:
             return
         if loop.is_closed():
             return
-        loop.call_soon_threadsafe(self._schedule_debounce_on_loop, identity)
+
+        if follow_up:
+            # Streaming content: push again right away. Never let the collections
+            # rate cap delay a log push -- that turns a live answer into two
+            # frames per turn.
+            ws_debug(
+                f"[StateMonitor] follow_up_push namespace={namespace} sid={sid} dirty={dirty_version} pushed={pushed_version}"
+            )
+            loop.call_soon_threadsafe(self._schedule_debounce_on_loop, identity)
+            return
+
+        if collections_wait > 0:
+            # Only the throttled collections remain: deliver them once the cap
+            # allows it instead of waiting for the next log item.
+            loop.call_soon_threadsafe(
+                loop.call_later,
+                collections_wait,
+                self._schedule_debounce_on_loop,
+                identity,
+            )
 
     # Testing hook: keep argument surface stable for future extensions
     def _debug_state(self) -> dict[str, Any]:  # pragma: no cover - helper

@@ -109,4 +109,8 @@ if ($env:ALLOWED_ORIGINS) {
 }
 $env:ALLOWED_ORIGINS = (($origins | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -Unique) -join ","
 
+# See run_ui.py:88-96: threaded litellm preload is unsafe because its logging
+# filter re-enters the module lock, so do it synchronously before the port binds.
+# Without this the import happens lazily and can race the first log record.
+if (-not $env:A0_PRELOAD_LLM_SYNC) { $env:A0_PRELOAD_LLM_SYNC = "1" }
 & $python run_ui.py "--host=$hostAddr" "--port=$port" @args

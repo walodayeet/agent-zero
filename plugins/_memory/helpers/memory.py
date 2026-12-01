@@ -26,6 +26,13 @@ from helpers.print_style import PrintStyle
 from helpers import files, plugins, projects
 from helpers.localization import Localization
 from langchain_core.documents import Document
+from .paths import (
+    abs_db_dir,
+    abs_knowledge_dir,
+    get_agent_memory_subdir,
+    get_context_memory_subdir,
+    get_memory_subdir_abs,
+)
 from . import knowledge_import
 from helpers.log import Log, LogItem
 from enum import Enum
@@ -686,58 +693,6 @@ def _metadata_references_any(value: Any, ids: set[str]) -> bool:
     if text in ids:
         return True
     return any(doc_id in text.split(",") for doc_id in ids)
-
-
-def abs_db_dir(memory_subdir: str) -> str:
-    # patch for projects, this way we don't need to re-work the structure of memory subdirs
-    if memory_subdir.startswith("projects/"):
-        from helpers.projects import get_project_meta
-
-        return files.get_abs_path(get_project_meta(memory_subdir[9:]), "memory")
-    # standard subdirs
-    return files.get_abs_path("usr/memory", memory_subdir)
-
-
-def abs_knowledge_dir(knowledge_subdir: str, *sub_dirs: str) -> str:
-    # patch for projects, this way we don't need to re-work the structure of knowledge subdirs
-    if knowledge_subdir.startswith("projects/"):
-        from helpers.projects import get_project_meta
-
-        return files.get_abs_path(
-            get_project_meta(knowledge_subdir[9:]), "knowledge", *sub_dirs
-        )
-    # standard subdirs
-    if knowledge_subdir == "default":
-        return files.get_abs_path("knowledge", *sub_dirs)
-    if knowledge_subdir == "custom":
-        return files.get_abs_path("usr/knowledge", *sub_dirs)
-    return files.get_abs_path("usr/knowledge", knowledge_subdir, *sub_dirs)
-
-
-def get_memory_subdir_abs(agent: Agent) -> str:
-    subdir = get_agent_memory_subdir(agent)
-    return abs_db_dir(subdir)
-
-
-def get_agent_memory_subdir(agent: Agent) -> str:
-    config = plugins.get_plugin_config("_memory", agent)
-
-    if not config:
-        return "default"
-    
-    # Check if project isolation is enabled and we are in a project
-    if config.get("project_memory_isolation", True):
-        project_name = projects.get_context_project_name(agent.context)
-        if project_name:
-            return "projects/" + project_name
-
-    # Fallback to configured subdir or default
-    return config.get("agent_memory_subdir", "") or "default"
-
-
-def get_context_memory_subdir(context: AgentContext) -> str:
-    agent = context.get_agent()
-    return get_agent_memory_subdir(agent)
 
 
 def get_existing_memory_subdirs() -> list[str]:

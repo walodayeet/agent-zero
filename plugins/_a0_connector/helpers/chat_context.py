@@ -19,6 +19,35 @@ class ConnectorContextError(Exception):
         self.code = code
 
 
+def extract_context_id(data: dict | None) -> str:
+    """Extract context ID supporting context_id, context, and ctxid aliases."""
+    if not isinstance(data, dict):
+        return ""
+    return str(
+        data.get("context_id") or data.get("context") or data.get("ctxid") or ""
+    ).strip()
+
+
+def resolve_context(context_id: str):
+    """Return a live context, hydrating a saved chat on demand.
+
+    With lazy chats a chat on disk is not in the registry, so `AgentContext.get`
+    alone made the connector answer 404 for any chat the app had not opened yet.
+    """
+    from agent import AgentContext
+    from helpers import persist_chat
+
+    if not context_id:
+        return None
+    context = AgentContext.get(context_id)
+    if context is not None:
+        return context
+    try:
+        return persist_chat.load_chat(context_id)
+    except Exception:
+        return None
+
+
 def get_existing_context(
     context_id: str,
     *,
@@ -28,7 +57,7 @@ def get_existing_context(
     from agent import AgentContext
     from helpers import projects
 
-    context = AgentContext.get(context_id)
+    context = resolve_context(context_id)
     if context is None:
         raise ConnectorContextError(
             "Context not found",
@@ -72,7 +101,7 @@ def create_context(
         override_settings["agent_profile"] = agent_profile
 
     with lock if lock is not None else nullcontext():
-        current_context = AgentContext.get(current_context_id or "") if current_context_id else None
+        current_context = AgentContext.use(current_context_id or "") if current_context_id else None
 
         context = AgentContext(
             config=initialize_agent(override_settings=override_settings),

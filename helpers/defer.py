@@ -233,20 +233,36 @@ class DeferredTask:
                 pass
 
         async def wrapped():
-            if not self.event_loop_thread.loop:
+            loop = self.event_loop_thread.loop
+            if not loop:
                 raise RuntimeError("Event loop is not initialized")
             try:
                 result = await self._execute_in_task_context(func, *args, **kwargs)
                 # Keep awaiting until we get a concrete value
                 while isinstance(result, Awaitable):
                     result = await result
-                self.event_loop_thread.loop.call_soon_threadsafe(
-                    set_result, result
-                )
-            except Exception as e:
-                self.event_loop_thread.loop.call_soon_threadsafe(
-                    set_exception, e
-                )
+            except BaseException as e:
+                # BaseException (CancelledError, KeyboardInterrupt) skipped the
+                # `except Exception` branch, so the future handed to the caller was
+                # never resolved and awaiting it hung forever.
+                if isinstance(e, asyncio.CancelledError):
+                    # Re-raising cancellation into the awaiting coroutine would
+                    # cancel ITS task, so surface it as an ordinary error.
+                    err: BaseException = RuntimeError(
+                        "Task cancelled before returning a result"
+                    )
+                    err.__cause__ = e
+                else:
+                    err = e
+                try:
+                    loop.call_soon_threadsafe(set_exception, err)
+                except RuntimeError:
+                    set_exception(err)
+                return
+            try:
+                loop.call_soon_threadsafe(set_result, result)
+            except RuntimeError:
+                set_result(result)
 
         asyncio.run_coroutine_threadsafe(wrapped(), self.event_loop_thread.loop)
         return asyncio.wrap_future(future)

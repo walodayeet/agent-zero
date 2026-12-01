@@ -56,12 +56,15 @@ def find_runtime(pattern: str) -> list[str]:
 
 
 def get_persistent(key: str, default: Any = None) -> Any:
-    path = _key_to_path(key)
+    try:
+        path = _key_to_path(key)
+    except ValueError:
+        return default
     with _persistent_lock:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except FileNotFoundError:
+        except (FileNotFoundError, json.JSONDecodeError):
             return default
 
 
@@ -88,7 +91,10 @@ def set_persistent(key: str, value: Any) -> None:
 
 
 def remove_persistent(key: str) -> None:
-    path = _key_to_path(key)
+    try:
+        path = _key_to_path(key)
+    except ValueError:
+        return
     with _persistent_lock:
         try:
             os.unlink(path)

@@ -28,6 +28,7 @@
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - `PrintStyle` emits sanitized, secret-masked console output and does not create filesystem log files.
+- `_emit_stdout(text, end, flush)` owns every stdout write and tolerates a non-blocking fd. systemd's `StandardOutput=journal` gives the service a *non-blocking* socket, so under output pressure (A0_WS_DEBUG plus development mode log a line per state push) a bare `print()` raises `BlockingIOError(EAGAIN)`. That exception used to escape logging and kill the task that was only logging progress, including the state push reporting turn progress. `_emit_stdout` writes with `os.write` (exact partial-write accounting; a retried buffered `print()` re-emits stale bytes) within a short retry budget and then drops the line, counting it in the module-level `_dropped_writes`. Diagnostics must never take down real work.
 - `get()` preserves its plain-text, ANSI-styled, and HTML-styled return values for existing callers.
 - Imported dependency areas include: `collections.abc`, `files`, `html`, `strings`, `sys`, `webcolors`.
 
@@ -35,6 +36,8 @@
 
 - Important called helpers/classes observed in the source: `self._get_rgb_color_code`, `html.escape.replace`, `sep.join`, `self._format_args`, `sanitize_string`, `self._add_padding_if_needed`, `end.endswith`, `sys.stdin.readlines`, `PrintStyle._prefixed_args`, `self.secrets_mgr.mask_values`, `self._get_styled_text`, `self._get_html_styled_text`.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
+- Every stdout write must go through `_emit_stdout`. A bare `print()` here reintroduces the EAGAIN
+  crash: `_add_padding_if_needed` held the last one (a blank padding line).
 
 ## Work Guidance
 
@@ -47,6 +50,7 @@
 - Run targeted tests for changed helper behavior; run security regressions for auth, filesystem, WebSocket, tunnel, upload, or secret-handling helpers.
 - Related tests observed by source search:
   - `tests/test_print_style.py`
+  - `tests/test_print_style_nonblocking.py` (non-blocking stdout / EAGAIN regression)
   - `tests/test_tool_action_contracts.py`
   - `tests/test_ws_manager.py`
 

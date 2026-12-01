@@ -18,7 +18,7 @@ class CompactChat(ApiHandler):
         if not ctxid:
             return Response("Missing context id", 400)
 
-        context = AgentContext.get(ctxid)
+        context = AgentContext.use(ctxid)
         if not context:
             return Response("Context not found", 404)
 

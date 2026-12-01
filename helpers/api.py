@@ -1,4 +1,5 @@
 from abc import abstractmethod
+import asyncio
 import json
 import threading
 from urllib.parse import urlsplit, unquote
@@ -76,6 +77,9 @@ class ApiHandler:
                 # input_data = {"data": request.get_data(as_text=True)}
                 input_data = {}
 
+            if not isinstance(input_data, dict):
+                input_data = {}
+
             # process via handler
             output = await self.process(input_data, request)
 
@@ -89,6 +93,19 @@ class ApiHandler:
                 )
 
             # return exceptions with 500
+        except asyncio.CancelledError:
+            # The turn behind this request was stopped (or its chat deleted).
+            # That is a normal abort; without this, uvicorn prints a traceback
+            # for every stop and the journal fills with false errors.
+            try:
+                PrintStyle().print("API request cancelled (turn stopped).")
+            except Exception:
+                pass
+            return Response(
+                response=json.dumps({"message": "Stopped."}),
+                status=499,
+                mimetype="application/json",
+            )
         except Exception as e:
             error = format_error(e)
             PrintStyle.error(f"API error: {error}")
@@ -194,7 +211,7 @@ def csrf_protect(f):
 
         token = session.get("csrf_token")
         header = request.headers.get("X-CSRF-Token")
-        cookie = request.cookies.get("csrf_token_" + runtime.get_runtime_id())
+        cookie = request.cookies.get("csrf_token_" + runtime.get_persistent_id())
         sent = header or cookie
         if not token or not sent or token != sent:
             return Response("CSRF token missing or invalid", 403)

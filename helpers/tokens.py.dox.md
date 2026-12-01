@@ -53,3 +53,10 @@
 ## Child DOX Index
 
 No child DOX files.
+
+## Encoding guard
+
+- `count_tokens` encodes the whole text in one tiktoken call for normal prompts (exact, ~75 ms at 350k chars).
+- Texts containing a whitespace-free run of 4096+ chars are encoded in 4096-char slices instead: cl100k cost explodes on such runs (354k-char run = 65 s, blocking the event loop). Slice counts are identical for those inputs and bounded (<1 s).
+- Do not slice normal text: it shifts counts by ~0.1% at 350k chars and buys nothing.
+- Results are cached by (encoding, blake2b text digest); the cache is cleared past 256 entries.

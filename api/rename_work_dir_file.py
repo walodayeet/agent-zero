@@ -37,9 +37,11 @@ class RenameWorkDirFile(ApiHandler):
                     return {"error": "New name is required"}
 
                 if action == "create-folder":
-                    parent_path = input.get("parentPath", current_path)
+                    parent_path = str(input.get("parentPath", current_path) or "")
                     if not parent_path:
                         return {"error": "Parent path is required"}
+                    if not parent_path.startswith("/"):
+                        parent_path = f"/{parent_path}"
                     res = await runtime.call_development_function(
                         create_folder, parent_path, new_name
                     )

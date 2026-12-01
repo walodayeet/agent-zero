@@ -99,3 +99,24 @@ def test_disabled_pool_does_nothing(monkeypatch):
         assert shell_pool._task is None
 
     asyncio.run(run())
+
+
+def test_discard_does_not_close_new_spare(monkeypatch):
+    async def run():
+        loop = asyncio.get_running_loop()
+        old = FakeSession("C:/work")
+        new = FakeSession("C:/work")
+        old.terminated = True
+        shell_pool._spare = old
+        shell_pool._spare_loop = loop
+        shell_pool.ensure_prewarm("C:/work")
+        shell_pool._spare = new
+        shell_pool._spare_loop = loop
+        await asyncio.sleep(0)
+        assert old.closed
+        assert not new.closed
+        assert shell_pool._spare is new
+        if shell_pool._task:
+            await shell_pool._task
+
+    asyncio.run(run())

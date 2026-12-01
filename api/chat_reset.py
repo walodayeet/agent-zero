@@ -12,8 +12,9 @@ class Reset(ApiHandler):
         # attempt to stop any scheduler tasks bound to this context
         TaskScheduler.get().cancel_tasks_by_context(ctxid, terminate_thread=True)
 
-        # context instance - get or create
-        context = self.use_context(ctxid)
+        if not ctxid:
+            raise Exception("No context id provided")
+        context = self.use_context(ctxid, create_if_not_exists=False)
         context.reset()
         persist_chat.save_tmp_chat(context)
         persist_chat.remove_msg_files(ctxid)

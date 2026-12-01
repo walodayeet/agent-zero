@@ -91,7 +91,7 @@ def document_home(context_id: str = "") -> Path:
         try:
             from agent import AgentContext
 
-            context = AgentContext.get(context_id)
+            context = AgentContext.resolve(context_id)
             project_helpers = _projects()
             project_name = project_helpers.get_context_project_name(context) if context else None
             if project_name:

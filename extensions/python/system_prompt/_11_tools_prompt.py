@@ -55,7 +55,20 @@ async def build_prompt(agent: Agent) -> str:
     # Prompt budget: verbose tool docs (long envelopes/examples) dominate every
     # model call. Keep the contract, trim trailing prose/examples.
     if os.environ.get("A0_COMPACT_TOOLS", "0") == "1":
-        tools = [_compact_tool_doc(t, 2400) for t in tools]
+        limit = int(os.environ.get("A0_COMPACT_TOOLS_LIMIT", "600") or "600")
+        exempt = set(
+            (
+                os.environ.get(
+                    "A0_COMPACT_TOOLS_EXEMPT",
+                    "response,code_execution_tool,parallel,task,subagent",
+                )
+                or ""
+            ).split(",")
+        )
+        tools = [
+            doc if _doc_is_exempt(doc, exempt) else _compact_tool_doc(doc, limit)
+            for doc in tools
+        ]
     tools_str = "\n\n".join(tools)
     prompt = agent.read_prompt("agent.system.tools.md", tools=tools_str)
 
@@ -70,6 +83,14 @@ async def build_prompt(agent: Agent) -> str:
         prompt += "\n\n" + agent.read_prompt("agent.system.tools_vision.md")
 
     return prompt
+
+
+def _doc_is_exempt(doc: str, exempt: set[str]) -> bool:
+    head = doc.lstrip().splitlines()[0] if doc.strip() else ""
+    for name in exempt:
+        if head.startswith(f"### {name}") or head.startswith(f"# {name}"):
+            return True
+    return False
 
 
 def _compact_tool_doc(text: str, limit: int) -> str:

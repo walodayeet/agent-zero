@@ -23,23 +23,37 @@ cache.toggle_area(PATHS_CACHE_AREA, False)
 _path_scope_var: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "subagent_path_scope", default=None
 )
+# Nesting depth, so an inner scope cannot destroy an outer one. `prepare_prompt`
+# opens a scope for the whole build while `get_system_prompt` opens and closes its
+# own via the start/end hooks; with unconditional set/clear the inner `end` wiped
+# the outer scope and every later hook (RecallRelevantSkills) re-resolved paths
+# from disk.
+_path_scope_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "subagent_path_scope_depth", default=0
+)
 
 
 def begin_path_scope() -> None:
-    _path_scope_var.set({})
+    depth = _path_scope_depth.get()
+    if depth == 0 or _path_scope_var.get() is None:
+        _path_scope_var.set({})
+    _path_scope_depth.set(depth + 1)
 
 
 def end_path_scope() -> None:
-    _path_scope_var.set(None)
+    depth = max(0, _path_scope_depth.get() - 1)
+    _path_scope_depth.set(depth)
+    if depth == 0:
+        _path_scope_var.set(None)
 
 
 @contextmanager
 def path_scope():
-    token = _path_scope_var.set({})
+    begin_path_scope()
     try:
         yield
     finally:
-        _path_scope_var.reset(token)
+        end_path_scope()
 
 
 type Origin = Literal["default", "user", "project", "plugin"]

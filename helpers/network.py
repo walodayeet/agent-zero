@@ -191,12 +191,14 @@ def is_loopback_address(address: str) -> bool:
         return _checkers[socket.AF_INET](address)
     except socket.error:
         pass
+    resolved_any = False
     for family in (socket.AF_INET, socket.AF_INET6):
         try:
             r = socket.getaddrinfo(address, None, family, socket.SOCK_STREAM)
         except socket.gaierror:
-            return False
+            continue
         for fam, _, _, _, sockaddr in r:
+            resolved_any = True
             if not _checkers[fam](sockaddr[0]):
                 return False
-    return True
+    return resolved_any

@@ -76,7 +76,10 @@ def write_stream_atomic(source, target_path, *, max_bytes=None):
                 raise ValueError("The destination changed during upload. Try again.")
             os.replace(temporary, target)
         else:
-            os.link(temporary, target)
+            try:
+                os.link(temporary, target)
+            except (OSError, AttributeError):
+                os.replace(temporary, target)
         files.fsync_directory(target.parent)
         return result
     finally:

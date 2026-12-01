@@ -68,6 +68,237 @@ def page():
         browser.close()
 
 
+def test_action_buttons_keep_order_and_mounted_nodes_during_updates(page):
+    page.evaluate("""async () => {
+      const {createActionButton, syncActionButtons} = await import(
+        '/components/messages/action-buttons/simple-action-buttons.js');
+      const bar = document.createElement('div');
+      const expand = document.createElement('button');
+      expand.className = 'expand-btn';
+      const plugin = document.createElement('button');
+      bar.append(expand, plugin);
+      document.body.append(bar);
+      const buttons = names => names.map(name => createActionButton(name));
+      const order = () => [...bar.querySelectorAll('.action-button')]
+        .map(button => button.dataset.actionKey.split(':')[0]).join(',');
+      try {
+        syncActionButtons(bar, buttons(['detail', 'copy', 'speak']));
+        check(order() === 'detail,copy,speak', 'new action bar reversed its actions');
+        const mounted = [...bar.querySelectorAll('.action-button')];
+        mounted[1].focus();
+        const observer = new MutationObserver(() => {});
+        observer.observe(bar, {childList:true});
+        syncActionButtons(bar, buttons(['detail', 'copy', 'speak']));
+        check(observer.takeRecords().length === 0, 'stream update remounted unchanged buttons');
+        observer.disconnect();
+        check(document.activeElement === mounted[1], 'stream update lost button focus');
+        syncActionButtons(bar, buttons(['detail', 'other', 'speak']));
+        check(order() === 'detail,other,speak', 'replacement moved behind a retained action');
+        check(bar.querySelector('.action-speak') === mounted[2], 'unchanged trailing action was remounted');
+        syncActionButtons(bar, buttons(['copy', 'speak']));
+        check(order() === 'copy,speak', 'omitting an action changed the remaining order');
+        check(expand.parentNode === bar && plugin.parentNode === bar, 'extension or collapse action was removed');
+        check(bar.lastChild === plugin, 'standard actions moved behind the plugin action');
+      } finally {
+        bar.remove();
+      }
+    }""")
+
+
+@pytest.mark.parametrize("prompt", ["bash>", "PS>", "python> ", "node> "])
+def test_code_execution_copy_restores_command_without_expanding_preview(page, prompt):
+    command = (
+        "first  line " + "long-command " * 30
+        + "\n\n\tsecond '$& $1 $$' §§secret(TOKEN)\nlast line — END\n"
+    )
+    preview = " ".join(command[:250].split())[:97] + "..."
+    page.evaluate("""async ({command, prompt, preview}) => {
+      msgs.resetMessageRenderState();
+      prefs.detailMode = 'expanded';
+      window.originalExecCommand = document.execCommand;
+      document.execCommand = () => {
+        window.copiedOutput = document.querySelector('textarea').value;
+        return true;
+      };
+      window.originalOpenModal = window.openModal;
+      window.openModal = () => {};
+      await msgs.setMessages([row(1, 'code_exe', {
+        heading: 'icon://terminal code_execution_tool',
+        content: prompt + preview + '\\n\\n',
+        kvps: {runtime: 'terminal', session: 0, code: command},
+      })]);
+    }""", {"command": command, "prompt": prompt, "preview": preview})
+    try:
+        for output in ("", "first output\n", "first output\nlast output\n"):
+            content = prompt + preview + "\n\n" + output
+            page.evaluate("""async ({command, content}) => {
+              await msgs.setMessage(row(1, 'code_exe', {
+                heading: 'icon://terminal code_execution_tool', content,
+                kvps: {runtime: 'terminal', session: 0, code: command},
+              }));
+            }""", {"command": command, "content": content})
+            assert page.locator(".terminal-output").text_content() == content
+            page.get_by_role("button", name="Copy Output", exact=True).click()
+            expected = prompt + command + "\n\n" + output
+            assert page.evaluate("window.copiedOutput") == expected
+
+        page.get_by_role("button", name="Copy Command", exact=True).click()
+        assert page.evaluate("window.copiedOutput") == command
+        page.get_by_role("button", name="View details", exact=True).click()
+        copied_detail = page.evaluate("""async () => {
+          const {store} = await import('/components/modals/process-step-detail/step-detail-store.js');
+          return store.getStepPrimaryContent(store.selectedStepForDetail);
+        }""")
+        assert copied_detail == expected
+    finally:
+        page.evaluate("""() => {
+          document.execCommand = window.originalExecCommand;
+          window.openModal = window.originalOpenModal;
+        }""")
+
+
+@pytest.mark.parametrize("code", [["echo first", "echo second"], {"command": "echo first"}, 42, None])
+@pytest.mark.parametrize("replay", [False, True])
+def test_code_execution_malformed_code_does_not_block_following_response(page, code, replay):
+    page.evaluate("""async ({code, replay}) => {
+      msgs.resetMessageRenderState();
+      prefs.detailMode = 'expanded';
+      const logs = [row(0, 'user'), row(1, 'code_exe', {
+        heading: 'icon://terminal code_execution_tool - terminal',
+        content: '', kvps: {runtime: 'terminal', session: 0, code},
+      }), row(2, 'warning', {content: 'code must be a string'}),
+      row(3, 'response', {content: 'Recovered successfully', kvps: {finished: true}})];
+      if (replay) await msgs.setMessages(logs);
+      else for (const log of logs) await msgs.setMessages([log]);
+      check(historyEl.querySelector('#process-step-code_exe-row-1'), 'execution log missing');
+      check(historyEl.querySelector('.process-group-response')?.textContent.includes('Recovered successfully'),
+        'malformed code prevented the following response from rendering');
+      check(JSON.stringify(logs[1].kvps.code) === JSON.stringify(code), 'rendering changed the stored arguments');
+    }""", {"code": code, "replay": replay})
+
+
+def test_code_execution_copy_preserves_output_without_a_matching_preview(page):
+    page.evaluate("""async () => {
+      const original = document.execCommand;
+      let copied;
+      document.execCommand = () => {
+        copied = document.querySelector('textarea').value;
+        return true;
+      };
+      try {
+        for (const [command, content] of [
+          [undefined, 'bash>old command...\\n\\noutput'],
+          ['echo expected', 'bash>different command...\\n\\noutput'],
+          ['echo expected', 'plain output\\n\\nmore output'],
+          ['echo expected', 'bash>echo expected'],
+          ['first\\nsecond', 'bash>first\\nsecond\\n\\noutput'],
+        ]) {
+          msgs.resetMessageRenderState();
+          prefs.detailMode = 'expanded';
+          await msgs.setMessages([row(1, 'code_exe', {
+            content, kvps: {code: command},
+          })]);
+          await document.querySelector('[aria-label="Copy Output"]').__actionHandler();
+          check(copied === content, 'copy rewrote output without a matching command preview');
+        }
+      } finally {
+        document.execCommand = original;
+      }
+    }""")
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_free_text_between_tools_stays_in_one_process_group(page, replay):
+    from types import SimpleNamespace
+
+    from extensions.python._functions.agent.Agent.hist_add_ai_response.end._10_log_plain_responses import (
+        LogPlainResponses,
+    )
+    from helpers.llm_result import LLMResult
+    from helpers.log import Log
+
+    log = Log()
+    log.log(type="user", id="question", content="Check the sources")
+    log.log(type="agent", id="start", thoughts=["Starting the check"])
+    log.log(type="code_exe", id="lookup", content="First source found")
+    progress = log.log(type="agent", id="progress")
+    agent = SimpleNamespace(loop_data=SimpleNamespace(
+        params_temporary={"log_item_generating": progress},
+    ))
+    result = LLMResult(response="Checking a second source.")
+    LogPlainResponses(agent).execute(data={
+        "args": (agent, result.response), "kwargs": {"llm_result": result},
+    })
+    log.log(type="code_exe", id="check", content="Sources agree")
+    log.log(type="response", id="answer", content="Verified answer", finished=True)
+    records = [{key: getattr(item, key) for key in (
+        "no", "id", "type", "heading", "content", "kvps", "agentno",
+    )} for item in log.logs]
+
+    page.evaluate("""async ({records, replay}) => {
+      msgs.resetMessageRenderState();
+      prefs.detailMode = 'expanded';
+      if (replay) {
+        await msgs.setMessages(records);
+      } else {
+        for (const record of records.slice(0, -1)) {
+          await msgs.setMessages([record]);
+          check(!historyEl.querySelector('.process-group-response'),
+            'progress text became a final response');
+        }
+        await msgs.setMessages([records.at(-1)]);
+      }
+      check(historyEl.querySelectorAll('.process-group').length === 1,
+        'free text split the process group');
+      check(historyEl.querySelectorAll('.process-group-response').length === 1,
+        'only the response tool should create an answer bubble');
+      check(historyEl.textContent.includes('Checking a second source.'),
+        'progress thoughts disappeared');
+      check(historyEl.textContent.includes('Verified answer'), 'final answer disappeared');
+    }""", {"records": records, "replay": replay})
+
+
+def test_preset_switch_preserves_composer_and_saved_chat_draft(page):
+    page.evaluate("""async () => {
+      const input = (await import('/components/chat/input/input-store.js')).store;
+      const chats = (await import('/components/sidebar/chats/chats-store.js')).store;
+      const {switcherState, switcherMethods} = await import('/plugins/_model_config/webui/switcher-mixin.js');
+      const previousFetch = window.fetch, previousAlpine = window.Alpine, previousChat = chats.selected;
+      const requests = [];
+      const editor = document.createElement('div');
+      editor.id = 'chat-input';
+      editor.contentEditable = 'true';
+      document.body.append(editor);
+      try {
+        chats.selected = 'draft-chat';
+        window.fetch = async (url, options) => {
+          if (url === '/api/csrf_token') return new Response(JSON.stringify({ok:true, token:'fixture'}));
+          requests.push(JSON.parse(options.body));
+          return new Response(JSON.stringify({ok:true, preset_name:'Fast'}));
+        };
+        input.mountEditor(editor);
+        input.message = 'An unfinished prompt\\nwith a second line';
+        const draft = input.message;
+        window.Alpine = {store: name => name === 'chats' ? {selected:'draft-chat'} : undefined};
+        const switcher = {...switcherState, ...switcherMethods,
+          loadSwitcherState: async () => ({allowed:true, presets:[{name:'Fast'}],
+            override:{preset_name:'Fast'}, configuredPreset:'Default', effectivePreset:'Fast'})};
+        check(await switcher.selectPresetSwitch('draft-chat', 'Fast'), 'preset switch failed');
+        await switcher.refreshSwitcher('draft-chat');
+        check(switcher.switcherEffectivePreset === 'Fast', 'preset selection did not change');
+        check(requests[0].context_id === 'draft-chat', 'preset switch targeted another chat');
+        check(input.message === draft && editor.textContent === draft, 'preset switch cleared the composer');
+        check(sessionStorage.getItem('a0:chat-draft:draft-chat') === draft, 'preset switch erased session recovery');
+      } finally {
+        window.fetch = previousFetch;
+        window.Alpine = previousAlpine;
+        input.unmountEditor(editor);
+        chats.selected = previousChat;
+        editor.remove();
+      }
+    }""")
+
+
 @pytest.mark.parametrize("mode", ["collapsed", "current", "expanded"])
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
@@ -108,10 +339,10 @@ def test_plugin_declarations_match_live_and_replayed_dom(page, mode, replay, ena
           if (!replay) await msgs.setMessages([row(3, 'util')]);
           const group = historyEl.querySelector('.process-group');
           check(visible(group), `${type}: memory search hid previous process group`);
-          check(!!group.querySelector('#process-step-row-2') === isStep, `${type}: classification disagrees with renderer`);
-          check(!!group.querySelector('#process-step-row-3') === isStep, `${type}: utility crossed standalone boundary`);
+          check(!!group.querySelector(`#process-step-${type}-row-2`) === isStep, `${type}: classification disagrees with renderer`);
+          check(!!group.querySelector('#process-step-util-row-3') === isStep, `${type}: utility crossed standalone boundary`);
           prefs.showUtils = true;
-          check(visible(historyEl.querySelector('#process-step-row-3')), `${type}: utility toggle`);
+          check(visible(historyEl.querySelector('#process-step-util-row-3')), `${type}: utility toggle`);
           prefs.showUtils = false;
           await msgs.setMessages([row(4, 'response', {kvps: {finished: true}})]);
           check(historyEl.textContent.includes('response content'), `${type}: root response missing`);
@@ -138,7 +369,7 @@ def test_plugin_types_refresh_after_extension_cache_invalidation(page):
           await msgs.setMessages([row(0, 'util'), row(1, 'text_editor')]);
           const group = historyEl.querySelector('.process-group:not(.utility-only)');
           check(group && visible(group), 'disabled plugin fallback lost process grouping');
-          check(group.querySelector('#process-step-row-0'), 'utility lookahead missed plugin or fallback type');
+          check(group.querySelector('#process-step-util-row-0'), 'utility lookahead missed plugin or fallback type');
           check(!!group.querySelector('.TXT') === enabled, 'stale handler survived extension invalidation');
         }
       } finally {
@@ -171,7 +402,24 @@ def test_process_group_paging_preserves_hidden_utilities(page, step_type):
       await msgs.setMessages([row(128, 'util')]);
       const group = historyEl.querySelector('.process-group');
       check(visible(group) && group.querySelector('.process-group-response'), 'completion disappeared');
-      check(!group.querySelector('#process-step-row-128'), 'post-response utility reopened group');
+      check(!group.querySelector('#process-step-util-row-128'), 'post-response utility reopened group');
+    }""")
+
+
+def test_subordinate_response_with_shared_gen_id_preserves_gen_step(page):
+    page.evaluate("""async () => {
+      for (const replay of [false, true]) {
+        msgs.resetMessageRenderState();
+        const logs = [row(0, 'user'), row(1, 'agent', {content: 'thinking out loud'}),
+          row(1, 'response', {agentno: 1, heading: 'A1: Responding', content: 'subordinate answer'})];
+        if (replay) await msgs.setMessages(logs);
+        else { await msgs.setMessages(logs.slice(0, 2)); await msgs.setMessages([logs[2]]); }
+        const gen = historyEl.querySelector('#process-step-agent-row-1');
+        const res = historyEl.querySelector('#process-step-response-row-1');
+        check(gen && gen.textContent.includes('agent heading'), 'GEN step was wiped by the shared-id response');
+        check(res && res.textContent.includes('A1:'), 'subordinate response step missing');
+        check(gen !== res, 'shared id collapsed GEN and response into one step');
+      }
     }""")
 
 
@@ -280,8 +528,8 @@ def test_process_group_lookup_stops_at_standalone_tail(page, replay, boundary):
           const logs = [row(0, 'user'), row(1, 'agent'), row(2, boundary), row(3, nextType)];
           if (replay) await msgs.setMessages(logs);
           else for (const log of logs) await msgs.setMessages([log]);
-          const first = historyEl.querySelector('#process-step-row-1').closest('.process-group');
-          const next = historyEl.querySelector('#process-step-row-3, #message-row-3');
+          const first = historyEl.querySelector('#process-step-agent-row-1').closest('.process-group');
+          const next = historyEl.querySelector('#process-step-util-row-3, #process-step-agent-row-3, #process-step-warning-row-3, #process-step-rate_limit-row-3, #message-row-3');
           check(visible(first), `${boundary} -> ${nextType}: hid previous process group`);
           check(next && !first.contains(next), `${boundary} -> ${nextType}: crossed standalone boundary`);
           const boundaryElement = historyEl.querySelector('#message-row-2');

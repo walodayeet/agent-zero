@@ -43,11 +43,18 @@ class ApiResetChat(ApiHandler):
                     mimetype="application/json"
                 )
 
+            # Cancel any scheduler tasks bound to this context
+            from helpers.task_scheduler import TaskScheduler
+            TaskScheduler.get().cancel_tasks_by_context(context_id, terminate_thread=True)
+
             # Reset the chat context (clears history but keeps context alive)
             context.reset()
             # Save the reset context to persist the changes
             persist_chat.save_tmp_chat(context)
             persist_chat.remove_msg_files(context_id)
+
+            from helpers.state_monitor_integration import mark_dirty_all
+            mark_dirty_all(reason="api.api_reset_chat.ApiResetChat")
 
             # Log the reset
             PrintStyle(

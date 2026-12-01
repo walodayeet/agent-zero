@@ -422,7 +422,11 @@ def test_project_scoped_creation_uses_active_project_root(office_state, monkeypa
     project_root.mkdir(parents=True, exist_ok=True)
     context = object()
     agent_module = types.SimpleNamespace(
-        AgentContext=types.SimpleNamespace(get=staticmethod(lambda context_id: context))
+        AgentContext=types.SimpleNamespace(
+            get=staticmethod(lambda context_id: context),
+            # Chat-by-id lookups hydrate on demand; the stub mirrors that seam.
+            resolve=staticmethod(lambda context_id: context),
+        )
     )
 
     monkeypatch.setitem(sys.modules, "agent", agent_module)

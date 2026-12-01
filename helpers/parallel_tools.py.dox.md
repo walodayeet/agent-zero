@@ -21,6 +21,8 @@
 
 ## Runtime Contracts
 
+- Parallel-wrapped subordinate jobs log their start row as the static `icon://communication Calling Subordinate Agent` headline without an agent-name prefix.
+- Parallel-wrapped jobs without a resolvable dedicated tool log their start row as the prefix-free `icon://construction Using tool <name>` fallback.
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Wrapped tool-call items must use the same shape as normal tool calls: a tool name plus arguments.
 - Normalization accepts full agent-reply-shaped objects when `tool_name` and `tool_args` are present; non-contract planning fields such as `thoughts` or `headline` are ignored.
@@ -66,3 +68,10 @@
 ## Child DOX Index
 
 No child DOX files.
+
+## Completion notices
+
+- `ParallelJob.announced` records the one-shot user-visible completion notice.
+- `refresh_parallel_jobs` calls `_announce_finished_jobs` after refreshing every job: each job that reaches a terminal state is logged once to the owning context log (cancelled jobs are skipped) with its id, state, elapsed time and the `task` collect hint.
+- Announcement is passive by design. It never starts a model turn, never polls in a loop, and never consumes or clears `result`/`result_path`, so `await`/`collect` keep their exactly-once delivery. Finished work still reaches the model through `build_parallel_jobs_extras` on its next normal turn.
+- Logging failures are swallowed so a closed log cannot break job refresh.

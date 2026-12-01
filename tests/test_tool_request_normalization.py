@@ -24,6 +24,23 @@ def test_normalize_tool_request_accepts_canonical_keys() -> None:
         {"text": "ok"},
     )
 
+def test_flat_response_envelope_is_dispatched_as_answer() -> None:
+    raw = '{"headline":"Done","text":"First line\\n\\n**Result**","tool_name":"response"}'
+    request = extract_tool_request(raw)
+    assert request is not None
+    assert normalize_tool_request(request) == ("response", {"text": "First line\n\n**Result**"})
+
+
+def test_flat_response_with_literal_newlines_is_dispatched() -> None:
+    raw = '{"headline":"Done","text":"First line\nSecond line","tool_name":"response"}'
+    request = extract_tool_request(raw)
+    assert request is not None
+    assert normalize_tool_request(request) == ("response", {"text": "First line\nSecond line"})
+
+
+def test_flat_nonresponse_tool_is_not_inferred() -> None:
+    assert extract_tool_request('{"tool_name":"search_engine","text":"query"}') is None
+
 
 def test_normalize_tool_request_accepts_fallback_keys() -> None:
     assert normalize_tool_request({"tool": "response", "args": {"text": "ok"}}) == (
@@ -183,3 +200,32 @@ def test_parallel_prompt_encourages_mixed_independent_batches() -> None:
     assert "Do not split by tool type" in prompt
     assert "Never include `document_query`" in prompt
     assert "Call `response` only as a top-level tool" in prompt
+
+
+def test_arguments_keyed_by_tool_name_are_unwrapped() -> None:
+    """Gateways key the call by the tool name: {"code_execution_tool": "<json>"}."""
+    from helpers.llm_result import unwrap_envelope_arguments
+
+    raw = {"code_execution_tool": '{"code": "ls", "runtime": "terminal", "session": 0}'}
+    out = unwrap_envelope_arguments("code_execution_tool", raw)
+    assert out == {"code": "ls", "runtime": "terminal", "session": 0}
+
+
+def test_multiline_arguments_string_with_trailing_brace_is_recovered() -> None:
+    """A shell payload with raw newlines and a stray brace must still unwrap."""
+    from helpers.llm_result import unwrap_envelope_arguments
+
+    broken = (
+        '{"code": "echo one\\necho two; echo \\"three\\"", '
+        '"runtime": "terminal", "session": 0}}'
+    )
+    out = unwrap_envelope_arguments("code_execution_tool", {"tool_args": broken})
+    assert out.get("runtime") == "terminal"
+    assert "echo two" in str(out.get("code"))
+
+
+def test_task_tool_args_are_never_unwrapped() -> None:
+    from helpers.llm_result import unwrap_envelope_arguments
+
+    raw = {"tool_args": {"tool_name": "code_execution_tool", "tool_args": {"code": "ls"}}}
+    assert unwrap_envelope_arguments("task", raw) == raw

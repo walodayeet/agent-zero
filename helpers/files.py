@@ -524,8 +524,53 @@ def is_full_json_template(text):
     return bool(match)
 
 
+_GATE_STATE = {"active": False, "workdir": None}
+
+
+def _plugin_write_gate(abs_path: str) -> None:
+    """Ask the plugin gate before a plugin-driven write.
+
+    Core code is ungated: attribution only resolves user plugins. A reentry
+    guard keeps settings/secrets writes (which themselves call files.*) from
+    recursing back into the gate.
+    """
+    if _GATE_STATE["active"]:
+        return
+    try:
+        from helpers import plugin_capabilities
+    except Exception:
+        return
+    if plugin_capabilities.mode() == "off":
+        return
+    _GATE_STATE["active"] = True
+    try:
+        target = os.path.abspath(abs_path)
+        roots = [os.path.abspath(get_base_dir())]
+        if _GATE_STATE["workdir"] is None:
+            try:
+                from helpers import settings
+
+                configured = (settings.get_settings() or {}).get("workdir_path") or ""
+                _GATE_STATE["workdir"] = os.path.abspath(get_abs_path(configured)) if configured else ""
+            except Exception:
+                _GATE_STATE["workdir"] = ""
+        if _GATE_STATE["workdir"]:
+            roots.append(_GATE_STATE["workdir"])
+        inside = any(target == root or target.startswith(root + os.sep) for root in roots if root)
+        capability = "fs.write.workdir" if inside else "fs.write.any"
+        plugin_capabilities.require(capability, target)
+    except Exception as exc:
+        from helpers import plugin_capabilities as _pc
+
+        if isinstance(exc, _pc.PluginCapabilityDenied):
+            raise
+    finally:
+        _GATE_STATE["active"] = False
+
+
 def write_file(relative_path: str, content: str, encoding: str = "utf-8"):
     abs_path = get_abs_path(relative_path)
+    _plugin_write_gate(abs_path)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
     content = sanitize_string(content, encoding)
     with open(abs_path, "w", encoding=encoding) as f:
@@ -549,11 +594,13 @@ def fsync_directory(path: str | os.PathLike) -> None:
 
 def delete_file(relative_path: str):
     abs_path = get_abs_path(relative_path)
+    _plugin_write_gate(abs_path)
     if exists(abs_path):
         os.remove(abs_path)
 
 def write_file_bin(relative_path: str, content: bytes):
     abs_path = get_abs_path(relative_path)
+    _plugin_write_gate(abs_path)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
     with open(abs_path, "wb") as f:
         f.write(content)
@@ -563,6 +610,7 @@ def write_file_base64(relative_path: str, content: str):
     # decode base64 string to bytes
     data = base64.b64decode(content)
     abs_path = get_abs_path(relative_path)
+    _plugin_write_gate(abs_path)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
     with open(abs_path, "wb") as f:
         f.write(data)
@@ -636,6 +684,7 @@ def create_dir_safe(dst, rename_format="{name}_{number}"):
 
 def create_dir(relative_path: str):
     abs_path = get_abs_path(relative_path)
+    _plugin_write_gate(abs_path)
     os.makedirs(abs_path, exist_ok=True)
 
 
@@ -694,11 +743,15 @@ def fix_dev_path(path: str):
     "On dev environment, convert /a0/... paths to local absolute paths"
     from helpers.runtime import is_development
 
-    if is_development():
-        if path == "/a0":
-            return get_abs_path()
-        if path.startswith("/a0/"):
-            path = path.replace("/a0/", "", 1)
+    if not is_development():
+        return path
+    if path == "/a0":
+        return get_abs_path()
+    # A path that already sits inside this checkout is absolute and final.
+    if is_in_base_dir(path):
+        return path
+    if path.startswith("/a0/"):
+        path = path.removeprefix("/a0/")
     return get_abs_path(path)
 
 
@@ -817,6 +870,7 @@ def zip_dir(dir_path: str):
 def move_file(relative_path: str, new_path: str):
     abs_path = get_abs_path(relative_path)
     new_abs_path = get_abs_path(new_path)
+    _plugin_write_gate(new_abs_path)
     os.makedirs(os.path.dirname(new_abs_path), exist_ok=True)
     try:
         os.rename(abs_path, new_abs_path)

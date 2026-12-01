@@ -39,7 +39,7 @@ class MoveChat(ApiHandler):
         if not isinstance(context_id, str) or not isinstance(project_name, str):
             return Response("context_id and project_name must be strings", 400)
         with self.thread_lock:
-            context = AgentContext.get(context_id)
+            context = AgentContext.use(context_id)
             if context is None:
                 return Response("Chat not found", 404)
             try:

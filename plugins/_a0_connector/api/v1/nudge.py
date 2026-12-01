@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/nudge."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 from helpers.api import Request, Response
 import plugins._a0_connector.api.v1.base as connector_base
@@ -9,7 +10,9 @@ class Nudge(connector_base.ProtectedConnectorApiHandler):
     async def process(self, input: dict, request: Request) -> dict | Response:
         from agent import AgentContext
 
-        context_id = str(input.get("context_id", "")).strip()
+        context_id = str(
+            input.get("context_id", input.get("context", input.get("ctxid", "")))
+        ).strip()
         if not context_id:
             return Response(
                 response='{"error": "context_id is required"}',
@@ -17,7 +20,7 @@ class Nudge(connector_base.ProtectedConnectorApiHandler):
                 mimetype="application/json",
             )
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return Response(
                 response='{"error": "Context not found"}',

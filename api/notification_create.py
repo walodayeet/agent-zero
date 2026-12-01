@@ -34,12 +34,34 @@ class NotificationCreate(ApiHandler):
         # Validate notification type
         try:
             if isinstance(notification_type, str):
-                notification_type = NotificationType(notification_type.lower())
-        except ValueError:
+                notification_type = NotificationType(notification_type.strip().lower())
+            else:
+                # A non-string (int, dict, list) reached `.lower()` before and raised
+                # AttributeError, which `except ValueError` did not catch -> HTTP 500
+                # for one malformed field.
+                notification_type = NotificationType(str(notification_type))
+        except (ValueError, TypeError, AttributeError):
             return {
                 "success": False,
                 "error": f"Invalid notification type: {notification_type}",
             }
+
+        # Validate the priority like the type above. It arrives straight from client
+        # JSON, and `NotificationPriority("20")` raises ValueError — one malformed
+        # field used to 500 the whole request instead of defaulting.
+        try:
+            if isinstance(priority, str):
+                text = priority.strip().lower()
+                try:
+                    # Numeric strings ("20") are the common case; the enum accepts
+                    # ints, not "20".
+                    priority = NotificationPriority(int(text))
+                except ValueError:
+                    priority = NotificationPriority[text.upper()]
+            else:
+                priority = NotificationPriority(int(priority))
+        except (ValueError, TypeError, KeyError):
+            priority = NotificationPriority.NORMAL
 
         # Create notification using the appropriate helper method
         try:

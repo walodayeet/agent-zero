@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/skills_list."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 from helpers.api import Request, Response
 import plugins._a0_connector.api.v1.base as connector_base
@@ -10,9 +11,9 @@ class SkillsList(connector_base.ProtectedConnectorApiHandler):
         from agent import AgentContext
         from helpers import files, projects, skills
 
-        context_id = str(input.get("context_id", "") or "").strip()
+        context_id = connector_context.extract_context_id(input)
         project_name = str(input.get("project_name", "")).strip() or None
-        context = AgentContext.get(context_id) if context_id else None
+        context = connector_context.resolve_context(context_id) if context_id else None
         agent = context.get_agent() if context else None
         if context is not None and not project_name:
             project_name = projects.get_context_project_name(context) or None

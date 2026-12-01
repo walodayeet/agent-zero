@@ -13,7 +13,22 @@ from plugins._model_config.helpers.model_config import get_chat_model_config
 class ContextWindow(ApiHandler):
     async def process(self, input: Input, request: Request) -> Output:
         context = self.use_context(str(input.get("context") or ""))
-        agent = context.streaming_agent or context.agent0
+        # ``agent0`` is assigned after the context is registered (agent.py), so a
+        # request that lands during construction - or a context whose agent build
+        # failed - has no such attribute. Degrade instead of 500ing the badge.
+        agent = context.streaming_agent or getattr(context, "agent0", None)
+        if agent is None:
+            return {
+                "tokens": 0,
+                "context_window": 0,
+                "usage": {},
+                "provider_usage": {},
+                "price_currency": {"code": "USD", "rate": 1, "date": ""},
+                "display": {
+                    key: False
+                    for key in ("show_breakdown", "show_price", "show_cache_hit", "show_tokens")
+                },
+            }
         window = agent.get_data(agent.DATA_NAME_CTX_WINDOW)
         window = window if isinstance(window, dict) else {}
         config = get_chat_model_config(agent)

@@ -196,7 +196,7 @@ async def _start_new_chat(config: dict, msg: dict) -> None:
 async def _route_to_chat(
     msg: dict, context_id: str,
 ) -> None:
-    context = AgentContext.get(context_id)
+    context = AgentContext.resolve(context_id)
     if not context:
         return
 
@@ -247,12 +247,14 @@ async def _handle_control_message(
     context: AgentContext | None = None,
 ) -> bool:
     text = msg.get("body", "") or ""
-    context = context or AgentContext.get(context_id)
+    context = context or AgentContext.resolve(context_id)
     if not context:
         return False
     context.data[CTX_WA_LAST_BODY] = text
     context.data[CTX_WA_LAST_MSG_ID] = msg.get('messageId', '')
-    rendered = await slash_commands.handle(context, text)
+    sender_number = normalize_number(msg.get("senderNumber", "") or msg.get("senderId", ""))
+    admin_numbers = normalize_allowed_numbers(config.get("admin_numbers"))
+    rendered = await slash_commands.handle(context, text, is_admin=sender_number in admin_numbers)
     if rendered is not None:
         msg['body'] = rendered
         return False
@@ -273,19 +275,27 @@ async def _handle_control_message(
 
 def _find_chats_by_jid(chat_id: str) -> list[str]:
     """Return this JID's selected chat first, then remaining chats by recency."""
-    results = []
+    found: list[tuple[str, AgentContext]] = []
     for ctx_id, ctx in AgentContext._contexts.items():
         if not isinstance(ctx, AgentContext):
             continue
         if ctx.data.get(CTX_WA_CHAT_ID) != chat_id:
             continue
-        results.append(ctx_id)
+        found.append((ctx_id, ctx))
 
-    results.sort(key=lambda id: (
-        AgentContext.get(id).data.get('wa_active') is True,
-        str(AgentContext.get(id).output().get('last_message') or AgentContext.get(id).output().get('created_at') or ''),
-    ), reverse=True)
-    return results
+    def _sort_key(entry: tuple[str, AgentContext]):
+        # Sort over the contexts captured above: a second AgentContext.get() per
+        # key raised AttributeError when a chat was closed between the scan and
+        # the sort, and re-serialised output() O(n log n) times.
+        _, ctx = entry
+        output = ctx.output()
+        return (
+            ctx.data.get("wa_active") is True,
+            str(output.get("last_message") or output.get("created_at") or ""),
+        )
+
+    found.sort(key=_sort_key, reverse=True)
+    return [ctx_id for ctx_id, _ in found]
 
 
 # ------------------------------------------------------------------

@@ -48,11 +48,13 @@ Use this skill to develop Agent Zero or operate an existing instance on the user
 
 ## Reference Map
 
-Load references with:
+Load references by calling `skills_tool` with `action: "read_file"` and these arguments:
 
 ```json
-{"tool_name": "skills_tool:read_file", "tool_args": {"skill_name": "a0-development", "file_path": "references/<file>.md"}}
+{"skill_name": "a0-development", "file_path": "references/<file>.md"}
 ```
+
+Call the tool directly. Native function calling is the default path, so the answer is plain assistant text and tool arguments are passed as the function's arguments — do not wrap them in a `{"tool_name": …, "tool_args": …}` envelope.
 
 | Need | Read |
 |---|---|

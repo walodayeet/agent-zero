@@ -20,6 +20,85 @@ USER_EXTENSIONS_FOLDER = "usr/extensions"
 _EXTENSIONS_CACHE_AREA = "extension_folder_classes(extensions)"
 _CLASSES_CACHE_AREA = "extension_classes(extensions)"
 _WEBUI_MANIFEST_CACHE_AREA = "webui_extension_manifest(extensions)(plugins)"
+_SUBPROCESS_POINTS: dict[str, list[str]] = {}
+_SUBPROCESS_PLUGINS: set[str] | None = None
+
+
+def _extension_owner(cls) -> "str | None":
+    """Plugin owning an extension class: by source path, then module name."""
+    try:
+        from helpers import plugin_capabilities
+
+        filename = getattr(getattr(cls, "execute", None), "__code__", None)
+        filename = getattr(filename, "co_filename", "") if filename else ""
+        owner = plugin_capabilities.plugin_of_path(filename) if filename else None
+        if owner:
+            return owner
+        return plugin_capabilities.plugin_of_module(cls.__module__)
+    except Exception:
+        return None
+
+
+def invalidate_subprocess_cache() -> None:
+    _SUBPROCESS_POINTS.clear()
+    global _SUBPROCESS_PLUGINS
+    _SUBPROCESS_PLUGINS = None
+
+
+def _subprocess_plugin_names() -> list[str]:
+    """Plugins with ``runtime: subprocess``, resolved once per plugin-change."""
+    global _SUBPROCESS_PLUGINS
+    if _SUBPROCESS_PLUGINS is not None:
+        return list(_SUBPROCESS_PLUGINS)
+    try:
+        from helpers import plugin_subprocess, plugins as _plugins
+
+        names = [
+            name
+            for name in (_plugins.get_plugins_list() or [])
+            if (plugin_dir := _plugins.find_plugin_dir(name))
+            and plugin_subprocess.is_subprocess_plugin(plugin_dir)
+        ]
+    except Exception:
+        names = []
+    _SUBPROCESS_PLUGINS = set(names)
+    return names
+
+
+def _subprocess_extension_folder(folder: str) -> bool:
+    """True when the folder belongs to a plugin that runs hooks in a worker."""
+    try:
+        from helpers import files as _files, plugin_capabilities, plugin_subprocess, plugins as _plugins
+
+        name = plugin_capabilities.plugin_of_path(_files.get_abs_path(folder))
+        if not name:
+            return False
+        plugin_dir = _plugins.find_plugin_dir(name)
+        return bool(plugin_dir and plugin_subprocess.is_subprocess_plugin(plugin_dir))
+    except Exception:
+        return False
+
+
+def _subprocess_plugins_for_point(extension_point: str) -> list[str]:
+    cached = _SUBPROCESS_POINTS.get(extension_point)
+    if cached is not None:
+        return cached
+    try:
+        import os as _os
+
+        from helpers import plugins as _plugins
+
+        names = []
+        for name in _subprocess_plugin_names():
+            plugin_dir = _plugins.find_plugin_dir(name)
+            if plugin_dir and _os.path.isdir(
+                _os.path.join(plugin_dir, "extensions", "python", extension_point)
+            ):
+                names.append(name)
+    except Exception:
+        names = []
+    _SUBPROCESS_POINTS[extension_point] = names
+    return names
 _WEBUI_MANIFEST_SUFFIXES = {
     "html": (".html", ".htm", ".xhtml"),
     "js": (".js", ".mjs"),
@@ -238,32 +317,79 @@ async def call_extensions_async(
 
     # execute unique extensions
     import os as _os
-    _timing = _os.environ.get("A0_PROMPT_TIMING") == "1" and extension_point.startswith("message_loop_prompts")
+    _timing = _os.environ.get("A0_PROMPT_TIMING") == "1" and extension_point.startswith(
+        ("message_loop_prompts", "message_loop_start", "monologue_start", "before_main_llm_call")
+    )
     try:
         _timeout = float(_os.environ.get("A0_EXTENSION_TIMEOUT", "0") or 0)
     except ValueError:
         _timeout = 0.0
+    from helpers import plugin_capabilities, plugin_telemetry
+
+    # Subprocess-runtime plugins never get imported here: their folders are
+    # filtered in _get_extension_classes, and dispatched once per plugin/point.
+    subprocess_owners = _subprocess_plugins_for_point(extension_point)
+    if subprocess_owners:
+        from helpers import plugin_subprocess
+
+    for _owner in subprocess_owners:
+        _wstarted = __import__("time").perf_counter()
+        try:
+            results = plugin_subprocess.call(_owner, extension_point, kwargs)
+            errors = [item for item in (results or []) if isinstance(item, dict) and item.get("ok") is False]
+            plugin_telemetry.record(
+                _owner,
+                extension_point,
+                __import__("time").perf_counter() - _wstarted,
+                error=bool(errors),
+            )
+            if errors:
+                PrintStyle.warning(
+                    f"Plugin {_owner} at '{extension_point}' (subprocess): "
+                    f"{errors[0].get('error', 'unknown error')}"
+                )
+        except TimeoutError:
+            plugin_telemetry.record(_owner, extension_point, __import__("time").perf_counter() - _wstarted, error=True)
+            PrintStyle.warning(f"Plugin {_owner} at '{extension_point}' (subprocess) timed out")
+        except Exception as exc:
+            plugin_telemetry.record(_owner, extension_point, __import__("time").perf_counter() - _wstarted, error=True)
+            PrintStyle.warning(f"Plugin {_owner} at '{extension_point}' (subprocess) failed: {exc}")
+
     for cls in classes:
         _started = __import__("time").perf_counter()
-        result = cls(agent=agent).execute(**kwargs)
-        if isinstance(result, Awaitable):
-            try:
+        _error = False
+        try:
+            result = cls(agent=agent).execute(**kwargs)
+            if isinstance(result, Awaitable):
                 if _timeout > 0:
                     async with asyncio.timeout(_timeout):
                         await result
                 else:
                     await result
-            except TimeoutError:
-                PrintStyle.warning(
-                    f"Extension {cls.__module__}.{cls.__name__} at '{extension_point}' "
-                    f"exceeded {_timeout:.1f}s and was skipped."
+        except TimeoutError:
+            _error = True
+            PrintStyle.warning(
+                f"Extension {cls.__module__}.{cls.__name__} at '{extension_point}' "
+                f"exceeded {_timeout:.1f}s and was skipped."
+            )
+        except Exception:
+            _error = True
+            raise
+        finally:
+            _owner = _extension_owner(cls)
+            if _owner:
+                plugin_telemetry.record(
+                    _owner,
+                    extension_point,
+                    __import__("time").perf_counter() - _started,
+                    error=_error,
                 )
-        if _timing:
-            try:
-                with open(__import__("tempfile").gettempdir() + "/a0-ext-timing.log", "a") as fh:
-                    fh.write(f"{__import__('time').time():.3f} {extension_point} {cls.__name__} {__import__('time').perf_counter()-_started:.3f}\n")
-            except Exception:
-                pass
+            if _timing:
+                try:
+                    with open(__import__("tempfile").gettempdir() + "/a0-ext-timing.log", "a") as fh:
+                        fh.write(f"{__import__('time').time():.3f} {extension_point} {cls.__name__} {__import__('time').perf_counter()-_started:.3f}\n")
+                except Exception:
+                    pass
 
 
 def call_extensions_sync(extension_point: str, agent: "Agent|None" = None, **kwargs):
@@ -362,7 +488,12 @@ def _get_extension_classes(
     # search for extension folders in all agent's paths
     paths = subagents.get_paths(agent, "extensions/python", extension_point)
 
-    all_exts = [cls for path in paths for cls in _get_extensions(path)]
+    all_exts = [
+        cls
+        for path in paths
+        if not _subprocess_extension_folder(path)
+        for cls in _get_extensions(path)
+    ]
 
     # merge: first ocurrence of file name is the override
     unique = {}

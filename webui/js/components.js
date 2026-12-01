@@ -4,9 +4,14 @@
 
 // cache object to store loaded components
 const componentCache = {};
+// Parsed templates: DOMParser is the per-row cost when a component repeats (the
+// chat tree renders one per chat). Store the parsed document and clone it.
+const componentDocCache = {};
 
 // Lock map to prevent multiple simultaneous imports of the same component
 const importLocks = new Map();
+// One in-flight fetch per component URL so sibling rows share a single request.
+const inFlightComponents = new Map();
 
 export async function importComponent(path, targetElement) {
   // Create a unique key for this import based on the target element
@@ -37,18 +42,40 @@ export async function importComponent(path, targetElement) {
     if (componentCache[componentUrl]) {
       html = componentCache[componentUrl];
     } else {
-      const response = await fetch(componentUrl);
-      if (!response.ok) {
-        throw new Error(
-          `Error loading component ${path}: ${response.statusText}`
-        );
+      // Single-flight by URL. The lock above is keyed on the target element, so
+      // sibling rows all start their own load; the chat tree renders one row per
+      // chat and includes itself recursively, which made one page load fetch
+      // chat-tree.html 255 times (measured) instead of once. Sharing one fetch
+      // per URL keeps the first paint cheap without changing the cache contract.
+      let inflight = inFlightComponents.get(componentUrl);
+      if (!inflight) {
+        inflight = fetch(componentUrl)
+          .then((response) => {
+            if (!response.ok) {
+              throw new Error(
+                `Error loading component ${path}: ${response.statusText}`
+              );
+            }
+            return response.text();
+          })
+          .then((text) => {
+            componentCache[componentUrl] = text;
+            return text;
+          })
+          .finally(() => {
+            inFlightComponents.delete(componentUrl);
+          });
+        inFlightComponents.set(componentUrl, inflight);
       }
-      html = await response.text();
-      // store in cache
-      componentCache[componentUrl] = html;
+      html = await inflight;
     }
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, "text/html");
+    let doc = componentDocCache[componentUrl];
+    if (doc) {
+      doc = doc.cloneNode(true);
+    } else {
+      doc = new DOMParser().parseFromString(html, "text/html");
+      componentDocCache[componentUrl] = doc;
+    }
 
     const componentAssetSelector = "style, script, link[rel='stylesheet']";
     const allNodes = [

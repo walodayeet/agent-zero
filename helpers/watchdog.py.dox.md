@@ -43,6 +43,9 @@
 
 ## Runtime Contracts
 
+- Reconciliation is a full repass: `unschedule_all()` then `schedule()` every covering root, serialized by `_observer_lock`. A per-root incremental diff is deliberately NOT used - it lost the roots that were already working when one `schedule()` failed.
+- Record `_scheduled_roots` from the roots that actually scheduled (empty before the repass, successes only during it). Leaving the previous set behind after a failed `schedule()` makes a later refresh that computes the same target early-return with an empty observer, i.e. live reload dead for the whole process.
+- Never call observer scheduling, shutdown, or join while holding the registry lock: event dispatch acquires those locks in the opposite order. `_observer_lock` may be held across observer calls; `_lock` must not be.
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion.

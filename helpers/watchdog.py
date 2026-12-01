@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Any, Callable, Iterable, Literal, cast
 from watchdog.observers import Observer as _WatchdogObserver
 
@@ -65,11 +65,22 @@ class _PendingBatch:
 class _WatchRegistry:
     def __init__(self):
         self._lock = threading.RLock()
+        # Serializes every mutation of the observer itself (start, schedule,
+        # unschedule_all, stop, join). Ordering invariant: _observer_lock may be
+        # held while taking _lock for a short snapshot, never the reverse.
+        # dispatch_events runs on the emitter thread and needs _lock, so holding
+        # _lock across unschedule_all()/schedule() deadlocks against the emitter.
+        # Reentrant so a locked helper can be reached from another one.
+        self._observer_lock = threading.RLock()
         self._observer: Any = None
         self._watches: dict[str, _Watch] = {}
         self._watch_ids_by_group: dict[str, set[str]] = {}
         self._scheduled_roots: set[str] = set()
         self._pending_batches: dict[str, _PendingBatch] = {}
+        # Every zero-debounce delivery timer, mapped to the watch id it belongs
+        # to. Batch timers stay owned by their _PendingBatch, so a timer appears
+        # in exactly one place. Guarded by _lock.
+        self._delivery_timers: dict[threading.Timer, str] = {}
 
     def add(
         self,
@@ -115,9 +126,10 @@ class _WatchRegistry:
                 pending = self._pending_batches.pop(watch_id, None)
                 if pending and pending.timer:
                     pending.timer.cancel()
+                self._cancel_delivery_timers_locked({watch_id})
             self._watches.update(watches)
             self._watch_ids_by_group[id] = set(watches)
-            self._refresh_observer()
+        self._refresh_observer()
 
     def remove(self, id: str) -> bool:
         with self._lock:
@@ -128,9 +140,10 @@ class _WatchRegistry:
                 pending = self._pending_batches.pop(watch_id, None)
                 if pending and pending.timer:
                     pending.timer.cancel()
-            if removed:
-                self._refresh_observer()
-            return removed
+            self._cancel_delivery_timers_locked(watch_ids)
+        if removed:
+            self._refresh_observer()
+        return removed
 
     def clear(self) -> None:
         with self._lock:
@@ -138,22 +151,31 @@ class _WatchRegistry:
             self._watch_ids_by_group.clear()
             pending_batches = list(self._pending_batches.values())
             self._pending_batches.clear()
-            self._refresh_observer()
+            delivery_timers = self._take_delivery_timers_locked()
         for pending in pending_batches:
             if pending.timer:
                 pending.timer.cancel()
+        for timer in delivery_timers:
+            timer.cancel()
+        self._refresh_observer()
 
     def start(self) -> None:
-        with self._lock:
-            observer = self._observer
+        with self._observer_lock:
+            with self._lock:
+                observer = self._observer
             if observer is None:
                 observer = self._create_observer()
-                self._observer = observer
+                with self._lock:
+                    self._observer = observer
             if observer.is_alive():
                 return
             observer.start()
 
     def stop(self) -> None:
+        with self._lock:
+            delivery_timers = self._take_delivery_timers_locked()
+        for timer in delivery_timers:
+            timer.cancel()
         self._stop_observer()
 
     def dispatch(self, scheduled_root: str, event: Any) -> None:
@@ -189,7 +211,11 @@ class _WatchRegistry:
     def _queue_event(self, watch: _Watch, path: str, event_type: WatchEvent) -> None:
         item: WatchItem = [path, event_type]
         if watch.debounce <= 0:
-            watch.handler([item])
+            # Handlers may call add/remove/clear, which takes _observer_lock
+            # while another thread holds it across unschedule_all() waiting for
+            # this dispatch to return. A zero-delay timer keeps one delivery per
+            # event without ever running the handler on the emitter thread.
+            self._start_delivery_timer(watch, item)
             return
         with self._lock:
             pending = self._pending_batches.get(watch.id)
@@ -200,9 +226,71 @@ class _WatchRegistry:
             timer = pending.timer
             if timer:
                 timer.cancel()
-            pending.timer = threading.Timer(watch.debounce, self._flush_watch_batch, args=(watch.id,))
-            pending.timer.daemon = True
-            pending.timer.start()
+            pending.timer = self._start_timer(
+                watch.debounce, self._flush_watch_batch, (watch.id,)
+            )
+
+    @staticmethod
+    def _start_timer(
+        delay: float, callback: Callable[..., None], args: tuple[Any, ...]
+    ) -> threading.Timer:
+        timer = threading.Timer(delay, callback, args=args)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def _start_delivery_timer(self, watch: _Watch, item: WatchItem) -> None:
+        # Registered before start() so a zero delay can never run the delivery
+        # ahead of the tracking entry (which would leak a finished timer).
+        timer: threading.Timer
+
+        def deliver() -> None:
+            self._deliver_watch_event(timer, watch, item)
+
+        timer = threading.Timer(0.0, deliver)
+        timer.daemon = True
+        with self._lock:
+            self._delivery_timers[timer] = watch.id
+        try:
+            timer.start()
+        except RuntimeError:
+            # No OS thread available: drop the timer instead of failing the
+            # emitter thread, and keep the registry free of dead entries.
+            with self._lock:
+                self._delivery_timers.pop(timer, None)
+
+    def _deliver_watch_event(
+        self, timer: threading.Timer, watch: _Watch, item: WatchItem
+    ) -> None:
+        with self._lock:
+            self._delivery_timers.pop(timer, None)
+            # Re-check at fire time: remove/clear/stop may have landed after the
+            # event was queued, and add() may have replaced this watch with a
+            # new object under the same id. Identity, not equality, so a stale
+            # delivery never reaches a re-added watch's handler.
+            if self._watches.get(watch.id) is not watch:
+                return
+        watch.handler([item])
+
+    def _cancel_delivery_timers_locked(self, watch_ids: Iterable[str]) -> None:
+        # Callers must hold _lock. timer.cancel() only sets the timer's finished
+        # event, so it never blocks while the lock is held. Cancellation wins only
+        # while the delivery has not yet taken _lock for its identity re-check; a
+        # delivery already past that check has started and cannot be recalled
+        # (inherent for debounce=0, which delivers as soon as possible).
+        ids = set(watch_ids)
+        if not ids:
+            return
+        for timer, watch_id in list(self._delivery_timers.items()):
+            if watch_id in ids:
+                self._delivery_timers.pop(timer, None)
+                timer.cancel()
+
+    def _take_delivery_timers_locked(self) -> list[threading.Timer]:
+        # Callers must hold _lock; cancellation happens after the lock drops.
+        timers = list(self._delivery_timers)
+        self._delivery_timers.clear()
+        return timers
 
     def _flush_watch_batch(self, watch_id: str) -> None:
         items: list[WatchItem] = []
@@ -220,24 +308,50 @@ class _WatchRegistry:
             handler(items)
 
     def _refresh_observer(self) -> None:
-        target_roots = _covering_roots(watch.root for watch in self._watches.values())
-        if not target_roots:
-            self._stop_observer()
-            return
-        observer = self._observer
-        if observer is None:
-            observer = self._create_observer()
-            self._observer = observer
-            observer.start()
-        if target_roots == self._scheduled_roots:
-            return
-        observer = cast(Any, observer)
-        observer.unschedule_all()
-        for root in target_roots:
-            observer.schedule(_DispatchHandler(self, root), root, recursive=True)
-        self._scheduled_roots = target_roots
+        # Snapshot under _lock only while holding _observer_lock, so no other
+        # thread can observe the observer as mutated by a different watcher set;
+        # any concurrent add/remove queues its own refresh behind this lock.
+        with self._observer_lock:
+            with self._lock:
+                watches = list(self._watches.values())
+                scheduled_roots = set(self._scheduled_roots)
+            target_roots = _covering_roots(watch.root for watch in watches)
+            if not target_roots:
+                self._stop_observer_locked()
+                return
+            observer = self._observer
+            if observer is None:
+                observer = self._create_observer()
+                with self._lock:
+                    self._observer = observer
+                observer.start()
+            if target_roots == scheduled_roots:
+                return
+            observer = cast(Any, observer)
+            observer.unschedule_all()
+            # Record the empty state BEFORE rescheduling: if schedule() raises
+            # (inotify watch limit) the observer really is empty, and leaving the
+            # old set in place would make a later refresh that happens to compute
+            # the same target early-return with nothing scheduled - live reload
+            # silently dead for the whole process.
+            with self._lock:
+                self._scheduled_roots = {}
+            scheduled: set[str] = set()
+            try:
+                for root in target_roots:
+                    observer.schedule(_DispatchHandler(self, root), root, recursive=True)
+                    scheduled.add(root)
+            finally:
+                with self._lock:
+                    self._scheduled_roots = set(scheduled)
 
     def _stop_observer(self) -> None:
+        with self._observer_lock:
+            self._stop_observer_locked()
+
+    def _stop_observer_locked(self) -> None:
+        # Callers must hold _observer_lock; every observer mutation goes through
+        # this or _refresh_observer so start/schedule/stop/join never interleave.
         with self._lock:
             observer = self._observer
             self._observer = None
@@ -334,6 +448,66 @@ def _compile_matcher(
     return matches
 
 
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a bash-globstar pattern into an anchored regex.
+
+    ``**/`` matches zero or more leading or mid-path directories, a ``**`` that
+    forms a whole segment matches anything (separators included), ``*`` and
+    ``?`` stay inside one path segment, and every other character is literal.
+    """
+    parts: list[str] = []
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if char == "*":
+            if pattern.startswith("**", index):
+                followed_by_slash = index + 2 < length and pattern[index + 2] == "/"
+                at_segment_start = index == 0 or pattern[index - 1] == "/"
+                if followed_by_slash:
+                    parts.append("(?:[^/]+/)*")
+                    index += 3
+                    continue
+                if index + 2 == length and at_segment_start:
+                    parts.append(".*")
+                    index += 2
+                    continue
+            parts.append("[^/]*")
+            index += 1
+            continue
+        if char == "?":
+            parts.append("[^/]")
+            index += 1
+            continue
+        if char == "[":
+            # fnmatch-style character class, e.g. the plugin toggle pattern
+            # ".toggle-[01]". A missing "]" keeps "[" literal.
+            close = pattern.find("]", index + 1)
+            if close != -1:
+                body = pattern[index + 1:close]
+                # fnmatch semantics: only "!" negates a class. A leading "^"
+                # is a literal caret and must stay one inside the regex class.
+                negate = body.startswith("!")
+                if negate:
+                    body = body[1:]
+                if body:
+                    body = body.replace("\\", "\\\\")
+                    if not negate and body.startswith("^"):
+                        body = "\\" + body
+                    parts.append("[" + ("^" if negate else "") + body + "]")
+                    index = close + 1
+                    continue
+            # Malformed or empty class ("[]"): fall through and keep "[" literal.
+        parts.append(re.escape(char))
+        index += 1
+    try:
+        return re.compile("".join(parts) + r"\Z")
+    except re.error:
+        # An unparseable class/range degrades to a literal pattern instead of
+        # taking the whole watch registration down.
+        return re.compile(re.escape(pattern) + r"\Z")
+
+
 def _compile_single_matcher(root: str, patterns: list[str]) -> PatternMatcher:
     if not patterns or patterns == _DEFAULT_PATTERNS:
         return lambda path: True
@@ -341,25 +515,26 @@ def _compile_single_matcher(root: str, patterns: list[str]) -> PatternMatcher:
     if any(pattern in {"**", "**/*", "*"} for pattern in patterns):
         return lambda path: True
 
-    relative_patterns = [pattern for pattern in patterns if "/" in pattern]
-    name_patterns = [
-        pattern for pattern in patterns if "/" not in pattern and pattern not in {"**", "**/*", "*"}
+    relative_matchers = [_glob_to_regex(pattern) for pattern in patterns if "/" in pattern]
+    name_matchers = [
+        _glob_to_regex(pattern)
+        for pattern in patterns
+        if "/" not in pattern and pattern not in {"**", "**/*", "*"}
     ]
 
     def matches(path: str) -> bool:
         relative = os.path.relpath(path, root).replace("\\", "/")
         if relative == ".":
             relative = ""
-        relative_path = PurePosixPath(relative) if relative else PurePosixPath("")
-        name_path = PurePosixPath(os.path.basename(path))
+        name = os.path.basename(path)
 
-        for pattern in relative_patterns:
-            if relative and relative_path.match(pattern):
+        for matcher in relative_matchers:
+            if relative and matcher.fullmatch(relative):
                 return True
-        for pattern in name_patterns:
-            if name_path.match(pattern):
+        for matcher in name_matchers:
+            if matcher.fullmatch(name):
                 return True
-            if relative and relative_path.match(pattern):
+            if relative and matcher.fullmatch(relative):
                 return True
         return False
 

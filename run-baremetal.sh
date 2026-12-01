@@ -109,6 +109,9 @@ case "$A0_HOST" in
   0.0.0.0|::|"[::]")
     host_name="$(hostname -f 2>/dev/null || hostname)"
     host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    if [ -z "$host_ip" ] && command -v ip >/dev/null 2>&1; then
+      host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')"
+    fi
     if [ -z "$host_ip" ] && command -v ipconfig >/dev/null 2>&1; then
       host_ip="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
     fi
@@ -173,5 +176,11 @@ if [ -z "${SEARXNG_URL:-}" ]; then
     export SEARXNG_URL="http://127.0.0.1:8888/search"
   fi
 fi
+
+# Preload litellm synchronously before the server binds its port. run_ui.py:88-96
+# documents that threaded preload is unsafe (litellm's logging filter re-enters
+# its module lock); without this the import happens lazily and can race the first
+# log record.
+export A0_PRELOAD_LLM_SYNC="${A0_PRELOAD_LLM_SYNC:-1}"
 
 exec .venv/bin/python run_ui.py --host="$A0_HOST" --port="$A0_PORT" "$@"

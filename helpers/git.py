@@ -11,6 +11,12 @@ from urllib.parse import urlparse, urlunparse
 from helpers import files
 from helpers.localization import Localization
 
+# Remote tag lookups shell out to `git ls-remote` against GitHub and are the
+# dominant cost of the self-update panel, which the WebUI mounts on load.
+REMOTE_RELEASES_TTL_SECONDS = 300.0
+REMOTE_RELEASES_CACHE_LIMIT = 8
+_REMOTE_RELEASES_CACHE: dict[tuple[str, str], tuple[float, "GitRemoteReleasesResult"]] = {}
+
 
 def strip_auth_from_url(url: str) -> str:
     """Remove any authentication info from URL."""
@@ -134,6 +140,27 @@ def _format_release_version(
 
 
 def get_remote_releases(author: str, repo: str) -> GitRemoteReleasesResult:
+    # This shells out to `git ls-remote` against GitHub. The self-update panel
+    # calls it 3x per WebUI load and it is the single biggest startup blocker
+    # (5.6s of a page load measured on this host). The tag list changes at most
+    # once per release, so a short TTL keeps the panel correct while making a
+    # reload cost nothing.
+    cache_key = (str(author or "").strip().lower(), str(repo or "").strip().lower())
+    cached = _REMOTE_RELEASES_CACHE.get(cache_key)
+    if cached is not None and (time.monotonic() - cached[0]) < REMOTE_RELEASES_TTL_SECONDS:
+        return cached[1]
+
+    result = _fetch_remote_releases(author, repo)
+    # Cache successes only: a transient network failure must be retried rather
+    # than pinned for the whole TTL.
+    if result.error == "":
+        if len(_REMOTE_RELEASES_CACHE) >= REMOTE_RELEASES_CACHE_LIMIT:
+            _REMOTE_RELEASES_CACHE.clear()
+        _REMOTE_RELEASES_CACHE[cache_key] = (time.monotonic(), result)
+    return result
+
+
+def _fetch_remote_releases(author: str, repo: str) -> GitRemoteReleasesResult:
     try:
         author = author.strip()
         repo = repo.strip()

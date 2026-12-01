@@ -19,7 +19,7 @@ class ChatName(ApiHandler):
         if not item_id:
             return Response("Missing chat or task ID.", 400)
 
-        context = AgentContext.get(item_id)
+        context = AgentContext.use(item_id) if kind == "chat" else AgentContext.get(item_id)
         if not context:
             return Response("Chat context not found.", 404)
 

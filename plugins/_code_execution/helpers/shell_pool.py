@@ -46,11 +46,8 @@ def _same_path(left: str | None, right: str | None) -> bool:
     return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
 
 
-async def _discard_spare() -> None:
-    global _spare
-    session, _spare = _spare, None
-    if session:
-        await session.close()
+async def _discard_spare(session: LocalInteractiveSession) -> None:
+    await session.close()
 
 
 async def _prewarm(cwd: str | None) -> None:
@@ -68,7 +65,7 @@ async def _prewarm(cwd: str | None) -> None:
 
 def ensure_prewarm(cwd: str | None = None) -> None:
     """Start (or keep) one spare shell on the current loop."""
-    global _task, _spare_loop
+    global _task, _spare, _spare_loop
     if not enabled():
         return
     loop = asyncio.get_running_loop()
@@ -77,10 +74,17 @@ def ensure_prewarm(cwd: str | None = None) -> None:
     if _spare is not None:
         if _spare_loop is loop and not _spare.is_terminated():
             return
-        # A spare from another loop (or a dead one) cannot be reused.
-        loop.create_task(_discard_spare())
-    if _spare_loop is not None and _spare_loop is not loop:
+        # Detach the exact stale session before scheduling its cleanup; a later
+        # prewarm may publish another spare before that cleanup runs.
+        stale, _spare = _spare, None
+        owner = _spare_loop
         _spare_loop = None
+        if owner is loop:
+            loop.create_task(_discard_spare(stale))
+        elif owner is not None and owner.is_running():
+            asyncio.run_coroutine_threadsafe(_discard_spare(stale), owner)
+        elif stale.session:
+            stale.session.kill()
     _task = loop.create_task(_prewarm(cwd or default_cwd()))
 
 
@@ -96,7 +100,7 @@ async def take_prewarmed(cwd: str | None = None, timeout: float = 8.0) -> LocalI
         return None
     loop = asyncio.get_running_loop()
     task = _task
-    if task is not None and not task.done():
+    if task is not None and task.get_loop() is loop and not task.done():
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout)
         except Exception:

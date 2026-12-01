@@ -2,6 +2,7 @@ import { createStore } from "/js/AlpineStore.js";
 import { createActionButton, copyToClipboard } from "/components/messages/action-buttons/simple-action-buttons.js";
 import { store as notificationStore } from "/components/notifications/notification-store.js";
 import { formatDateTime } from "/js/time-utils.js";
+import { timeToMs } from "/js/time-parse.js";
 
 // Step Detail Store - manages the step detail modal
 
@@ -62,7 +63,9 @@ const model = {
     const heading = this.cleanHeading(step.heading);
     if (heading) lines.push(`Heading: ${heading}`);
     if (step.timestamp) {
-      const date = new Date(parseFloat(step.timestamp) * 1000);
+      // `timeToMs` tolerates seconds, milliseconds and ISO strings; a bare
+      // `parseFloat(...) * 1000` produced year +058 when the value was already ms.
+      const date = new Date(timeToMs(step.timestamp));
       lines.push(`Timestamp: ${formatDateTime(date.toISOString(), "full")}`);
     }
     if (step.durationMs) lines.push(`Duration: ${step.durationMs}ms`);
@@ -164,7 +167,7 @@ const model = {
   // Format timestamp for display
   formatTimestamp(timestamp) {
     if (!timestamp) return '';
-    const date = new Date(parseFloat(timestamp) * 1000);
+    const date = new Date(timeToMs(timestamp));
     const hours = String(date.getHours()).padStart(2, '0');
     const minutes = String(date.getMinutes()).padStart(2, '0');
     const seconds = String(date.getSeconds()).padStart(2, '0');
@@ -184,9 +187,14 @@ const model = {
 
   // Format value for display (handles objects)
   formatValue(value) {
-    return value == null
-      ? ''
-      : (typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value));
+    if (value == null) return '';
+    const text =
+      typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+    // Step detail is for orientation, not for dumping whole MCP/tool argument
+    // payloads; keep a readable prefix and say how much was hidden.
+    const LIMIT = 600;
+    if (text.length <= LIMIT) return text;
+    return `${text.slice(0, LIMIT)}\n… ${text.length - LIMIT} more characters`;
   },
 
   // Format key for display (title case)
@@ -196,8 +204,11 @@ const model = {
 
   // flatten nested kvps into top-level entries
   flattenKvps(kvps, parentKey = "") {
+    // Render bookkeeping never belongs in the detail table.
+    const skip = new Set(["finished", "update_progress"]);
     const isPlainObject = value => value && typeof value === "object" && !Array.isArray(value);
     return Object.entries(kvps || {}).reduce((acc, [key, value]) => {
+      if (!parentKey && skip.has(key)) return acc;
       const fullKey = [parentKey, this.formatKey(key)].filter(Boolean).join(" / ");
       return {
         ...acc,

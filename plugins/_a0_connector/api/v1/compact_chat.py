@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/compact_chat."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 from helpers.api import Request, Response
 import plugins._a0_connector.api.v1.base as connector_base
@@ -49,7 +50,7 @@ class CompactChat(connector_base.ProtectedConnectorApiHandler):
         if not context_id:
             return Response("Missing context id", 400)
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if not context:
             return Response("Context not found", 404)
 

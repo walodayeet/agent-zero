@@ -7,8 +7,9 @@ class Pause(ApiHandler):
             paused = input.get("paused", False)
             ctxid = input.get("context", "")
 
-            # context instance - get or create
-            context = self.use_context(ctxid)
+            if not ctxid:
+                raise Exception("No context id provided")
+            context = self.use_context(ctxid, create_if_not_exists=False)
 
             context.paused = paused
 

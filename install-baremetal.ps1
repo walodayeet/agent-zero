@@ -108,6 +108,16 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 }
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { Write-Err "uv installation failed."; exit 1 }
 
+# `uv venv --python 3.12` only *resolves* an interpreter; if none is installed uv
+# may refuse instead of fetching one, and the install dies here before any wheel
+# is downloaded. Make it explicit and non-fatal: a machine that already has the
+# interpreter (or a working .venv) must not be blocked by this.
+Write-Step "Ensuring Python $Python is available..."
+& uv python install $Python
+if ($LASTEXITCODE -ne 0) {
+    Write-Warn "uv could not install Python $Python; trying the one already on PATH."
+}
+
 Write-Step "Creating Python $Python environment..."
 & uv venv .venv --python $Python --allow-existing
 if ($LASTEXITCODE -ne 0) {

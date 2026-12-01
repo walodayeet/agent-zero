@@ -21,6 +21,11 @@ browser_tab_scope: "per_context"
 # Raise this only for deliberate parallel browsing workflows.
 max_open_tabs: 32
 
+# Stop the shared internal browser after this many idle minutes (0 keeps it open).
+# Active viewers, browser calls, running chats and downloads prevent suspension.
+# Tab URLs and sign-ins survive; unsaved page contents do not.
+idle_timeout_minutes: 60
+
 # JavaScript evaluate deadline in seconds, including result/state collection.
 # Accepts finite values from 0.1 to 60; invalid values are rejected.
 # Interrupts in place first. Unresolved async execution may require reloading
@@ -65,3 +70,13 @@ model_preset: ""
 # keyboard_variant: "mac" (Option+L then types "@"). Empty keeps US behavior.
 keyboard_layout: ""
 keyboard_variant: ""
+
+# Start a virtual X display (Xvfb + headed Chromium) for the WebUI Browser viewer.
+# On (default): full X11/Xpra viewer. Off: Chromium runs headless and the viewer
+# streams via CDP screencast — faster launch, ~half the memory, but the viewer
+# loses the Xpra surface.
+xvfb_display: true
+
+# Launch Chromium in the background at startup so the first Browser tool call
+# does not pay the cold start.
+prewarm_agent_browser: true

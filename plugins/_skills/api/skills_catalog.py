@@ -94,7 +94,7 @@ class SkillsCatalog(ApiHandler):
         context_id: str = "",
         project_name: str = "",
     ) -> dict[str, Any]:
-        context = AgentContext.get(context_id) if context_id else None
+        context = AgentContext.use(context_id) if context_id else None
         agent = context.get_agent() if context else None
 
         if context and not project_name:
@@ -201,7 +201,7 @@ class SkillsCatalog(ApiHandler):
         context_id: str = "",
         project_name: str = "",
     ) -> dict[str, Any]:
-        context = AgentContext.get(context_id) if context_id else None
+        context = AgentContext.use(context_id) if context_id else None
         agent = context.get_agent() if context else None
 
         if context and not project_name:
@@ -239,7 +239,7 @@ class SkillsCatalog(ApiHandler):
         if not context_id:
             raise ValueError("context_id is required")
 
-        context = AgentContext.get(context_id)
+        context = AgentContext.use(context_id)
         if not context:
             raise ValueError("Context not found")
         return context

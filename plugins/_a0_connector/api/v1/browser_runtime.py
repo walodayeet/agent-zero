@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/browser_runtime."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 from helpers.api import Request, Response
 import plugins._a0_connector.api.v1.base as connector_base
@@ -55,7 +56,9 @@ class BrowserRuntime(connector_base.ProtectedConnectorApiHandler):
             )
 
         try:
-            project_name = self._project_name_for_context(_string(input.get("context_id")))
+            project_name = self._project_name_for_context(
+                connector_context.extract_context_id(input)
+            )
         except LookupError:
             return Response(
                 response='{"error":"Context not found"}',
@@ -115,7 +118,7 @@ class BrowserRuntime(connector_base.ProtectedConnectorApiHandler):
         from agent import AgentContext
         from helpers import projects
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             raise LookupError(context_id)
         return projects.get_context_project_name(context) or ""

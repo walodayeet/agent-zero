@@ -23,10 +23,15 @@ class ApiLogGet(ApiHandler):
         # Extract parameters (support both query params for GET and body for POST)
         if request.method == "GET":
             context_id = request.args.get("context_id", "")
-            length = int(request.args.get("length", 100))
+            raw_len = request.args.get("length", 100)
         else:
             context_id = input.get("context_id", "")
-            length = input.get("length", 100)
+            raw_len = input.get("length", 100)
+
+        try:
+            length = max(1, int(raw_len))
+        except (TypeError, ValueError):
+            length = 100
 
         if not context_id:
             return Response('{"error": "context_id is required"}', status=400, mimetype="application/json")

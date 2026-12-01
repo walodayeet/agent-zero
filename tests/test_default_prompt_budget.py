@@ -49,7 +49,20 @@ def _iter_prompt_files():
 
 @pytest.fixture(autouse=True)
 def _bundled_skill_roots_only(monkeypatch):
-    """Keep prompt-budget assertions hermetic: local `usr/skills` are user data."""
+    """Keep prompt-budget assertions hermetic: local `usr/skills` are user data.
+
+    The namespace purge is *scoped to this module*: `sys.modules` entries for
+    `usr.plugins` are snapshotted and restored afterwards. Without the restore,
+    every later test module kept pre-purge references while the runtime imported
+    fresh copies, which made the a0_lcm suite fail only in full runs.
+    """
+    import sys
+
+    saved_usr_plugins = {
+        name: module
+        for name, module in list(sys.modules.items())
+        if name.startswith("usr.plugins")
+    }
     from helpers import cache, modules, skills as skills_helper
 
     cache.clear("*(extensions)*")
@@ -66,6 +79,49 @@ def _bundled_skill_roots_only(monkeypatch):
         ]
 
     monkeypatch.setattr(skills_helper, "get_skill_roots", roots, raising=True)
+
+    # Same for prompt/tool paths: `usr/` is user data, so a local override
+    # (e.g. the a0_subagents / a0_delegate prompts) must not change what the
+    # default prompt contract asserts. Drop every usr root from the search.
+    from helpers import subagents as subagents_helper
+
+    original_paths = subagents_helper.get_paths
+
+    def paths_without_usr(agent=None, *subpaths, **kwargs):
+        return [
+            path
+            for path in original_paths(agent, *subpaths, **kwargs)
+            if not str(path).startswith(usr_root)
+        ]
+
+    monkeypatch.setattr(subagents_helper, "get_paths", paths_without_usr, raising=True)
+
+    # The local tool-access policy in usr/ also blocks tools; the prompt contract
+    # must not depend on it. Tests that need a policy set their own.
+    original_policy = tool_policy.get_policy
+
+    def unfiltered_policy(agent):
+        policy = original_policy(agent)
+        if policy.get("mode") != "custom":
+            return policy
+        # A custom policy here comes from usr/plugins/_tool_access/config.json,
+        # i.e. local user data; treat it as allow-all for prompt contracts.
+        return {
+            "mode": "all",
+            "default": "allow",
+            "mcp_default": "allow",
+            "allowed": [],
+            "blocked": [],
+        }
+
+    monkeypatch.setattr(tool_policy, "get_policy", unfiltered_policy, raising=True)
+
+    try:
+        yield
+    finally:
+        for name in [n for n in list(sys.modules) if n.startswith("usr.plugins")]:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved_usr_plugins)
 
 
 async def _build_system_text(profile: str = "agent0", rendered: bool = False) -> str:
@@ -105,8 +161,11 @@ async def test_default_agent0_prompt_contracts():
     assert "`tool_name` must be one listed tool name" in system_text
     assert "- tool_args: key value pairs tool arguments" in system_text
     assert '"*.promptinclude.md" files in workdir auto-injected' in system_text
+    # Default (tracked) prompts still advertise `call_subordinate`; the local
+    # usr/ override that swaps in `subagent` is asserted separately.
     assert '"tool_name": "call_subordinate"' in system_text
-    assert "always use specialized subordinate agents" in system_text
+    assert "your current profile: agent0" in system_text
+    assert "do work matching your profile yourself" in system_text
     assert "delegate them to separate subordinates" in system_text
     assert '"tool_name": "parallel"' in system_text
     assert "Each `tool_calls` item is a normal tool request object" in system_text
@@ -187,7 +246,8 @@ async def test_block_all_policy_does_not_advertise_configurable_tools(
     assert "memory tools" not in system_text.casefold()
     assert "using tools and subordinates" not in system_text.casefold()
     assert "subordinate agent orchestration" not in system_text.casefold()
-    assert "always use specialized subordinate agents" not in system_text.casefold()
+    assert "do work matching your profile yourself" not in system_text.casefold()
+    assert "distinct bounded subtasks or independent reviews" not in system_text.casefold()
     assert "delegate them to separate subordinates" not in system_text.casefold()
 
 

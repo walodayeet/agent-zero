@@ -37,25 +37,24 @@ BUNDLED_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "tools/response.py": {
         "text": {"type": "string", "minLength": 1},
     },
-    "tools/search_engine.py": {"query": {"type": "string"}},
+    "plugins/_search_engine/tools/search_engine.py": {"query": {"type": "string"}},
     "tools/vision_load.py": {
         "paths": {"type": "array", "items": {"type": "string"}},
         "query": {"type": "string"},
     },
-    "tools/wait.py": {
+    "plugins/_wait/tools/wait.py": {
         "seconds": {"type": "number"},
         "minutes": {"type": "number"},
         "hours": {"type": "number"},
         "days": {"type": "number"},
         "until": {"type": "string"},
     },
-    "tools/notify_user.py": {
+    "plugins/_notify_user/tools/notify_user.py": {
         "message": {"type": "string"},
         "title": {"type": "string"},
         "detail": {"type": "string"},
         "type": {"type": "string", "enum": ["info", "success", "warning", "error", "progress"]},
-        "priority": {"type": "integer", "enum": [10, 20]},
-        "timeout": {"type": "integer"},
+        "priority": {"type": "string", "enum": ["normal", "high"]},
     },
     "tools/call_subordinate.py": {
         "message": {"type": "string"},
@@ -64,6 +63,8 @@ BUNDLED_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "reset": {"type": "boolean"},
         "context_id": {"type": "string"},
         "attachments": {"type": "array", "items": {"type": "string"}},
+        # Background delegation; results are collected with the `task` tool.
+        "wait": {"type": "boolean"},
     },
     "tools/skills_tool.py": {
         "action": {"type": "string", "enum": ["list", "search", "load", "read_file"]},
@@ -77,6 +78,9 @@ BUNDLED_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "session": {"type": "integer"},
         "reset": {"type": "boolean"},
         "allow_running": {"type": "boolean"},
+        # Background start; results are collected with the `task` tool.
+        "wait": {"type": "boolean"},
+        "background": {"type": "boolean"},
     },
     "plugins/_code_execution/tools/input.py": {
         "keyboard": {"type": "string"},
@@ -93,23 +97,53 @@ BUNDLED_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "keyboard": {"type": "string"},
         "session": {"type": "integer"},
     },
-    "plugins/_memory/tools/memory_load.py": {
+    "plugins/_memory/tools/memory.py": {
+        "action": {"type": "string", "enum": ["load", "save", "delete", "forget"]},
         "query": {"type": "string"},
+        "text": {"type": "string"},
+        "ids": {"type": "string"},
+        "area": {"type": "string"},
         "threshold": {"type": "number"},
         "limit": {"type": "integer"},
         "filter": {"type": "string"},
     },
     "plugins/_memory/tools/memory_save.py": {
         "text": {"type": "string"},
+        "ids": {"type": "string"},
         "area": {"type": "string"},
-    },
-    "plugins/_memory/tools/memory_delete.py": {"ids": {"type": "string"}},
-    "plugins/_memory/tools/memory_forget.py": {
-        "query": {"type": "string"},
         "threshold": {"type": "number"},
+        "limit": {"type": "integer"},
         "filter": {"type": "string"},
     },
-    "plugins/_memory/tools/behaviour_adjustment.py": {"adjustments": {"type": "string"}},
+    "plugins/_behavior_adjustment/tools/behavior_adjustment.py": {"adjustments": {"type": "string"}},
+    "tools/task.py": {
+        "action": {
+            "type": "string",
+            "enum": ["start", "status", "logs", "await", "collect", "cancel", "list"],
+        },
+        "tool_name": {"type": "string"},
+        "tool_args": {"type": "object", "additionalProperties": True},
+        "task_id": {"type": "string"},
+        "task_ids": {"type": "array", "items": {"type": "string"}},
+        "timeout": {"type": "number"},
+        "tail": {"type": "integer"},
+    },
+    "tools/parallel.py": {
+        "tool_calls": {"type": "array", "items": {"type": "object", "additionalProperties": True}},
+        "job_ids": {"type": "array", "items": {"type": "string"}},
+        "wait": {"type": "boolean"},
+        "action": {"type": "string", "enum": ["start", "await", "collect", "cancel"]},
+        "timeout": {"type": "number"},
+    },
+    "tools/response.py": {"text": {"type": "string"}},
+    "plugins/_notify_user/tools/notify_user.py": {
+        "message": {"type": "string"},
+        "title": {"type": "string"},
+        "detail": {"type": "string"},
+        "type": {"type": "string", "enum": ["info", "success", "warning", "error", "progress"]},
+        "priority": {"type": "integer", "enum": [10, 20]},
+        "timeout": {"type": "integer"},
+    },
     "plugins/_goal/tools/goal.py": {
         "action": {"type": "string", "enum": ["get", "create", "update"]},
         "objective": {"type": "string"},
@@ -136,12 +170,104 @@ def register_prompt(agent: Any, loop_data: Any, section: str, prompt: str) -> No
         replacements[prompt] = agent.read_prompt("agent.system.mcp_tools.native.md", tools=servers) if servers else ""
 
 
+TOOL_SCHEMA_CACHE_KEY = "_a0_function_tools_cache"
+_GLOBAL_TOOL_CACHE: dict[tuple, tuple[list[dict[str, Any]], dict[str, str]]] = {}
+
+
+def clear_tool_cache() -> None:
+    _GLOBAL_TOOL_CACHE.clear()
+
+
+def _global_tool_cache_enabled() -> bool:
+    import os
+
+    return (os.environ.get("A0_PROMPT_CACHE", "1") or "1").strip() != "0"
+
+
+def _tool_schema_signature(agent: Any, policy: Any = None) -> tuple:
+    """Cheap fingerprint of every input the tool schemas are derived from.
+
+    Rebuilding the schemas costs ~0.5 s per model call (69 tools, prompt files
+    re-read, path resolution per tool). Stats + policy text is ~5 ms and still
+    catches prompt edits, plugin prompt changes and policy/tool edits.
+    """
+    prompt_dirs = subagents.get_paths(agent, "prompts")
+    tool_files = files.get_unique_filenames_in_dirs(
+        prompt_dirs, f"{TOOL_PROMPT_PREFIX}*{TOOL_PROMPT_SUFFIX}"
+    )
+    stats: list[tuple[str, int, int]] = []
+    for path in tool_files:
+        try:
+            st = os.stat(path)
+            stats.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            stats.append((path, 0, 0))
+    get_data = getattr(agent, "get_data", None)
+    tool_kwargs = get_data(TOOL_PROMPT_KWARGS_KEY) if callable(get_data) else {}
+    if policy is None:
+        policy = tool_policy.get_policy(agent)
+    mcp_names = tuple(sorted(str(name) for name, _ in _mcp_tools(agent)))
+    model_key = ""
+    try:
+        from plugins._model_config.helpers.model_config import get_chat_model_config, get_vision_model_config
+
+        cfg = get_chat_model_config(agent) or {}
+        model_key = repr(
+            (
+                cfg.get("provider"),
+                cfg.get("model") or cfg.get("name"),
+                bool(get_vision_model_config(agent) or cfg.get("vision")),
+            )
+        )
+    except Exception:
+        model_key = ""
+    # Resolved model name is deliberately absent: get_chat_model() costs ~39 ms
+    # per call and a model switch re-enters the agent turn before the cached
+    # schemas matter (vision tool membership is the only model-derived field).
+    return (tuple(stats), repr(tool_kwargs), repr(policy), mcp_names, model_key)
+
+
+def _turn_signature(agent: Any, policy: Any) -> tuple:
+    """`_tool_schema_signature` memoized for one turn.
+
+    The signature costs ~28 ms warm (path stats + model-config read) and is
+    asked for on every model call. Nothing it covers can change inside a turn:
+    prompt files, plugin prompts and the tool policy are rebuilt — and the
+    signature recomputed — on the next `monologue()`, which stamps a fresh
+    `agent._turn_started`.
+    """
+    token = getattr(agent, "_turn_started", None)
+    if token is None:
+        return _tool_schema_signature(agent, policy)
+    memo = getattr(agent, "_a0_tool_schema_signature", None)
+    if isinstance(memo, dict) and memo.get("token") == token:
+        return memo["signature"]
+    signature = _tool_schema_signature(agent, policy)
+    try:
+        agent._a0_tool_schema_signature = {"token": token, "signature": signature}
+    except Exception:
+        pass
+    return signature
+
+
 def build_responses_function_tools(agent: Any) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Build Responses function tools from available implementations and prompt/MCP schemas."""
 
+    cache = getattr(agent, "data", None)
+    policy = tool_policy.get_policy(agent)
+    signature = _turn_signature(agent, policy)
+    if isinstance(cache, dict):
+        cached = cache.get(TOOL_SCHEMA_CACHE_KEY)
+        if cached and cached[0] == signature:
+            return deepcopy(cached[1]), dict(cached[2])
+    global_hit = _GLOBAL_TOOL_CACHE.get(signature) if _global_tool_cache_enabled() else None
+    if global_hit is not None:
+        if isinstance(cache, dict):
+            cache[TOOL_SCHEMA_CACHE_KEY] = (signature, global_hit[0], global_hit[1])
+        return deepcopy(global_hit[0]), dict(global_hit[1])
+
     tools: list[dict[str, Any]] = []
     name_map: dict[str, str] = {}
-    policy = tool_policy.get_policy(agent)
 
     local_prompts = _local_tool_prompts(agent)
     descriptions = tool_policy.filter_tool_prompts(
@@ -154,13 +280,25 @@ def build_responses_function_tools(agent: Any) -> tuple[list[dict[str, Any]], di
             continue
         native_name = _native_tool_name(tool_name)
         name_map[native_name] = tool_name
+        parameters = _schema_for_tool(agent, tool_name, prompt)
+        if spec := tool_policy.get_tool_actions(agent, tool_name):
+            actions = tool_policy.allowed_tool_actions(agent, tool_name, _policy=policy)
+            if actions is not None:
+                parameters.setdefault("properties", {})[spec.argument] = {
+                    "type": "string", "enum": actions
+                }
+        schema_description = _native_tool_description(description, tool_name)
+        if _compact_tools_enabled() and tool_name not in _compact_tools_exempt():
+            schema_description = _compact_schema_description(
+                schema_description, _compact_tools_limit()
+            )
         tools.append(
             {
                 "type": "function",
                 "name": native_name,
                 "strict": False,
-                "description": _native_tool_description(description, tool_name),
-                "parameters": _schema_for_tool(agent, tool_name, prompt),
+                "description": schema_description,
+                "parameters": parameters,
             }
         )
 
@@ -184,7 +322,14 @@ def build_responses_function_tools(agent: Any) -> tuple[list[dict[str, Any]], di
             }
         )
 
-    return _dedupe_tools(tools), name_map
+    tools = _dedupe_tools(tools)
+    if isinstance(cache, dict):
+        cache[TOOL_SCHEMA_CACHE_KEY] = (signature, tools, name_map)
+    if _global_tool_cache_enabled():
+        if len(_GLOBAL_TOOL_CACHE) > 8:
+            _GLOBAL_TOOL_CACHE.clear()
+        _GLOBAL_TOOL_CACHE[signature] = (tools, name_map)
+    return deepcopy(tools), dict(name_map)
 
 
 def original_tool_name(native_name: str, name_map: dict[str, str] | None) -> str:
@@ -443,6 +588,31 @@ def _balanced_json_object(text: str) -> str:
     return ""
 
 
+def _compact_tools_enabled() -> bool:
+    import os
+
+    return os.environ.get("A0_COMPACT_TOOLS", "0") == "1"
+
+
+def _compact_tools_exempt() -> set[str]:
+    import os
+
+    raw = os.environ.get(
+        "A0_COMPACT_TOOLS_EXEMPT",
+        "response,code_execution_tool,parallel,task,subagent",
+    ) or ""
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _compact_tools_limit() -> int:
+    import os
+
+    try:
+        return int(os.environ.get("A0_COMPACT_TOOLS_LIMIT", "600") or "600")
+    except ValueError:
+        return 600
+
+
 def _dedupe_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     result: list[dict[str, Any]] = []
@@ -453,6 +623,16 @@ def _dedupe_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         seen.add(name)
         result.append(tool)
     return result
+
+
+def _compact_schema_description(text: str, limit: int) -> str:
+    """Native tool descriptions duplicate the system tool docs; keep the head."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit)
+    if cut < limit // 2:
+        cut = limit
+    return text[:cut].rstrip()
 
 
 def _native_tool_description(prompt: str, tool_name: str) -> str:

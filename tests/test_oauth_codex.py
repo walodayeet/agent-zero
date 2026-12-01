@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from plugins._oauth.helpers import codex
 from plugins._oauth.helpers import routes
 from plugins._oauth.helpers.providers import codex as codex_provider
+from plugins._oauth.helpers.providers.base import DUMMY_API_KEY
 from plugins._oauth.extensions.python._functions.models.get_api_key.end import (
     _20_oauth_account_dummy_key as oauth_dummy_key,
 )
@@ -113,7 +114,7 @@ def test_chat_messages_to_response_body_uses_current_codex_default_model():
     assert body["model"] == "gpt-5.5"
 
 
-def test_codex_provider_metadata_uses_upstream_models_only_by_default(monkeypatch):
+def test_codex_provider_metadata_recommends_main_and_utility_without_restricting_catalog(monkeypatch):
     monkeypatch.setattr(
         codex_provider,
         "_codex_config",
@@ -126,8 +127,28 @@ def test_codex_provider_metadata_uses_upstream_models_only_by_default(monkeypatc
 
     metadata = codex_provider.CodexOAuthProvider().metadata()
 
-    assert metadata.default_model == "gpt-5.5"
-    assert metadata.default_models == []
+    assert metadata.default_model == "gpt-6.1-terra"
+    assert metadata.default_models == ["gpt-6.1-terra", "gpt-6-luna"]
+
+    monkeypatch.setattr(codex, "fetch_models", lambda: ["another-account-model"])
+    assert codex_provider.CodexOAuthProvider().models() == ["another-account-model"]
+
+
+def test_codex_provider_metadata_preserves_configured_model_order(monkeypatch):
+    monkeypatch.setattr(
+        codex_provider,
+        "_codex_config",
+        lambda: {
+            "models": ["custom-main", "custom-utility"],
+            "proxy_base_path": "/oauth/codex",
+            "callback_path": "/auth/callback",
+        },
+    )
+
+    metadata = codex_provider.CodexOAuthProvider().metadata()
+
+    assert metadata.default_model == "custom-main"
+    assert metadata.default_models == ["custom-main", "custom-utility"]
 
 
 def test_codex_fetch_models_omits_fake_client_version(monkeypatch):
@@ -1239,15 +1260,16 @@ def test_codex_provider_reports_dummy_api_key_when_connected(monkeypatch):
 
     oauth_dummy_key.OAuthAccountDummyKey(agent=None).execute(data=data)
 
-    assert data["result"] == "oauth"
+    assert data["result"] == DUMMY_API_KEY
 
 
-def test_codex_provider_preserves_configured_api_key():
-    data = {"args": ("codex_oauth",), "kwargs": {}, "result": "configured"}
+def test_codex_provider_replaces_legacy_stored_key_when_connected(monkeypatch):
+    monkeypatch.setattr(oauth_dummy_key, "oauth_provider_is_connected", lambda _provider_id: True)
+    data = {"args": ("codex_oauth",), "kwargs": {}, "result": "legacy-stored-key"}
 
     oauth_dummy_key.OAuthAccountDummyKey(agent=None).execute(data=data)
 
-    assert data["result"] == "configured"
+    assert data["result"] == DUMMY_API_KEY
 
 
 @pytest.mark.parametrize('mode,options,expected', [

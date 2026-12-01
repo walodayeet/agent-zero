@@ -9,7 +9,7 @@ import { store as notificationStore } from "/components/notifications/notificati
 import { store as preferencesStore } from "/components/sidebar/bottom/preferences/preferences-store.js";
 import { store as inputStore } from "/components/chat/input/input-store.js";
 import { store as chatsStore } from "/components/sidebar/chats/chats-store.js";
-import { store as tasksStore } from "/components/sidebar/tasks/tasks-store.js";
+import { store as tasksStore } from "/plugins/_scheduler/webui/sidebar/tasks-store.js";
 import { store as chatTopStore } from "/components/chat/top-section/chat-top-store.js";
 import { store as _tooltipsStore } from "/components/tooltips/tooltip-store.js";
 import { store as messageQueueStore } from "/components/chat/message-queue/message-queue-store.js";
@@ -85,6 +85,10 @@ function finishChatLoading(id) {
 // Sidebar toggle logic is now handled by sidebar-store.js
 
 export async function sendMessage(options = {}) {
+  // Rapid clicks or Enter presses must not issue duplicate sends while the first
+  // is still in flight; the flag is cleared in `finally` below.
+  if (sendMessage.inFlight) return false;
+  sendMessage.inFlight = true;
   try {
     const hasProvidedMessage = Object.prototype.hasOwnProperty.call(options, "message");
     let message = String(hasProvidedMessage ? options.message : inputStore.message).trim();
@@ -108,32 +112,12 @@ export async function sendMessage(options = {}) {
     }
 
     if (message || hasAttachments) {
-      if (!options.bypassModelGate && !(await modelGateStore.canSendToModel())) {
-        modelGateStore.start({
-          message,
-          attachments: attachmentsWithUrls,
-          messageId,
-          context: sendContext,
-        });
-
-        if (shouldResetInput) {
-          inputStore.reset();
-          adjustTextareaHeight();
-        }
-
-        await setMessages(modelGateStore.syntheticMessages(sendContext));
-        forceScrollChatToBottom();
-        return;
-      }
-
-      // Check if agent is busy - queue instead of sending
-      if (chatsStore.selectedContext?.running || messageQueueStore.hasQueue) {
-        const success = messageQueueStore.addToQueue(message, attachmentsWithUrls);
-        // no await for the queue
-        // if (success) {
-          if (shouldResetInput) inputStore.reset();
-          adjustTextareaHeight();
-        // }
+      // A busy selected chat queues the message instead of sending it. Sends that
+      // target a different chat (the setup-gate retry) must never join that queue.
+      if (sendContext === context && (chatsStore.selectedContext?.running || messageQueueStore.hasQueue)) {
+        messageQueueStore.addToQueue(message, attachmentsWithUrls);
+        if (shouldResetInput) inputStore.reset();
+        adjustTextareaHeight();
         return;
       }
 
@@ -194,12 +178,33 @@ export async function sendMessage(options = {}) {
       const jsonResponse = await response.json();
       if (!jsonResponse) {
         toast("No response returned.", "error");
+      } else if (jsonResponse.model_not_configured) {
+        // The backend refused the dispatch: keep the optimistic row and open the
+        // setup gate. Once a model is configured the gate re-sends this message
+        // with the same message id, so the row merges instead of duplicating.
+        modelGateStore.start({
+          message,
+          attachments: attachmentsWithUrls,
+          messageId,
+          context: sendContext,
+        });
+        await setMessages(modelGateStore.syntheticMessages(sendContext));
+        forceScrollChatToBottom();
+        return;
       } else {
         setContext(jsonResponse.context);
       }
+      return true;
     }
+    return false;
   } catch (e) {
     toastFetchError("Error sending message", e); // Will use new notification system
+    return false;
+  } finally {
+    sendMessage.inFlight = false;
+    // A send that ended in the setup gate must be retried as soon as it settles;
+    // dispatchPendingIfConfigured() is itself guarded against re-entry.
+    void modelGateStore.dispatchPendingIfConfigured();
   }
 }
 globalThis.sendMessage = sendMessage;
@@ -341,8 +346,34 @@ function setConnectionStatus(connected) {
 }
 
 let lastLogVersion = 0;
+let lastLogStart = 0;
 let lastLogGuid = "";
 let lastSpokenNo = 0;
+
+/**
+ * Forget the log cursor without touching what is on screen.
+ *
+ * A forced full snapshot must not be skipped as "already applied", but dropping
+ * the rendered window to achieve that blanks the chat pane until the next
+ * snapshot arrives — seconds of an empty history that read as a page reload.
+ * Recovery paths use this; only a real log/chat reset clears the window.
+ */
+export function resetLogCursor() {
+  lastLogVersion = -1;
+  lastLogStart = 0;
+  lastLogGuid = "";
+}
+
+/** Drop the client's render cursor AND the painted window (chat switch, log reset).
+ */
+export function resetMessageSyncState() {
+  try {
+    msgs.resetMessageRenderState();
+  } catch (_error) {}
+  lastLogVersion = -1;
+  lastLogStart = 0;
+  lastLogGuid = "";
+}
 
 export function buildStateRequestPayload(options = {}) {
   const { forceFull = false } = options || {};
@@ -361,23 +392,29 @@ export async function applySnapshot(snapshot, options = {}) {
 
   let updated = false;
 
+  // `skipped: true` marks a snapshot that never reached the message pane. The
+  // caller (sync store) must not advance its seq cursor for those: the server
+  // already advanced its own cursor when it emitted the push, so claiming the
+  // seq would make the lost rows look delivered forever (answer missing until a
+  // reload). `updated: false` alone is not enough to signal this — a push that
+  // carries no rows and the same log_version is legitimately applied.
   // Check if the snapshot is valid
   if (!snapshot || typeof snapshot !== "object") {
     console.error("Invalid snapshot payload");
-    return { updated: false };
+    return { updated: false, skipped: true };
   }
 
   // deselect chat if it is requested by the backend
   if (snapshot.deselect_chat) {
     chatsStore.deselectChat();
-    return { updated: false };
+    return { updated: false, skipped: true };
   }
 
   if (
     snapshot.context != context &&
     context !== null
   ) {
-    return { updated: false };
+    return { updated: false, skipped: true };
   }
 
   const hasCollections =
@@ -396,7 +433,7 @@ export async function applySnapshot(snapshot, options = {}) {
   };
   const applyingContext = context;
   await callJsExtensions("apply_snapshot_before", snapCtx);
-  if (snapCtx.skip || context !== applyingContext) return { updated: false };
+  if (snapCtx.skip || context !== applyingContext) return { updated: false, skipped: true };
 
   // If the chat has been reset, reset cursors and request a resync from the caller.
   // Note: on first snapshot after a context switch, lastLogGuid is intentionally empty,
@@ -405,6 +442,7 @@ export async function applySnapshot(snapshot, options = {}) {
     if (lastLogGuid) {
       msgs.resetMessageRenderState();
       lastLogVersion = 0;
+      lastLogStart = 0;
       lastLogGuid = snapshot.log_guid;
       if (typeof onLogGuidReset === "function") {
         await onLogGuidReset();
@@ -413,29 +451,49 @@ export async function applySnapshot(snapshot, options = {}) {
     }
     // First guid observed for this context: accept it and continue applying snapshot.
     lastLogVersion = 0;
+    lastLogStart = 0;
     lastLogGuid = snapshot.log_guid;
   }
 
-  if (lastLogVersion != snapshot.log_version) {
+  // Merge whenever the snapshot actually carries rows, even if its version
+  // matches the last one applied: a resync after a dropped/consumed push can
+  // return the same version with the rows we never merged, and skipping it left
+  // the chat pane showing a half-rendered answer until it was reopened.
+  if (lastLogVersion != snapshot.log_version || snapshot.logs?.length) {
     updated = true;
-    if (snapshot.logs?.[0]?.no === 0) {
-      msgs.resetMessageRenderState();
-    }
-    await setMessages(modelGateStore.mergeSyntheticMessages(snapshot.logs, context));
-    if (context !== applyingContext) return { updated: false };
+    // Never reset the render state because a *delta* window happens to start at
+    // item 0: incremental windows are `[first..last]` of the changed cursors, so
+    // that wiped every rendered row and re-merged only that delta — earlier rows
+    // (the user message, the answer) were never re-sent and the pane stayed
+    // truncated until a reload. Real log resets arrive as a guid change (handled
+    // above) or through `resetMessageSyncState()` on a forced resync.
+    const _merged = modelGateStore.mergeSyntheticMessages(snapshot.logs, context);
+    await setMessages(_merged);
+    if (context !== applyingContext) return { updated: false, skipped: true };
     afterMessagesUpdate(snapshot.logs);
   }
 
   lastLogVersion = snapshot.log_version;
+  lastLogStart = Number.isFinite(Number(snapshot.log_start))
+    ? Number(snapshot.log_start)
+    : 0;
+  msgs.setOlderLogAvailability(lastLogStart > 0);
   lastLogGuid = snapshot.log_guid;
 
-  updateProgress(snapshot.log_progress, snapshot.log_progress_active);
+  // The transcript gate keys off turn liveness, not the display flag: plugins emit
+  // informational steps after the monologue ends, and every logged item re-arms
+  // `log_progress_active`, so it would never clear and END would never render.
+  const turnActive =
+    typeof snapshot.turn_active === "boolean"
+      ? snapshot.turn_active
+      : snapshot.log_progress_active;
+  updateProgress(snapshot.log_progress, turnActive);
 
   // Update notifications from snapshot
   notificationStore.updateFromPoll(snapshot);
 
   // set ui model vars from backend
-  inputStore.paused = snapshot.paused;
+  inputStore.applyPausedSnapshot(snapshot.paused);
 
   // Optional: treat snapshot application as proof of connectivity (poll path)
   if (touchConnectionStatus) {
@@ -478,6 +536,7 @@ export async function applySnapshot(snapshot, options = {}) {
     }
   }
 
+
   // update message queue
   messageQueueStore.updateFromPoll();
 
@@ -512,6 +571,43 @@ export async function poll() {
   }
 }
 globalThis.poll = poll;
+
+// Fetch the log page immediately before the current window and merge it so the
+// message window can page older rows without reloading the whole chat.
+export async function loadOlderLogs(limit = 40) {
+  if (!context || lastLogStart <= 0) return false;
+  const pageSize = Math.max(1, Number(limit) || 40);
+  const from = Math.max(0, lastLogStart - pageSize);
+  try {
+    const response = await sendJsonData("/poll", {
+      context,
+      log_from: 0,
+      notifications_from: 0,
+      timezone: getUserTimezone(),
+      log_limit: lastLogStart - from,
+      log_page_from: from,
+    });
+    if (!Array.isArray(response?.logs) || !response.logs.length) {
+      // Nothing older on the server: leave the window head alone.
+      lastLogStart = 0;
+      msgs.setOlderLogAvailability(false);
+      return false;
+    }
+    const reportedStart = Number(response.log_start);
+    lastLogStart = Number.isFinite(reportedStart)
+      ? Math.min(lastLogStart, Math.max(0, reportedStart))
+      : from;
+    msgs.setOlderLogAvailability(lastLogStart > 0);
+    await msgs.mergeOlderMessages(response.logs);
+    return true;
+  } catch (error) {
+    console.error("Error loading older logs:", error);
+    return false;
+  }
+}
+
+msgs.setOlderLogLoader(() => loadOlderLogs(40));
+
 
 function afterMessagesUpdate(logs) {
   if (preferencesStore.speech) speakMessages(logs);
@@ -563,6 +659,29 @@ function updateProgress(progress, active) {
   // Update the input store so the placeholder reflects progress
   inputStore.progressText = plainText;
   inputStore.progressActive = !!active;
+
+  // Authoritative "the agent is still working" flag for the transcript: the
+  // process-group header must not render END while a turn is live. It keyed off
+  // "a response bubble exists", which flipped to END 1.7 s in while steps kept
+  // arriving for another 13 s.
+  const historyEl = document.getElementById("chat-history");
+  if (historyEl) {
+    if (active) {
+      historyEl.dataset.turnActive = "1";
+    } else {
+      delete historyEl.dataset.turnActive;
+      // No step is drawn on the turn-end transition, so nothing would repaint the
+      // header: settle it here so the group shows its END badge, real step count
+      // and duration instead of the last step's badge.
+      msgs.refreshProcessGroupCompletion();
+    }
+  }
+
+  // Tell extensions about agent status/progress changes (composer widgets).
+  void callJsExtensions("agent_progress_update", {
+    progress: plainText,
+    active: !!active,
+  });
 
   // Apply shimmer class to the textarea when active
   const chatInputEl = document.getElementById("chat-input");
@@ -624,6 +743,7 @@ export const setContext = function (id) {
   // This ensures we get fresh data from the backend
   lastLogGuid = "";
   lastLogVersion = 0;
+  lastLogStart = 0;
   lastSpokenNo = 0;
 
   // Stop speech when switching chats

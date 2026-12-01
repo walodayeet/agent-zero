@@ -80,6 +80,11 @@ class PluginMetadata(BaseModel):
     per_project_config: bool = False
     per_agent_config: bool = False
     always_enabled: bool = False
+    capabilities: List[str] = Field(default_factory=list)
+    runtime: str = ""
+    surfaces: List[str] = Field(default_factory=list)
+    settings_schema: List[dict] = Field(default_factory=list)
+    secrets: List[Any] = Field(default_factory=list)
 
 
 class PluginListItem(BaseModel):
@@ -94,6 +99,10 @@ class PluginListItem(BaseModel):
     per_project_config: bool = False
     per_agent_config: bool = False
     always_enabled: bool = False
+    capabilities: List[str] = Field(default_factory=list)
+    runtime: str = ""
+    surfaces: List[str] = Field(default_factory=list)
+    has_settings_schema: bool = False
     is_custom: bool = False
     has_main_screen: bool = False
     has_config_screen: bool = False
@@ -163,8 +172,11 @@ def register_watchdogs():
         id="plugins_projects",
         roots=[files.get_abs_path(projects.PROJECTS_PARENT_DIR)],
         patterns=[
-            *expand_patterns(f"*/{projects.PROJECT_META_DIR}/plugins/"),
-            *expand_patterns(f"*/{projects.PROJECT_META_DIR}/agents/*/plugins/"),
+            # The trailing "*" is the plugin directory: toggle files and hooks.py
+            # live at <plugin>/, so a base ending in "plugins/" never matched them
+            # (the extensions glob still works because "**/" matches zero dirs).
+            *expand_patterns(f"*/{projects.PROJECT_META_DIR}/plugins/*/"),
+            *expand_patterns(f"*/{projects.PROJECT_META_DIR}/agents/*/plugins/*/"),
         ],
         handler=lambda events: on_plugin_change(events, frontend_reload=False),
     )
@@ -208,6 +220,15 @@ def refresh_plugin_modules(plugin_names: list[str] | None = None):
 
 
 def clear_plugin_cache(plugin_names: list[str] | None = None):
+    try:
+        from helpers import extension, prompt_cache, responses_tools
+
+        extension.invalidate_subprocess_cache()
+        responses_tools.clear_tool_cache()
+        prompt_cache.bump_epoch()
+    except Exception:
+        pass
+    _PLUGIN_META_CACHE.clear()
     areas = ["*(plugins)*", "*(extensions)*", "*(api)*"]
     for area in areas:
         cache.clear(area)
@@ -315,6 +336,12 @@ def get_enhanced_plugins_list(
                         if repo_info.head:
                             current_commit = repo_info.head.hash
                             current_commit_timestamp = repo_info.head.committed_at
+                try:
+                    from helpers import plugin_capabilities
+
+                    plugin_capabilities.audit_tool_overrides(d.name, str(d))
+                except Exception:
+                    pass
                 results.append(
                     PluginListItem(
                         name=d.name,
@@ -328,6 +355,10 @@ def get_enhanced_plugins_list(
                         per_project_config=meta.per_project_config,
                         per_agent_config=meta.per_agent_config,
                         always_enabled=meta.always_enabled,
+                        capabilities=list(meta.capabilities or []),
+                        runtime=meta.runtime or "",
+                        surfaces=list(meta.surfaces or []),
+                        has_settings_schema=bool(meta.settings_schema),
                         is_custom=is_custom,
                         has_main_screen=has_main_screen,
                         has_config_screen=has_config_screen,
@@ -379,13 +410,25 @@ def get_custom_plugins_updates(
     return results
 
 
+_PLUGIN_META_CACHE: dict[str, tuple[float, int, "PluginMetadata"]] = {}
+
+
 def get_plugin_meta(plugin_name: str):
     plugin_dir = find_plugin_dir(plugin_name)
     if not plugin_dir:
         return None
-    return PluginMetadata.model_validate(
-        files.read_file_yaml(files.get_abs_path(plugin_dir, META_FILE_NAME))
-    )
+    meta_path = files.get_abs_path(plugin_dir, META_FILE_NAME)
+    try:
+        stat = os.stat(meta_path)
+        signature = (stat.st_mtime, stat.st_size)
+    except OSError:
+        return None
+    cached = _PLUGIN_META_CACHE.get(meta_path)
+    if cached and cached[0] == signature[0] and cached[1] == signature[1]:
+        return cached[2]
+    meta = PluginMetadata.model_validate(files.read_file_yaml(meta_path))
+    _PLUGIN_META_CACHE[meta_path] = (signature[0], signature[1], meta)
+    return meta
 
 
 def find_plugin_dir(plugin_name: str):
@@ -409,8 +452,39 @@ def find_plugin_dir(plugin_name: str):
     return None
 
 
+def post_install(plugin_name: str) -> dict:
+    """Runs after install/update hooks: data migrations + settings schema render.
+
+    Fail-open: plugin lifecycle must not fail because a migration or a generated
+    settings page had a problem; both outcomes are reported instead.
+    """
+    report: dict = {"plugin": plugin_name, "migrations": None, "settings_html": None, "errors": []}
+    try:
+        from helpers import plugin_migrations
+
+        report["migrations"] = plugin_migrations.run(plugin_name)
+    except Exception as exc:
+        report["errors"].append(f"migrations: {exc}")
+    try:
+        meta = get_plugin_meta(plugin_name)
+        schema = list(getattr(meta, "settings_schema", None) or [])
+        plugin_dir = find_plugin_dir(plugin_name)
+        if schema and plugin_dir:
+            from helpers import plugin_settings_schema
+
+            target = files.get_abs_path(plugin_dir, "webui", "config.html")
+            if not files.exists(target):
+                report["settings_html"] = plugin_settings_schema.write_config_html(plugin_dir, schema)
+    except Exception as exc:
+        report["errors"].append(f"settings_schema: {exc}")
+    return report
+
+
 @extension.extensible
 def uninstall_plugin(plugin_name):
+    from helpers import plugin_capabilities
+
+    plugin_capabilities.require("subprocess", plugin_name)
     # call the uninstall hook if any
     call_plugin_hook(plugin_name, "uninstall")
     # then delete
@@ -419,6 +493,9 @@ def uninstall_plugin(plugin_name):
 
 @extension.extensible
 def delete_plugin(plugin_name: str):
+    from helpers import plugin_capabilities
+
+    plugin_capabilities.require("subprocess", plugin_name)
     plugin_dir = find_plugin_dir(plugin_name)
     if not plugin_dir:
         raise FileNotFoundError(f"Plugin '{plugin_name}' not found")
@@ -570,6 +647,13 @@ def get_toggle_state(plugin_name: str) -> ToggleState:
     )
 
 
+def _validate_plugin_scope(meta: PluginMetadata | None, project_name: str, agent_profile: str) -> None:
+    if meta and project_name and not meta.per_project_config:
+        raise ValueError(f'Plugin "{meta.name}" does not support project-scoped settings.')
+    if meta and agent_profile and not meta.per_agent_config:
+        raise ValueError(f'Plugin "{meta.name}" does not support agent-profile-scoped settings.')
+
+
 @extension.extensible
 def toggle_plugin(
     plugin_name: str,
@@ -579,6 +663,7 @@ def toggle_plugin(
     clear_overrides: bool = False,
 ):
     meta = get_plugin_meta(plugin_name)
+    _validate_plugin_scope(meta, project_name, agent_profile)
     if meta and meta.always_enabled and not enabled:
         raise ValueError(f'Plugin "{plugin_name}" is always enabled.')
 
@@ -700,9 +785,20 @@ def save_plugin_config(
     settings: dict,
     caller: CallerContext = "api",
 ):
+    _validate_plugin_scope(get_plugin_meta(plugin_name), project_name, agent_profile)
     file_path = determine_plugin_asset_path(
         plugin_name, project_name, agent_profile, CONFIG_FILE_NAME
     )
+
+    # declarative schema: coerce/validate before any hook sees the values
+    meta = get_plugin_meta(plugin_name)
+    schema = list(getattr(meta, "settings_schema", None) or [])
+    if schema:
+        from helpers import plugin_settings_schema
+
+        settings, errors = plugin_settings_schema.coerce(schema, settings)
+        if errors:
+            raise ValueError("Invalid plugin settings: " + "; ".join(errors))
 
     # call plugin hook to get the result first
     new_settings = call_plugin_hook(

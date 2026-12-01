@@ -11,7 +11,7 @@ class Subagents(ApiHandler):
         ctxid = input.get("context_id", None)
 
         if ctxid:
-            _context = self.use_context(ctxid)
+            _context = self.use_context(ctxid, create_if_not_exists=False)
 
         try:
             if action == "list":

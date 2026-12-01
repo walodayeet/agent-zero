@@ -1,8 +1,28 @@
 <html>
-<head></head>
+<head>
+  <script type="module">
+    import { callJsExtensions, hasJsExtensions } from "/js/extensions.js";
+    // Expose row rendering to plugins without wiring Alpine internals.
+    window.a0ChatRowRendered = async (element, context) => {
+      if (!hasJsExtensions("chat_row_rendered")) return;
+      try {
+        await callJsExtensions("chat_row_rendered", { element, context, id: context?.id });
+      } catch (error) {
+        console.error("[chat-tree] chat_row_rendered failed:", error);
+      }
+    };
+  </script>
+</head>
 <body>
-  <div x-data class="sidebar-row-content">
-    <div :class="{'chat-container': true, 'chat-child-container': !!context.parent_context_id, 'chat-has-children': $store.chats.hasChildren(context.id), 'chat-selected': context.id === $store.chats.selected}"
+  <div x-data x-init="window.a0ChatRowRendered && window.a0ChatRowRendered($el, context)" class="sidebar-row-content">
+    <div :class="{'chat-container': true, 'chat-child-container': !!context.parent_context_id, 'chat-has-children': $store.chats.hasChildren(context.id), 'chat-selected': context.id === $store.chats.selected, ...($store.chatDnd?.rowClass(context.id) || {})}"
+      draggable="true"
+      :data-a0-chat-id="context.id"
+      @dragstart="$store.chatDnd?.startDrag(context.id, $event)"
+      @dragover.prevent="$store.chatDnd?.over(context.id, $event)"
+      @dragleave="$store.chatDnd?.leave(context.id)"
+      @drop.prevent.stop="$store.chatDnd?.dropOn(context.id, $event)"
+      @dragend="$store.chatDnd?.endDrag()"
       @click="$store.chats.selectChat(context.id)">
       <button class="chat-expand-btn"
               x-show="$store.chats.hasChildren(context.id)"
@@ -18,6 +38,8 @@
           :style="context.project?.color ? { backgroundColor: context.project.color } : { border: '1px solid var(--color-border)' }"></span>
         <span class="chat-name"
           x-text="$store.chats.displayName(context)"></span>
+        <span class="chat-age" x-text="$store.chats.ageText(context)"
+          :title="context.last_message ? 'Last activity ' + context.last_message : ''"></span>
       </div>
       <button class="btn-icon-action chat-list-action-btn" title="Close chat" @click.stop="$confirmClick($event, () => $store.chats.killChat(context.id))">
         <x-icon name="close"></x-icon>

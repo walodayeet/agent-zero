@@ -9,6 +9,7 @@ RESPONSE_METADATA_KEY = "responses"
 LOCAL_FUNCTION_TOOL_TYPES = {"function_call"}
 TEXT_OUTPUT_TYPES = {"message"}
 REASONING_OUTPUT_TYPES = {"reasoning"}
+TRUNCATED_FINISH_REASONS = {"length", "max_tokens"}
 
 
 @dataclass
@@ -64,6 +65,7 @@ class LLMResult:
     raw: dict[str, Any] = field(default_factory=dict)
     capability: dict[str, Any] = field(default_factory=dict)
     history_extras: str = ""
+    finish_reason: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "LLMResult":
@@ -86,6 +88,7 @@ class LLMResult:
             raw=object_to_dict(data.get("raw") or {}),
             capability=object_to_dict(data.get("capability") or {}),
             history_extras=extras if isinstance(extras, str) else "",
+            finish_reason=str(data.get("finish_reason") or ""),
         )
 
     @classmethod
@@ -133,6 +136,7 @@ class LLMResult:
         output_items: list[dict[str, Any]] | None = None,
         provider_model_key: str = "",
         capability: dict[str, Any] | None = None,
+        finish_reason: str = "",
     ) -> "LLMResult":
         items = [ResponseItem.from_any(item) for item in output_items or []]
         if response and not items:
@@ -167,6 +171,7 @@ class LLMResult:
             state="off",
             usage=object_to_dict(usage or {}),
             capability=dict(capability or {}),
+            finish_reason=finish_reason,
         )
         if not result.response and result.function_calls:
             result.response = result.function_calls_text()
@@ -176,6 +181,11 @@ class LLMResult:
     def non_llm(cls) -> "LLMResult":
         """Sentinel for non-LLM AI turns; no response_id, mode/state off."""
         return cls(mode="", state="off")
+
+    @property
+    def truncated(self) -> bool:
+        """True when the provider stopped because the output token limit was reached."""
+        return self.finish_reason in TRUNCATED_FINISH_REASONS
 
     @property
     def function_calls(self) -> list[ResponseFunctionCall]:
@@ -233,6 +243,7 @@ class LLMResult:
             "raw": self.raw,
             "capability": self.capability,
             "history_extras": self.history_extras,
+            "finish_reason": self.finish_reason,
         }
 
     def metadata(self) -> dict[str, Any]:
@@ -335,13 +346,147 @@ def reasoning_text(output_items: list[ResponseItem]) -> str:
 
 
 def parse_arguments(raw_arguments: Any) -> dict[str, Any]:
+    """Decode tool-call arguments, tolerating double-encoded JSON.
+
+    Some gateways return `arguments` as a JSON string of a JSON string. Decoding
+    once yields a `str`, which used to be wrapped as `{"arguments": "..."}` — the
+    tool then ran with no real arguments (step heading "… - unknown", empty args).
+    Decode repeatedly (up to 3 levels) before giving up.
+    """
     if isinstance(raw_arguments, dict):
-        return raw_arguments
-    if isinstance(raw_arguments, str):
+        parsed: Any = raw_arguments
+    elif isinstance(raw_arguments, str):
         try:
             parsed = json.loads(raw_arguments or "{}")
         except Exception:
             parsed = {"arguments": raw_arguments}
     else:
         parsed = {"arguments": raw_arguments}
-    return parsed if isinstance(parsed, dict) else {"arguments": parsed}
+
+    # Decode until the value stops being a string -- no guessed depth. Both layer
+    # shapes must re-loop, so there is ONE path, not a brace/brace-less pair:
+    #   '"{\"a\":1}"'  quoted JSON string  (brace-less first char)
+    #   '{"a":1}'        JSON object text   (brace first char)
+    # A brace-only guard stopped one layer short on the quoted form, which is how
+    # a doubly-encoded payload reached the tool with no arguments at all.
+    for _ in range(12):
+        if not isinstance(parsed, str):
+            break
+        text = parsed.strip()
+        if not text:
+            break
+        try:
+            decoded = json.loads(text)
+        except Exception:
+            break
+        if decoded == parsed:
+            break            # no progress; stop rather than spin
+        parsed = decoded
+
+    if isinstance(parsed, str):
+        return {"arguments": parsed}
+    if not isinstance(parsed, dict):
+        return {"arguments": parsed}
+    return parsed
+
+
+# Tools that legitimately declare `tool_args` as their own parameter name.
+ENVELOPE_ARGUMENT_TOOLS = frozenset({"task"})
+
+
+def _decode_arguments_string(value: str) -> Any:
+    """Decode an arguments payload serialized as text.
+
+    Strict JSON first; fall back to the dirty parser because multi-line shell
+    commands arrive with raw newlines and trailing braces that json.loads rejects.
+    Returns ``None`` when the payload is not an object.
+    """
+    text = value.strip()
+    if not text or not text.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        try:
+            from helpers.extract_tools import json_parse_dirty
+
+            parsed = json_parse_dirty(text)
+        except Exception:
+            return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def unwrap_envelope_arguments(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Undo provider wrappers that hide the real arguments.
+
+    Shapes seen in the wild:
+      {"tool_args": {...}}              — Agent Zero envelope echoed back
+      {"arguments": "<json>"}           — OpenAI wire shape nested one level down
+      {"arguments": {...}}
+      {"tool_args": "<json>"}           — arguments serialized as text (multiline
+                                          shell payloads can carry raw newlines, so
+                                          strict json.loads rejects them)
+      {"code_execution_tool": "<json>"} — the call keyed by the tool's own name
+
+    `task` declares its own `tool_args`, so it is never unwrapped.
+    """
+    if not isinstance(arguments, dict) or tool_name in ENVELOPE_ARGUMENT_TOOLS:
+        return arguments
+
+    wrapper_keys: set[str] = set()
+    # Depth is set by how many serialisation boundaries the payload crossed (wire
+    # string -> gateway passthrough -> model re-serialising children), so a small
+    # fixed cap stops mid-decode and hands the tool a JSON string. The loop below
+    # already breaks when a pass changes nothing; this bound only guards runaway
+    # input, so it is generous rather than a behavioural claim.
+    for _ in range(12):
+        if not isinstance(arguments, dict):
+            break
+        # Providers echo the envelope with siblings, e.g.
+        # {"headline": …, "tool_name": "response", "tool_args": {"text": …}}.
+        # Requiring a lone key discarded the real arguments (empty answer ->
+        # retry -> runaway tool work), so unwrap and merge instead.
+        wrapped = None
+        for key in ("tool_args", "arguments"):
+            inner = arguments.get(key)
+            was_string = isinstance(inner, str)
+            if was_string:
+                inner = _decode_arguments_string(inner)
+            if not isinstance(inner, dict) or not inner:
+                continue
+            # `tool_args` is always an envelope artifact. A dict-valued `arguments`
+            # may be a real MCP parameter, so only unwrap the string wire shape or
+            # a lone key.
+            if key == "arguments" and not was_string and len(arguments) > 1:
+                continue
+            wrapped = inner
+            break
+
+        if wrapped is None and len(arguments) == 1:
+            # Some gateways key the arguments object by the tool's own name:
+            # {"code_execution_tool": "{\"code\": ..., \"runtime\": ...}"}.
+            key, value = next(iter(arguments.items()))
+            base = str(tool_name).split(":", 1)[0]
+            if str(key).split(":", 1)[0] == base:
+                decoded = (
+                    _decode_arguments_string(value)
+                    if isinstance(value, str)
+                    else value
+                )
+                if isinstance(decoded, dict) and decoded:
+                    wrapped = decoded
+                    wrapper_keys.add(str(key))
+
+        if wrapped is None:
+            break
+        merged = {
+            k: v
+            for k, v in arguments.items()
+            if k not in ("tool_args", "arguments") and k not in wrapper_keys
+        }
+        merged.update(wrapped)
+        if merged == arguments:
+            break
+        arguments = merged
+
+    return arguments

@@ -11,6 +11,21 @@ _EMBEDDED_IMAGE_DATA_URL_PATTERN = re.compile(
 )
 _TOKEN_COUNT_CACHE: dict[tuple[bytes, bytes], int] = {}
 _TOKEN_COUNT_CACHE_LIMIT = 256
+# cl100k encoding cost explodes on very long whitespace-free runs (a 354k-char
+# run of one character took 65 s, blocking the agent event loop). Encode such
+# texts in bounded slices instead: identical counts for low-entropy runs and a
+# worst case under a second.
+_LONG_RUN_PATTERN = re.compile(r"\S{4096,}")
+_ENCODE_SLICE_CHARS = 4096
+
+
+def _encode_count(encoding, text: str) -> int:
+    if _LONG_RUN_PATTERN.search(text) is None:
+        return len(encoding.encode(text, disallowed_special=()))
+    return sum(
+        len(encoding.encode(text[start : start + _ENCODE_SLICE_CHARS], disallowed_special=()))
+        for start in range(0, len(text), _ENCODE_SLICE_CHARS)
+    )
 
 
 def count_tokens(text: str, encoding_name="cl100k_base") -> int:
@@ -29,9 +44,7 @@ def count_tokens(text: str, encoding_name="cl100k_base") -> int:
     # Get the encoding
     encoding = tiktoken.get_encoding(encoding_name)
 
-    # Encode the text and count the tokens
-    tokens = encoding.encode(text, disallowed_special=())
-    token_count = len(tokens)
+    token_count = _encode_count(encoding, text)
 
     if len(_TOKEN_COUNT_CACHE) >= _TOKEN_COUNT_CACHE_LIMIT:
         _TOKEN_COUNT_CACHE.clear()
@@ -66,14 +79,19 @@ def trim_to_tokens(
     direction: Literal["start", "end"],
     ellipsis: str = "...",
 ) -> str:
+    if not text:
+        return text
+    if max_tokens <= 0:
+        return ellipsis
+
     chars = len(text)
     tokens = count_tokens(text)
 
-    if tokens <= max_tokens:
+    if tokens <= max_tokens or tokens == 0:
         return text
 
-    approx_chars = int(chars * (max_tokens / tokens) * TRIM_BUFFER)
+    approx_chars = max(0, int(chars * (max_tokens / tokens) * TRIM_BUFFER))
 
     if direction == "start":
         return text[:approx_chars] + ellipsis
-    return ellipsis + text[chars - approx_chars : chars]
+    return ellipsis + (text[chars - approx_chars : chars] if approx_chars > 0 else "")

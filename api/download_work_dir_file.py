@@ -15,11 +15,8 @@ from helpers.file_transfers import stream_file_download
 def resolve_download_path(path: str) -> str:
     """Resolve a requested download path from the File Browser root."""
     if runtime.is_local_runtime():
-        return str(
-            file_archives.resolve_download_path(
-                files.get_abs_path(path), Path(files.get_base_dir())
-            )
-        )
+        # Bare metal: downloads follow the host filesystem root.
+        return str(file_archives.resolve_download_path(files.get_abs_path(path), Path("/")))
     return str(file_archives.resolve_download_path(path, Path("/")))
 
 
@@ -32,7 +29,7 @@ class DownloadFile(ApiHandler):
     async def process(self, input: Input, request: Request) -> Output:
         file_path = request.args.get("path", input.get("path", ""))
         if not file_path:
-            raise ValueError("No file path provided")
+            return Response("No file path provided", status=400)
         if not file_path.startswith("/") and not os.path.isabs(file_path):
             file_path = f"/{file_path}"
 
@@ -48,7 +45,7 @@ class DownloadFile(ApiHandler):
         )
 
         if not file["exists"]:
-            raise Exception(f"File {file_path} not found")
+            return Response(f"File {file_path} not found", status=404)
 
         if file["is_dir"]:
             zip_file = await runtime.call_development_function(files.zip_dir, file["abs_path"])
@@ -83,4 +80,4 @@ class DownloadFile(ApiHandler):
                     file["abs_path"],
                     download_name=os.path.basename(file["file_name"])
                 )
-        raise Exception(f"File {file_path} not found")
+        return Response(f"File {file_path} not found", status=404)

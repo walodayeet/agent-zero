@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TYPE_CHECKING
 
 from helpers import extract_tools
+from helpers.tool import coerce_bool
 from helpers.defer import DeferredTask, THREAD_BACKGROUND
 from helpers.extension import call_extensions_async
 from helpers.print_style import PrintStyle
@@ -32,11 +33,60 @@ CHILD_PARALLEL_TOOL_NAME_KEY = "parallel_tool_name"
 DEFAULT_MAX_CALLS = 8
 DEFAULT_TIMEOUT_SECONDS = 300
 POLL_INTERVAL_SECONDS = 0.5
-DISALLOWED_PARALLEL_TOOLS = {"document_query", "response", "goal", "input", "input_remote"}
+WAIT_POLL_START_SECONDS = 0.01
+DEPENDENCY_POLL_SECONDS = 0.02
+DISALLOWED_PARALLEL_TOOLS = {
+    "document_query",
+    "response",
+    "goal",
+    "input",
+    "input_remote",
+    "task",
+}
+
+# Per-call effect metadata. `read` and `idempotent` calls may run concurrently;
+# `write` and `unknown` calls are chained in model order so side-effectful tools
+# never auto-parallel. Plugin/MCP tools that are not listed stay `unknown`.
+READ_ONLY_TOOLS = frozenset(
+    {
+        "search_engine",
+        "knowledge_tool",
+        "skills_tool",
+        "vision_load",
+        "memory_load",
+    }
+)
+IDEMPOTENT_TOOLS = frozenset({"wait"})
+WRITE_TOOLS = frozenset(
+    {
+        "a2a_chat",
+        "behaviour_adjustment",
+        "browser",
+        "code_execution_remote",
+        "code_execution_tool",
+        "computer_use_remote",
+        "input",
+        "input_remote",
+        "memory_delete",
+        "memory_forget",
+        "memory_save",
+        "notify_user",
+        "office_artifact",
+        "response",
+        "scheduler",
+        "text_editor",
+        "text_editor_remote",
+    }
+)
+CONCURRENT_SAFE_SAFETY = frozenset({"read", "idempotent"})
+
+CALL_ID_KEYS = ("id", "call_id")
+DEPENDS_ON_KEYS = ("depends_on", "depends")
 
 TERMINAL_STATES = {"success", "error", "cancelled", "timeout"}
 JobState = Literal["pending", "running", "success", "error", "cancelled", "timeout"]
-JobKind = Literal["tool", "subordinate"]
+JobKind = Literal["tool", "subordinate", "terminal"]
+SafetyClass = Literal["read", "idempotent", "write", "unknown"]
 
 
 @dataclass
@@ -44,6 +94,10 @@ class NormalizedToolCall:
     index: int
     tool_name: str
     tool_args: dict[str, Any]
+    call_id: str | None = None
+    # Raw refs (indices or call ids) until `resolve_parallel_schedule` pins them.
+    depends_on: tuple[Any, ...] = ()
+    safety: SafetyClass | None = None
 
 
 @dataclass
@@ -54,6 +108,9 @@ class ParallelJob:
     tool_name: str
     tool_args: dict[str, Any]
     kind: JobKind
+    safety: SafetyClass = "unknown"
+    depends_on: tuple[str, ...] = ()
+    call_id: str | None = None
     parent_agent: "Agent | None" = field(default=None, repr=False)
     state: JobState = "pending"
     created_at: float = field(default_factory=time.time)
@@ -66,6 +123,19 @@ class ParallelJob:
     log_item: "LogItem | None" = field(default=None, repr=False)
     deferred_task: DeferredTask | None = field(default=None, repr=False)
     parent_history: list[tuple[Any, int]] = field(default_factory=list, repr=False)
+    # Async task runtime (helpers/task_runtime.py) additions. Cooperative jobs
+    # (terminal sessions) cannot be polled from the background loop because the
+    # PTY reader is bound to the agent loop, so they carry explicit callables.
+    preview: str | None = None
+    result_path: str | None = None
+    output: str = ""
+    poller: Any = field(default=None, repr=False)
+    canceller: Any = field(default=None, repr=False)
+    sync_canceller: Any = field(default=None, repr=False)
+    # One-shot user-visible completion notice; never triggers a model turn.
+    announced: bool = False
+    # True when this turn already handed the result back to the model.
+    delivered: bool = False
 
     def elapsed(self) -> float:
         end = self.completed_at or time.time()
@@ -73,11 +143,141 @@ class ParallelJob:
         return max(0.0, end - start)
 
 
+_CALL_KEYS = ("tool_calls", "calls", "items")
+_WRAPPER_KEYS = ("tool_args", "arguments")
+
+
+# Set by the last `_decode_call_payload` salvage: how many complete top-level
+# calls were recovered from a payload whose tail was lost, or 0 when the payload
+# parsed cleanly. The tool result reports it so a model that emitted more calls
+# than were started learns a child never ran.
+_LAST_SALVAGE = {"recovered": 0, "bytes": 0}
+
+
+def _decode_call_payload(value: Any) -> Any:
+    """Decode a call array that arrived serialized as text.
+
+    Providers sometimes hand the whole payload over as a JSON string, and a long
+    one can lose its tail. Strict parse first, then the dirty parser, which
+    recovers the leading complete calls instead of throwing the batch away.
+    """
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    _LAST_SALVAGE["bytes"] = len(text)
+    parsed: Any = None
+    try:
+        from helpers.extract_tools import json_parse_dirty
+
+        parsed = json_parse_dirty(text)
+    except Exception:
+        parsed = None
+    if parsed is None:
+        # Last resort: the tolerant parser, which keeps complete array items and
+        # closes an object that lost its tail. Without this a truncated payload
+        # (the exact failure mode observed live) yielded "no tool_calls" even
+        # though every complete call was present in the text.
+        try:
+            from helpers.dirty_json import DirtyJson
+
+            parsed = DirtyJson.parse_string(text)
+        except Exception:
+            parsed = None
+    if isinstance(parsed, dict):
+        for key in _CALL_KEYS:
+            if key in parsed:
+                calls = parsed[key]
+                if isinstance(calls, list):
+                    _LAST_SALVAGE["recovered"] = len(calls)
+                return calls
+    if isinstance(parsed, list):
+        _LAST_SALVAGE["recovered"] = len(parsed)
+    return parsed
+
+
+def salvaged_call_note(seen_estimate: int | None = None) -> str:
+    """Explain a salvaged batch: how much was recovered, and that it was cut.
+
+    A payload that lost its tail yields only the complete leading calls. Starting
+    them silently would drop a child the model believes it scheduled, so the tool
+    result says so and asks for a split batch instead.
+    """
+    recovered = int(_LAST_SALVAGE.get("recovered") or 0)
+    if recovered <= 0:
+        return ""
+    size = int(_LAST_SALVAGE.get("bytes") or 0)
+    if seen_estimate is not None and seen_estimate > recovered:
+        head = f"started {recovered} of {seen_estimate} calls"
+    else:
+        head = f"started {recovered} call(s)"
+    hint = f" (payload was {size} bytes)" if size else ""
+    return (
+        f"\n\nNote: {head}{hint}; the arguments payload was truncated, so any "
+        "calls past that point were not started. Split the batch into smaller "
+        "`parallel` calls if you expected more."
+    )
+
+
+def reset_salvage_state() -> None:
+    _LAST_SALVAGE["recovered"] = 0
+    _LAST_SALVAGE["bytes"] = 0
+
+
 def extract_tool_calls(args: dict[str, Any]) -> Any:
-    for key in ("tool_calls", "calls", "items"):
+    """Find the child calls in whatever shape the provider produced.
+
+    The documented shape is flat (`{"tool_calls": [...]}`), but providers nest it:
+    `{"arguments": "{\"tool_args\": {\"tool_calls\": [...]}}"}`. The agent-level
+    unwrapper usually flattens that first, yet a payload whose inner JSON lost its
+    tail never reaches it, and the tool then reported "provide tool_calls" while
+    the calls were right there, one decode away.
+    """
+    reset_salvage_state()
+    calls = _extract_tool_calls(args, 0)
+    if isinstance(calls, list) and _LAST_SALVAGE.get("bytes"):
+        # A salvaged payload is only a prefix of what the model wrote.
+        _LAST_SALVAGE["recovered"] = len(calls)
+    return calls
+
+
+def _extract_tool_calls(args: Any, depth: int) -> Any:
+    # Bounded only as a runaway guard. Each recursion consumes one string layer, so
+    # cycles are impossible and the real terminator is "no wrapper key left".
+    # A 3-level cap returned None for a 4-deep payload -- the same failure the
+    # unwrap helper had, one path over.
+    if depth > 12:
+        return None
+    if not isinstance(args, dict):
+        return _decode_call_payload(args)
+
+    for key in _CALL_KEYS:
         if key in args:
-            return args.get(key)
+            return _decode_call_payload(args.get(key))
+
+    # Nested wrappers: decode the inner object and look again (bounded, cycles
+    # are impossible because each step consumes one string).
+    for key in _WRAPPER_KEYS:
+        inner = _decode_call_payload(args.get(key))
+        if isinstance(inner, (dict, str)):
+            found = _extract_tool_calls(inner, depth + 1)
+            if found is not None:
+                return found
     return None
+
+
+def tool_call_arg_hint(args: Any) -> str:
+    """Describe the keys a malformed call actually carried, for the model."""
+    if isinstance(args, dict):
+        keys = list(args.keys())
+    else:
+        keys = []
+    return f"got: {keys}" if keys else "got no arguments"
 
 
 def normalize_parallel_tool_calls(raw_calls: Any) -> list[NormalizedToolCall]:
@@ -104,14 +304,254 @@ def normalize_parallel_tool_calls(raw_calls: Any) -> list[NormalizedToolCall]:
 
         _ensure_parallel_tool_allowed(tool_name, tool_args)
 
+        tool_args = dict(tool_args)
+        call_id = _parse_call_id(raw_call, index)
+        depends_on = _parse_depends_on(raw_call, tool_args, index)
         calls.append(
             NormalizedToolCall(
                 index=index,
                 tool_name=tool_name,
-                tool_args=dict(tool_args),
+                tool_args=tool_args,
+                call_id=call_id,
+                depends_on=depends_on,
+                safety=tool_safety(tool_name, tool_args),
             )
         )
-    return calls
+
+    return resolve_parallel_schedule(calls)
+
+
+def tool_safety(tool_name: str, tool_args: dict[str, Any] | None = None) -> SafetyClass:
+    """Classify one invocation as read-only, idempotent, side-effectful, or unknown."""
+    name = (tool_name or "").strip()
+    args = tool_args or {}
+
+    if name in {"text_editor", "text_editor_remote"}:
+        action = str(
+            args.get("action") or args.get("method") or ""
+        ).strip().lower()
+        return "read" if action == "read" else "write"
+
+    if name == "call_subordinate":
+        target = str(args.get("context_id") or args.get("agent_id") or "").strip()
+        if target and not coerce_bool(args.get("reset"), False):
+            # Continuing one existing child must not race another call on it.
+            return "write"
+        return "idempotent"
+
+    if name in READ_ONLY_TOOLS:
+        return "read"
+    if name in IDEMPOTENT_TOOLS:
+        return "idempotent"
+    if name in WRITE_TOOLS:
+        return "write"
+    return "unknown"
+
+
+def _parse_call_id(raw_call: Any, index: int) -> str | None:
+    if not isinstance(raw_call, dict):
+        return None
+    for key in CALL_ID_KEYS:
+        value = raw_call.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if text.isdigit():
+            raise ValueError(
+                f"tool_calls[{index}].{key} must be a non-numeric id, got {text!r}."
+            )
+        return text
+    return None
+
+
+def _parse_depends_on(
+    raw_call: Any,
+    tool_args: dict[str, Any],
+    index: int,
+) -> tuple[int | str, ...]:
+    raw: Any = None
+    for key in DEPENDS_ON_KEYS:
+        if isinstance(raw_call, dict) and key in raw_call:
+            raw = raw_call.get(key)
+            break
+    else:
+        # Tolerate models that put `depends_on` inside `tool_args`.
+        for key in DEPENDS_ON_KEYS:
+            if key in tool_args:
+                raw = tool_args.pop(key)
+                break
+    if raw is None or raw == []:
+        return ()
+    if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(
+            f"tool_calls[{index}].depends_on must be an index, a call id, or an array of them."
+        )
+
+    refs: list[int | str] = []
+    for item in raw:
+        if isinstance(item, bool):
+            raise ValueError(
+                f"tool_calls[{index}].depends_on entries must be indices or call ids."
+            )
+        if isinstance(item, int):
+            refs.append(item)
+            continue
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            refs.append(int(text) if text.lstrip("-").isdigit() else text)
+            continue
+        raise ValueError(
+            f"tool_calls[{index}].depends_on entries must be indices or call ids."
+        )
+    return tuple(dict.fromkeys(refs))
+
+
+def _resolve_dependency_ref(
+    ref: int | str,
+    *,
+    index: int,
+    ids: dict[str, int],
+    total: int,
+) -> int:
+    if isinstance(ref, int):
+        if ref < 0 or ref >= total:
+            raise ValueError(
+                f"tool_calls[{index}].depends_on references index {ref}, "
+                f"but `tool_calls` has {total} item(s) indexed 0-{total - 1}."
+            )
+        return ref
+    target = ids.get(ref)
+    if target is None:
+        known = ", ".join(sorted(ids)) or "none"
+        raise ValueError(
+            f"tool_calls[{index}].depends_on references unknown call id {ref!r} "
+            f"(known ids: {known})."
+        )
+    return target
+
+
+def _find_dependency_cycle(edges: dict[int, set[int]]) -> list[int] | None:
+    state: dict[int, int] = {}
+    stack: list[int] = []
+
+    def visit(node: int) -> list[int] | None:
+        state[node] = 1
+        stack.append(node)
+        for dep in sorted(edges.get(node, ())):
+            dep_state = state.get(dep, 0)
+            if dep_state == 1:
+                return stack[stack.index(dep) :] + [dep]
+            if dep_state == 0:
+                found = visit(dep)
+                if found:
+                    return found
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for node in sorted(edges):
+        if state.get(node, 0) == 0:
+            found = visit(node)
+            if found:
+                return found
+    return None
+
+
+def _depends_transitively(edges: dict[int, set[int]], start: int, target: int) -> bool:
+    seen: set[int] = set()
+    pending = [start]
+    while pending:
+        node = pending.pop()
+        if node == target:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        pending.extend(edges.get(node, ()))
+    return False
+
+
+def _describe_cycle(cycle: list[int], calls: list[NormalizedToolCall]) -> str:
+    by_index = {call.index: call for call in calls}
+    parts = []
+    for node in cycle:
+        call = by_index.get(node)
+        label = f"tool_calls[{node}]"
+        if call is not None:
+            label += f" ({call.call_id or call.tool_name})"
+        parts.append(label)
+    return " -> ".join(parts)
+
+
+def resolve_parallel_schedule(
+    calls: list[NormalizedToolCall], *, implicit_serialize: bool = False
+) -> list[NormalizedToolCall]:
+    """Validate the dependency DAG.
+
+    Explicit `parallel.tool_calls` is the model's declaration of independence,
+    so no implicit safety edges are added there. `implicit_serialize=True` is
+    reserved for automatic/native batches where the caller did not explicitly
+    opt into parallel execution.
+    """
+    if not calls:
+        return calls
+
+    ordered = sorted(calls, key=lambda call: call.index)
+    ids: dict[str, int] = {}
+    for call in ordered:
+        if not call.call_id:
+            continue
+        if call.call_id in ids:
+            raise ValueError(
+                f"Duplicate tool_calls id {call.call_id!r}; ids must be unique."
+            )
+        ids[call.call_id] = call.index
+
+    edges: dict[int, set[int]] = {}
+    for call in ordered:
+        deps: set[int] = set()
+        for ref in call.depends_on:
+            dep = _resolve_dependency_ref(
+                ref, index=call.index, ids=ids, total=len(ordered)
+            )
+            if dep == call.index:
+                raise ValueError(
+                    f"tool_calls[{call.index}] cannot depend on itself."
+                )
+            deps.add(dep)
+        edges[call.index] = deps
+
+    cycle = _find_dependency_cycle(edges)
+    if cycle:
+        raise ValueError(
+            f"`tool_calls` depends_on cycle detected: {_describe_cycle(cycle, ordered)}."
+        )
+
+    if implicit_serialize:
+        previous_unsafe: int | None = None
+        for call in ordered:
+            if call.safety is None:
+                call.safety = tool_safety(call.tool_name, call.tool_args)
+            if call.safety in CONCURRENT_SAFE_SAFETY:
+                continue
+            node_deps = edges[call.index]
+            if (
+                previous_unsafe is not None
+                and previous_unsafe not in node_deps
+                and not _depends_transitively(edges, previous_unsafe, call.index)
+            ):
+                node_deps.add(previous_unsafe)
+            previous_unsafe = call.index
+
+    for call in ordered:
+        call.depends_on = tuple(sorted(edges[call.index]))
+    return ordered
 
 
 def _ensure_parallel_tool_allowed(tool_name: str, tool_args: dict[str, Any]) -> None:
@@ -139,20 +579,6 @@ def normalize_job_ids(raw_job_ids: Any) -> list[str]:
     if isinstance(raw_job_ids, list):
         return [str(item) for item in raw_job_ids if str(item).strip()]
     raise ValueError("`job_ids` must be a string or an array of strings.")
-
-
-def coerce_bool(value: Any, default: bool) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in {"1", "true", "yes", "on"}:
-            return True
-        if normalized in {"0", "false", "no", "off"}:
-            return False
-    return bool(value)
 
 
 def coerce_timeout(value: Any) -> int:
@@ -217,37 +643,56 @@ def _jobs_for_context(context: "AgentContext") -> dict[str, ParallelJob]:
 def _get_job(parent_context_id: str, job_id: str) -> ParallelJob | None:
     from agent import AgentContext
 
-    context = AgentContext.get(parent_context_id)
+    context = AgentContext.use(parent_context_id)
     if not context:
         return None
     job = _jobs_for_context(context).get(job_id)
     return job if isinstance(job, ParallelJob) else None
 
 
+def new_job_id(tool_name: str = "", prefix: str | None = None) -> str:
+    base = "".join(ch for ch in (prefix or tool_name) if ch.isalnum())[:12] or "job"
+    return f"{base}-{uuid.uuid4().hex[:8]}"
+
+
 def _new_job_id(tool_name: str) -> str:
-    prefix = "".join(ch for ch in tool_name if ch.isalnum())[:12] or "job"
-    return f"{prefix}-{uuid.uuid4().hex[:8]}"
+    return new_job_id(tool_name)
 
 
 async def start_parallel_jobs(
     agent: "Agent",
     calls: list[NormalizedToolCall],
+    *,
+    id_prefix: str | None = None,
 ) -> list[ParallelJob]:
     for call in calls:
         _ensure_parallel_tool_allowed(call.tool_name, call.tool_args)
+    resolved_calls = resolve_parallel_schedule(calls)
     jobs: list[ParallelJob] = []
     context = agent.context
     job_store = _jobs_for_context(context)
+    index_to_job_id: dict[int, str] = {
+        call.index: new_job_id(call.tool_name, prefix=id_prefix)
+        for call in resolved_calls
+    }
 
-    for call in calls:
+    for call in resolved_calls:
         kind: JobKind = "subordinate" if call.tool_name == "call_subordinate" else "tool"
+        depends_on = tuple(
+            index_to_job_id[dep]
+            for dep in call.depends_on
+            if isinstance(dep, int) and dep in index_to_job_id
+        )
         job = ParallelJob(
-            id=_new_job_id(call.tool_name),
+            id=index_to_job_id[call.index],
             parent_context_id=context.id,
             index=call.index,
             tool_name=call.tool_name,
             tool_args=call.tool_args,
             kind=kind,
+            safety=call.safety or tool_safety(call.tool_name, call.tool_args),
+            depends_on=depends_on,
+            call_id=call.call_id,
             parent_agent=agent,
         )
         job_store[job.id] = job
@@ -255,8 +700,9 @@ async def start_parallel_jobs(
         _log_parallel_child_started(agent, job)
 
         try:
-            job.state = "running"
-            job.started_at = time.time()
+            if not job.depends_on:
+                job.state = "running"
+                job.started_at = time.time()
             task = DeferredTask(thread_name=THREAD_BACKGROUND)
             job.deferred_task = task
             if _parallel_worker_kind(agent) == "subordinate" and context.task:
@@ -281,8 +727,10 @@ async def await_parallel_jobs(
 
     deadline = time.time() + timeout
     wait_timed_out_job_ids: set[str] = set()
+    interval = WAIT_POLL_START_SECONDS
     while True:
-        await refresh_parallel_jobs(agent)
+        # These results are returned by this call, so no "collect it" notices.
+        await refresh_parallel_jobs(agent, announce=False)
         jobs = [_jobs_for_context(agent.context).get(job_id) for job_id in job_ids]
         missing = [job_id for job_id, job in zip(job_ids, jobs) if job is None]
         if missing:
@@ -296,7 +744,14 @@ async def await_parallel_jobs(
             wait_timed_out_job_ids = {job.id for job in active}
             break
 
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+        # Tight first polls keep short jobs snappy; back off to cap idle CPU.
+        await asyncio.sleep(interval)
+        interval = min(interval * 1.5, POLL_INTERVAL_SECONDS)
+
+    for job_id in job_ids:
+        job = _jobs_for_context(agent.context).get(job_id)
+        if job is not None and job.state in TERMINAL_STATES:
+            job.delivered = True  # its result is in this response
 
     snapshots = []
     for job_id in job_ids:
@@ -330,13 +785,24 @@ async def cancel_parallel_jobs(agent: "Agent", job_ids: list[str]) -> list[dict[
     return snapshots
 
 
-async def refresh_parallel_jobs(agent: "Agent") -> list[ParallelJob]:
+async def refresh_parallel_jobs(agent: "Agent", *, announce: bool = True) -> list[ParallelJob]:
     jobs = list(_jobs_for_context(agent.context).values())
     for job in jobs:
         if job.state in TERMINAL_STATES:
             continue
         task = job.deferred_task
         if not task:
+            # Cooperative jobs (terminal sessions) cannot run on the background
+            # loop, so their poller is driven from whoever refreshes the store.
+            poller = job.poller
+            if callable(poller):
+                try:
+                    await poller(job)
+                except asyncio.CancelledError:
+                    _finish_job(job, "cancelled", error="Parallel job was cancelled.")
+                    raise
+                except Exception as exc:  # noqa: BLE001 - surfaced in the record
+                    _finish_job(job, "error", error=str(exc))
             continue
         if task.is_ready():
             try:
@@ -346,10 +812,65 @@ async def refresh_parallel_jobs(agent: "Agent") -> list[ParallelJob]:
             except Exception as exc:
                 _finish_job(job, "error", error=str(exc))
         elif task.is_alive():
+            if job.state == "pending" and job.depends_on:
+                # Still waiting on its dependency gate; not started yet.
+                continue
             job.state = "running"
             if job.started_at is None:
                 job.started_at = time.time()
+    if announce:
+        _announce_finished_jobs(agent, jobs)
     return jobs
+
+
+def _tracked_subagent(job: ParallelJob) -> bool:
+    child_id = str(getattr(job, "worker_context_id", "") or "")
+    if not child_id:
+        return False
+    try:
+        from usr.plugins.a0_subagents.helpers import store
+
+        return child_id in store.load()
+    except Exception:
+        return False
+
+
+def _announce_finished_jobs(agent: "Agent", jobs: list[ParallelJob]) -> None:
+    """Log each newly finished job once so the user sees it without a model turn.
+
+    Announcement is deliberately passive: it never starts an LLM turn and never
+    consumes the result, so ``collect``/``await`` keep their exactly-once
+    semantics. The model still learns about finished work through the prompt
+    extras on its next existing turn.
+    """
+    for job in jobs:
+        if job.announced or job.state not in TERMINAL_STATES:
+            continue
+        job.announced = True
+        # Results already went back to the model in this turn: a log row would
+        # only add 1 item per parallel child (234 rows in one real chat).
+        if job.state == "cancelled" or job.delivered:
+            continue
+        # Registered subagents are announced by their batch digest (one message
+        # for the whole fan-out); a per-job util row here would duplicate it.
+        if _tracked_subagent(job):
+            continue
+        try:
+            agent.context.log.log(
+                type="util",
+                heading=f"Background task {job.id} finished: {job.state}",
+                content=(
+                    f"{job.tool_name} ran for {job.elapsed():.1f}s."
+                    + (f" Error: {job.error}" if job.error else "")
+                    + (
+                        ""
+                        if job.delivered
+                        else f' Collect it with the `task` tool (`action: "collect"`, `task_ids: ["{job.id}"]`).'
+                    )
+                ),
+            )
+        except Exception:
+            pass
 
 
 async def cleanup_parallel_job(agent: "Agent", job: ParallelJob) -> None:
@@ -396,16 +917,24 @@ async def build_parallel_jobs_extras(agent: "Agent") -> str:
     if active:
         lines.append("running:")
         for job in active:
+            if job.state == "pending" and job.depends_on:
+                lines.append(
+                    f"- {job.id}: {job.tool_name} [pending], waiting on "
+                    f"{', '.join(job.depends_on)}"
+                )
+                continue
             lines.append(
                 f"- {job.id}: {job.tool_name} [{job.state}], running for {job.elapsed():.1f}s"
             )
     if ready:
-        lines.append("ready to collect with `parallel` and `job_ids`:")
+        lines.append("finished and ready to collect with `task` (`action: \"collect\"`):")
         for job in ready:
             lines.append(
                 f"- {job.id}: {job.tool_name} [{job.state}], duration {job.elapsed():.1f}s"
             )
-    lines.append("call the `parallel` tool with `job_ids` to await/collect results or `action: \"cancel\"` to cancel.")
+    lines.append(
+        "call the `task` tool to await/collect/cancel these tasks, or `parallel` with `job_ids`."
+    )
     return "\n".join(lines)
 
 
@@ -447,11 +976,57 @@ def format_parallel_results(results: list[dict[str, Any]]) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+async def _wait_for_dependencies(
+    parent_context_id: str,
+    job: ParallelJob,
+) -> tuple[JobState, str] | None:
+    """Block until every dependency is terminal.
+
+    Returns `(state, error)` when the job must not run, else `None`.
+    """
+    while job.depends_on:
+        states: dict[str, JobState] = {}
+        for dep_id in job.depends_on:
+            dep = _get_job(parent_context_id, dep_id)
+            if dep is None:
+                return (
+                    "error",
+                    f"Dependency job {dep_id} was collected before it finished.",
+                )
+            states[dep_id] = dep.state
+
+        pending = [dep_id for dep_id, state in states.items() if state not in TERMINAL_STATES]
+        if pending:
+            await asyncio.sleep(DEPENDENCY_POLL_SECONDS)
+            continue
+
+        for dep_id, state in states.items():
+            if state == "success":
+                continue
+            if state == "cancelled":
+                return ("cancelled", f"Dependency job {dep_id} was cancelled.")
+            return (
+                "error",
+                f"Dependency job {dep_id} ended with state '{state}'; "
+                "this call was not started.",
+            )
+        return None
+    return None
+
+
 async def _run_parallel_job(parent_context_id: str, job_id: str) -> None:
     job = _get_job(parent_context_id, job_id)
     if not job:
         return
     try:
+        blocked = await _wait_for_dependencies(parent_context_id, job)
+        if blocked:
+            state, error = blocked
+            _finish_job(job, state, error=error)
+            return
+        job.state = "running"
+        if job.started_at is None:
+            job.started_at = time.time()
         if job.kind == "subordinate":
             result = await _run_subordinate_context_job(parent_context_id, job)
         else:
@@ -470,7 +1045,7 @@ async def _run_subordinate_context_job(parent_context_id: str, job: ParallelJob)
     from helpers.tool_policy import ensure_tool_allowed
     from tools.call_subordinate import get_or_create_subordinate, run_subordinate
 
-    parent_context = AgentContext.get(parent_context_id)
+    parent_context = AgentContext.use(parent_context_id)
     if not parent_context:
         raise ValueError("Parent context not found.")
     parent_agent = job.parent_agent or parent_context.agent0
@@ -514,7 +1089,7 @@ async def _run_subordinate_context_job(parent_context_id: str, job: ParallelJob)
 async def _run_direct_tool_job(parent_context_id: str, job: ParallelJob) -> str:
     from agent import AgentContext, AgentContextType, LoopData
 
-    parent_context = AgentContext.get(parent_context_id)
+    parent_context = AgentContext.use(parent_context_id)
     if not parent_context:
         raise ValueError("Parent context not found.")
 
@@ -578,7 +1153,31 @@ async def execute_tool_call(
             tool_args=tool_args or {},
             tool_name=tool_name,
         )
-        response = await tool.execute(**tool_args)
+        try:
+            response = await tool.execute(**tool_args)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            try:
+                from helpers.errors import RepairableException
+
+                is_repairable = isinstance(exc, RepairableException)
+            except Exception:
+                is_repairable = False
+            try:
+                await call_extensions_async(
+                    "tool_execute_error",
+                    agent,
+                    tool_name=tool_name,
+                    tool_args=tool_args or {},
+                    exception=exc,
+                    repairable=is_repairable,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            raise
         await agent.handle_intervention()
         await call_extensions_async(
             "tool_execute_after",
@@ -682,7 +1281,7 @@ async def _remove_context(context_id: str | None) -> None:
     from agent import AgentContext
     from helpers import persist_chat
 
-    context = AgentContext.get(context_id)
+    context = AgentContext.use(context_id)
     if context:
         try:
             context.reset()
@@ -696,7 +1295,7 @@ def _log_parallel_child_started(agent: "Agent", job: ParallelJob) -> None:
     if job.kind == "subordinate":
         job.log_item = agent.context.log.log(
             type="subagent",
-            heading=f"icon://communication {agent.agent_name}: Calling Subordinate Agent",
+            heading="icon://communication Calling Subordinate Agent",
             content="",
             kvps=job.tool_args,
             id=job.log_id,
@@ -714,7 +1313,7 @@ def _log_parallel_child_started(agent: "Agent", job: ParallelJob) -> None:
                 f"Failed to derive parallel child log for {job.tool_name}: {exc}"
             )
 
-    heading = f"icon://construction {agent.agent_name}: Using tool '{job.tool_name}'"
+    heading = f"icon://construction Using tool '{job.tool_name}'"
     job.log_item = agent.context.log.log(
         type="tool",
         heading=heading,
@@ -744,7 +1343,12 @@ def _job_snapshot(job: ParallelJob, *, include_result: bool) -> dict[str, Any]:
         "tool_name": job.tool_name,
         "state": job.state,
         "duration_seconds": round(job.elapsed(), 3),
+        "safety": job.safety,
     }
+    if job.call_id:
+        data["call_id"] = job.call_id
+    if job.depends_on:
+        data["depends_on"] = list(job.depends_on)
     if job.worker_context_id:
         data["context_id"] = job.worker_context_id
     if include_result:

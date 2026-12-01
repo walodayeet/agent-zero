@@ -44,12 +44,14 @@
       </div>
 
       <div id="chat-buttons-wrapper">
+        <x-extension id="chat-buttons-start"></x-extension>
         <!-- Send button -->
         <button class="chat-button" id="send-button" @click="$store.chatInput.activateSendButton()"
           :class="$store.chatInput.sendButtonClass" :title="$store.chatInput.sendButtonTitle"
           :aria-label="$store.chatInput.sendButtonTitle">
           <x-icon :name="$store.chatInput.sendButtonIcon"></x-icon>
         </button>
+        <x-extension id="chat-buttons-end"></x-extension>
       </div>
     </div>
 
@@ -361,7 +363,7 @@
     #send-button {
       order: 2;
       border-radius: 12px;
-      background-color: #4248f1;
+      background-color: var(--color-highlight);
       box-shadow: none;
     }
 
@@ -376,7 +378,7 @@
     }
 
     #send-button:hover {
-      background-color: #353bc5;
+      background-color: color-mix(in srgb, var(--color-highlight) 80%, black);
       filter: none;
       box-shadow: none;
     }
@@ -392,7 +394,7 @@
     }
 
     #send-button:active {
-      background-color: #2b309c;
+      background-color: color-mix(in srgb, var(--color-highlight) 65%, black);
       transform: translateY(1px) scale(0.98);
       filter: brightness(0.96);
     }

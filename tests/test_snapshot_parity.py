@@ -109,7 +109,9 @@ async def test_snapshot_prunes_saved_context_missing_from_chat_files(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_snapshot_keeps_context_saved_after_chat_file_listing(monkeypatch, tmp_path):
+async def test_snapshot_keeps_context_saved_after_chat_file_listing(
+    monkeypatch, tmp_path, isolated_chat_storage
+):
     from helpers import persist_chat
     from helpers import state_snapshot as snapshot
 

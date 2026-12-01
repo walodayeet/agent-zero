@@ -141,7 +141,7 @@ class ModelPresets(ApiHandler):
             if scope == "project":
                 return {"ok": True, "presets": []}
             presets = model_config.get_presets()
-            context = AgentContext.get(context_id) if context_id else None
+            context = AgentContext.use(context_id) if context_id else None
             if context:
                 configured = model_config.get_configured_preset_name(agent=context.agent0)
                 selected = model_config.get_effective_preset_name(context.agent0)
@@ -207,7 +207,7 @@ class ModelPresets(ApiHandler):
             if not preset:
                 return Response(status=404, response=f"Preset '{name}' not found")
             canonical_name = str(preset.get("name") or model_config.DEFAULT_PRESET_NAME)
-            context = AgentContext.get(context_id) if context_id else None
+            context = AgentContext.use(context_id) if context_id else None
             previous_embedding = (
                 model_config.get_embedding_model_config(context.agent0)
                 if context

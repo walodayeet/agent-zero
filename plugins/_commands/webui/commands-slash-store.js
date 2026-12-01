@@ -797,6 +797,18 @@ const model = {
         window.dispatchEvent(new CustomEvent("goal:changed", { detail: effect }));
         continue;
       }
+      if (type === "open_surface" || type === "open_right_canvas") {
+        const surfaceId = String(effect.surface || effect.surface_id || effect.id || "").trim();
+        const { store: rightCanvasStore } = await import("/components/canvas/right-canvas-store.js");
+        if (surfaceId && rightCanvasStore) {
+          await rightCanvasStore.open?.(surfaceId, effect.payload || {});
+        }
+        continue;
+      }
+      if (type === "custom_event") {
+        window.dispatchEvent(new CustomEvent(String(effect.event || ""), { detail: effect.detail || effect }));
+        continue;
+      }
       if (type === "open_plugin_config") {
         const pluginName = String(effect.plugin || "").trim();
         if (pluginName) {

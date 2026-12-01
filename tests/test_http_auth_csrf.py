@@ -31,7 +31,9 @@ def _set_session(client, **values) -> None:
 
 
 def _set_csrf_cookie(client, token: str) -> None:
-    cookie_name = f"csrf_token_{runtime.get_runtime_id()}"
+    # Must mirror the server: a per-process id rotated the cookie name on every
+    # restart, so a saved page's CSRF cookie stopped being found.
+    cookie_name = f"csrf_token_{runtime.get_persistent_id()}"
     client.set_cookie(cookie_name, token)
 
 

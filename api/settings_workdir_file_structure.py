@@ -1,3 +1,4 @@
+from typing import Any
 from helpers.api import ApiHandler, Request, Response
 
 from helpers import file_tree, files
@@ -5,19 +6,25 @@ from helpers import file_tree, files
 
 class SettingsWorkdirFileStructure(ApiHandler):
     async def process(self, input: dict, request: Request) -> dict | Response:
-        workdir_path = input.get("workdir_path", "")
-        workdir_path = files.get_abs_path_development(workdir_path)
-        if not workdir_path:
-            raise Exception("workdir_path is required")
+        raw_path = input.get("workdir_path", "")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return Response("workdir_path is required", status=400)
+        workdir_path = files.get_abs_path_development(raw_path.strip())
+
+        def _to_int(val: Any) -> int:
+            try:
+                return max(0, int(val or 0))
+            except (TypeError, ValueError):
+                return 0
 
         tree = str(
             file_tree.file_tree(
                 workdir_path,
-                max_depth=int(input.get("workdir_max_depth", 0) or 0),
-                max_files=int(input.get("workdir_max_files", 0) or 0),
-                max_folders=int(input.get("workdir_max_folders", 0) or 0),
-                max_lines=int(input.get("workdir_max_lines", 0) or 0),
-                ignore=input.get("workdir_gitignore", "") or "",
+                max_depth=_to_int(input.get("workdir_max_depth")),
+                max_files=_to_int(input.get("workdir_max_files")),
+                max_folders=_to_int(input.get("workdir_max_folders")),
+                max_lines=_to_int(input.get("workdir_max_lines")),
+                ignore=str(input.get("workdir_gitignore", "") or ""),
                 output_mode=file_tree.OUTPUT_MODE_STRING,
             )
         )

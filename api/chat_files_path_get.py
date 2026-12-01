@@ -7,7 +7,7 @@ class GetChatFilesPath(ApiHandler):
         ctxid = input.get("ctxid", "")
         if not ctxid:
             raise Exception("No context id provided")
-        context = self.use_context(ctxid)
+        context = self.use_context(ctxid, create_if_not_exists=False)
 
         project_name = projects.get_context_project_name(context)
         if project_name:

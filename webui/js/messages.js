@@ -18,13 +18,15 @@ import {
   getUserTimezone,
 } from "./time-utils.js";
 import { Scroller, cancelPendingScroll } from "./scroller.js";
+import { createRenderCache, messageRenderSignature } from "./message-render-cache.js";
+import { timeToMs } from "./time-parse.js";
 import {
   MessageWindow,
   PROCESS_STEP_TYPES,
   classifyMessageRenderUnits,
   getMessageCacheKey,
 } from "./message-window.js";
-import { callJsExtensions } from "/js/extensions.js";
+import { callJsExtensions, hasJsExtensions } from "/js/extensions.js";
 import { addBlankTargetsToLinks } from "/js/html-links.js";
 import { sanitizeHtml } from "/js/safe-markdown.js";
 import { createThreeBubbleLoader } from "/js/loading-indicators.js";
@@ -37,11 +39,15 @@ const STEP_COLLAPSE_DELAY = {
 };
 // delay collapse when hovering
 const STEP_COLLAPSE_HOVER_DELAY_MS = 5000;
+// Steps kept visible per process group before "Show more" appears. 50 forced a
+// paging affordance onto ordinary long transcripts (a 57-step chat hit it), and
+// every crossing of the cap cost a paging refresh. 200 keeps real chats whole.
 const PROCESS_GROUP_STEP_PAGE_SIZE = 50;
 const PROCESS_GROUP_RENDER_INFO = Symbol("processGroupRenderInfo");
 
 let _messageProcessGroups = new WeakMap();
 let _messageIsProcessStep = new WeakSet();
+const _pluginGroupCompletion = new WeakMap();
 let _processStepTypes = PROCESS_STEP_TYPES;
 const _processGroupStepLimits = new Map();
 let _renderedProcessGroupPages = new Map();
@@ -75,6 +81,7 @@ let _messageWindowHistory = null;
 let _messageWindowScrollFrame = null;
 let _lastMessageWindowScrollTop = 0;
 let _messageWindowFollowTail = true;
+let _messageWindowPinnedUp = false;
 let _messageWindowLoadingDirection = null;
 let _messageWindowSuppressScrollEvents = false;
 let _messageWindowPointerActive = false;
@@ -130,12 +137,59 @@ const DEFERRED_REPLAY_TEXT_THRESHOLD = 50000;
  * @property {boolean} [allowCompletedGroup]
  */
 
-
 export function scrollOnNextProcessGroup() {
   _scrollOnNextProcessGroup = "wait";
 }
 
 // handlers for log message rendering
+export const BUILTIN_MESSAGE_HANDLERS = Object.freeze({
+  user: drawMessageUser,
+  agent: drawMessageAgent,
+  response: drawMessageResponse,
+  tool: drawMessageTool,
+  mcp: drawMessageMcp,
+  subagent: drawMessageSubagent,
+  warning: drawMessageWarning,
+  rate_limit: drawMessageWarning,
+  error: drawMessageError,
+  info: drawMessageInfo,
+  util: drawMessageUtil,
+  hint: drawMessageHint,
+  model_setup_gate: drawMessageModelSetupGate,
+});
+
+function createSafeHandler(handler, fallbackHandler, type) {
+  const safeHandler = async function (args) {
+    try {
+      const result = await handler(args);
+      if (result && (result.element || result instanceof Element)) {
+        return result.element ? result : { element: result };
+      }
+      console.warn(
+        `[messages] Custom handler for "${type}" returned invalid result (missing element). Falling back to default renderer.`
+      );
+    } catch (err) {
+      console.error(`[messages] Error in custom handler for "${type}":`, err);
+    }
+
+    try {
+      if (typeof fallbackHandler === "function") {
+        const fallbackResult = await fallbackHandler(args);
+        if (fallbackResult && (fallbackResult.element || fallbackResult instanceof Element)) {
+          return fallbackResult.element ? fallbackResult : { element: fallbackResult };
+        }
+      }
+    } catch (fallbackErr) {
+      console.error(`[messages] Fallback handler for "${type}" failed:`, fallbackErr);
+    }
+
+    return drawClientTextFallback(args);
+  };
+  safeHandler.__customHandler = handler;
+  safeHandler.__fallbackHandler = fallbackHandler;
+  return safeHandler;
+}
+
 /**
  * Returns a message renderer for a given log message type.
  *
@@ -146,49 +200,19 @@ export function scrollOnNextProcessGroup() {
  * @returns {Promise<MessageHandler>}
  */
 export async function getMessageHandler(type) {
-  switch (type) {
-    case "user":
-      return drawMessageUser;
-    case "agent":
-      return drawMessageAgent;
-    case "response":
-      return drawMessageResponse;
-    case "tool":
-      return drawMessageTool;
-    case "progress":
-      return drawMessageProgress;
-    case "mcp":
-      return drawMessageMcp;
-    case "subagent":
-      return drawMessageSubagent;
-    case "warning":
-      return drawMessageWarning;
-    case "rate_limit":
-      return drawMessageWarning;
-    case "error":
-      return drawMessageError;
-    case "info":
-      return drawMessageInfo;
-    case "util":
-      return drawMessageUtil;
-    case "hint":
-      return drawMessageHint;
-    case "model_setup_gate":
-      return drawMessageModelSetupGate;
-    default:
-      return await getHandlerFromExtensions(type);
+  const defaultHandler = BUILTIN_MESSAGE_HANDLERS[type];
+  const extData = {
+    type,
+    defaultHandler: defaultHandler || drawMessageTool,
+    handler: undefined,
+  };
+  await callJsExtensions("get_message_handler", extData);
+  if (typeof extData.handler === "function") {
+    return createSafeHandler(extData.handler, defaultHandler || drawMessageTool, type);
   }
-
-  async function getHandlerFromExtensions(type){
-    const extData = { type: type, handler: undefined }
-    await callJsExtensions("get_message_handler", extData);
-    // return handler from extensions
-    if(typeof extData.handler == "function") return extData.handler;
-    //not set by extensions, return default
-    return drawMessageTool;
-  }
+  if (defaultHandler) return defaultHandler;
+  return drawMessageTool;
 }
-
 
 // entrypoint called from poll/WS communication, this is how all messages are rendered and updated
 // input is raw log format
@@ -225,6 +249,10 @@ async function setMessagesNow(messages, generation) {
 
   const initialWindow =
     _messageWindow.size > 0 && !history?.querySelector(".message-group");
+  // Every incremental window starts at item 0, so `messages[0].no === 0` is NOT
+  // proof of a full snapshot. Treating it as one re-rendered the whole pane on
+  // ordinary delta pushes (the reported "semi-reload"); only an empty render or
+  // a compacted tail may rebuild the window.
   if (initialWindow && _messageWindowFollowTail) _messageWindow.showTail();
   const compactedTail = _messageWindow.compactTailIfNeeded();
   const windowMessages = _messageWindow.visibleMessages();
@@ -233,27 +261,95 @@ async function setMessagesNow(messages, generation) {
     windowMessages,
     addedMessageKeys,
   );
-  if (initialWindow || compactedTail || cappedProcessGroupUpdate) {
+  // A capped process group is refreshed in place by
+  // updateProcessGroupPagingControls() below, so it must not force a full
+  // window rebuild on every push of a long turn.
+  if (initialWindow || compactedTail) {
     return await renderMessageWindow({
       preserveScroll: !initialWindow && !followTail,
       generation,
     });
   }
 
-  return await renderMessageBatch(messages, {
+  // A capped process group does NOT need a full window rebuild, but the step
+  // filter must still be applied: `getProcessGroupRenderMessages` drops the oldest
+  // `hidden` steps of each capped group AND repopulates `_renderedProcessGroupPages`
+  // (which `updateProcessGroupPagingControls` reads). Passing raw `messages` here
+  // rendered every step of a capped group and handed the paging controls a stale
+  // map, so "Show more" could vanish or report the wrong count.
+  const renderMessages = getProcessGroupRenderMessages(windowMessages);
+
+  // A message older than what is already on screen must never be appended to the
+  // last group: `appendToMessageGroup` only appends, so a re-created (pruned or
+  // re-sent) earlier row — typically the previous turn's answer — would render
+  // *below* the current turn's steps and read as if the new process had already
+  // answered. Rebuild the window in log order instead; that path sorts by unit.
+  // The check runs on the *filtered* render set: paged-away steps of a capped
+  // group never get DOM nodes, so testing raw window messages would report
+  // "out of order" on every push of a long turn.
+  if (hasOutOfOrderRender(renderMessages, history)) {
+    return await renderMessageWindow({
+      preserveScroll: !followTail,
+      generation,
+    });
+  }
+
+  const rendered = await renderMessageBatch(renderMessages, {
     virtualizeOffscreen: true,
     windowedRender: false,
     generation,
   });
+  if (cappedProcessGroupUpdate) updateProcessGroupPagingControls(getChatHistoryEl());
+  return rendered;
+}
+
+/**
+ * Merge already-loaded older log items without resetting the window.
+ * The old loader called resetMessageRenderState(), which dropped the rendered
+ * tail and killed the "newer" affordance.
+ */
+export async function mergeOlderMessages(messages) {
+  if (!Array.isArray(messages) || !messages.length) return false;
+  _messageWindow.merge(normalizeMessages(messages));
+  // Older rows land above the viewport: compensate by the height they add so the
+  // reader keeps looking at the same text.
+  await renderMessageWindow({ preserveScroll: true, prepend: true });
+  return true;
+}
+
+/**
+ * Rebuild the visible window after a preference that changes how messages are
+ * drawn (tool args, detail emphasis). Reuse is unsafe here: the retained
+ * elements were painted under the old preference. `renderMessageWindow` already
+ * forces a mass render, so this is a full, scroll-preserving repaint.
+ */
+export function rerenderVisibleMessages() {
+  // Must be QUEUED like every other mutating entry point (`setMessages`,
+  // `loadAdjacentMessageWindow`, `showMoreProcessGroupSteps`). `renderMessageWindow`
+  // only coalesces other rebuilds via `_messageWindowRenderPromise`; it does not
+  // wait for a `setMessagesNow` batch that is mid-loop. Running this directly let a
+  // rebuild replace `#chat-history` while a batch was still appending elements
+  // painted under the OLD preference.
+  const generation = _messageRenderGeneration;
+  const task = _messageRenderQueue.then(() => {
+    if (generation !== _messageRenderGeneration) return null;
+    _renderCache.clear();
+    if (!_messageWindow.size) return null;
+    return renderMessageWindow({ preserveScroll: true, generation });
+  });
+  _messageRenderQueue = task.catch(() => undefined);
+  return task;
 }
 
 export function resetMessageRenderState({ clearDom = true } = {}) {
   _messageRenderGeneration += 1;
+  _renderCache.clear();
   _messageWindow.reset([]);
   _massRender = false;
   _windowedRender = false;
   _scrollOnNextProcessGroup = null;
   _messageWindowFollowTail = true;
+  _messageWindowPinnedUp = false;
   _messageWindowLoadingDirection = null;
   _messageWindowSuppressScrollEvents = false;
   _messageWindowPointerActive = false;
@@ -285,22 +381,42 @@ function normalizeMessages(messages) {
 
 async function renderMessageWindow({
   preserveScroll = true,
+  prepend = false,
   generation = _messageRenderGeneration,
 } = {}) {
-  if (_messageWindowRenderPromise) return await _messageWindowRenderPromise;
+  // An in-flight rebuild may have been started for a DIFFERENT window — raising a
+  // page limit ("Show more") or shifting the window while a push-triggered rebuild
+  // runs. Returning that promise silently dropped the new request, so the button
+  // appeared dead. Wait for it and then run a fresh rebuild.
+  if (_messageWindowRenderPromise) {
+    await _messageWindowRenderPromise;
+    if (generation !== _messageRenderGeneration) return null;
+  }
 
-  _messageWindowRenderPromise = (async () => {
+  const renderPromise = (async () => {
     const history = getChatHistoryEl();
     if (!history) return null;
     const stagingHistory = createMessageWindowStagingHistory(history);
 
     _messageWindowSuppressScrollEvents = true;
     cancelPendingScroll(history);
+    // The swap removes every node, so the browser's anchor disappears mid-rebuild;
+    // this path restores offsets explicitly, and letting anchoring also run fought
+    // the restore.
     _messageWindowResizeObserver?.disconnect();
     try {
       const anchor = preserveScroll
         ? captureMessageWindowAnchor(history)
         : null;
+      // Raw fallback for when the identity anchor cannot be re-found after the
+      // rebuild (a group whose key changed, a window edge moving). Without it
+      // `replaceChildren` leaves scrollTop at 0 and the view teleports to the
+      // top of the chat -- the "scroll jumps to an earlier response" report.
+      const preservedScrollTop = preserveScroll ? history.scrollTop : 0;
+      // Inserting an older page above the viewport must move the offset by the
+      // height that page added; reusing the raw offset shows a page earlier (the
+      // "scroll teleports somewhere random" report).
+      const preservedScrollHeight = preserveScroll ? history.scrollHeight : 0;
       const expansionState = captureMessageExpansionState(history);
       _chatHistory = stagingHistory;
 
@@ -341,20 +457,47 @@ async function renderMessageWindow({
 
       history.replaceChildren(...stagedChildren);
       copyMessageWindowDataset(history, stagedWindowState);
-      let anchorRestored = anchor
-        ? restoreMessageWindowAnchor(history, anchor)
-        : false;
-      if (!anchorRestored && _messageWindow.isAtTail() && _messageWindowFollowTail) {
+
+      // Apply the preserved offset. The pixel fallback must be RE-applied after
+      // layout settles: right after `replaceChildren` the new window has not yet
+      // laid out images/collapsed details, so clamping against that transient
+      // `scrollHeight` locked in a too-small scrollTop even after content
+      // appeared (`scrollTop` stayed 261 while `scrollHeight` grew to 3520).
+      const applyPixelOffset = () => {
+        const maxTop = Math.max(0, history.scrollHeight - history.clientHeight);
+        const addedAbove = prepend
+          ? Math.max(0, history.scrollHeight - preservedScrollHeight)
+          : 0;
+        history.scrollTop = Math.min(preservedScrollTop + addedAbove, maxTop);
+      };
+      const restoreScroll = () => {
+        if (anchor && restoreMessageWindowAnchor(history, anchor)) return true;
+        if (preserveScroll) {
+          applyPixelOffset();
+          return false; // pixel offset is provisional until layout settles
+        }
+        return false;
+      };
+
+      let anchorRestored = restoreScroll();
+      if (!anchorRestored && !_messageWindowPinnedUp && _messageWindow.isAtTail() && _messageWindowFollowTail) {
         history.scrollTop = history.scrollHeight;
       }
 
       await nextAnimationFrame();
       refreshCollapsibleMessageOverflow(history);
-      if (anchor) {
-        anchorRestored = restoreMessageWindowAnchor(history, anchor) ||
-          anchorRestored;
+      // ALWAYS re-apply once layout settles, not only when the first attempt
+      // failed. The rebuild inserts nodes into a detached staging element, so at
+      // first paint the window is still collapsed (`scrollHeight === clientHeight`);
+      // both the anchor delta and the pixel clamp were computed against that
+      // transient geometry and left the view at the wrong offset once the real
+      // content height appeared (measured: scrollTop 0 with scrollHeight 563,
+      // growing to 2144).
+      anchorRestored = restoreScroll();
+      if (!anchorRestored && preserveScroll) {
+        applyPixelOffset();
       }
-      if (!anchorRestored && _messageWindow.isAtTail() && _messageWindowFollowTail) {
+      if (!anchorRestored && !_messageWindowPinnedUp && _messageWindow.isAtTail() && _messageWindowFollowTail) {
         history.scrollTop = history.scrollHeight;
       }
 
@@ -367,13 +510,20 @@ async function renderMessageWindow({
       _chatHistory = history;
       _lastMessageWindowScrollTop = history.scrollTop;
       _messageWindowSuppressScrollEvents = false;
+      // Re-arm native anchoring only after the restored offsets are in place.
+      requestAnimationFrame(() => {
+      });
     }
   })();
 
+  _messageWindowRenderPromise = renderPromise;
   try {
-    return await _messageWindowRenderPromise;
+    return await renderPromise;
   } finally {
-    _messageWindowRenderPromise = null;
+    // Only clear OUR promise: a queued rebuild may already have installed its own.
+    if (_messageWindowRenderPromise === renderPromise) {
+      _messageWindowRenderPromise = null;
+    }
   }
 }
 
@@ -396,6 +546,57 @@ function shouldDeferReplayDetails(messages) {
     if (textSize > DEFERRED_REPLAY_TEXT_THRESHOLD) return true;
   }
   return false;
+}
+
+// DOM already painted for a message, keyed by `getMessageCacheKey`. See
+// `/js/message-render-cache.js` for why the signature is the whole safety
+// property; this module only supplies the per-message render inputs.
+const _renderCache = createRenderCache();
+
+/**
+ * Capture the reader's expansion state for the element about to be replaced.
+ *
+ * Rows are re-created whenever their render inputs change, so a manual expand was
+ * thrown away on the very next state push: while a turn streamed, the previous
+ * answer's group snapped shut (and looked like it refused to open).
+ */
+function captureExpansionState(element) {
+  if (!element || typeof element.closest !== "function") return null;
+  const group = element.closest(".process-group");
+  const step = element.classList?.contains("process-step") ? element : element.querySelector?.(".process-step");
+  const messageBody = element.querySelector?.(".message-body, .message-agent-response");
+  const state = {
+    group: group ? group.classList.contains("expanded") : null,
+    groupComplete: group ? group.hasAttribute("data-group-complete") : null,
+    step: step ? step.classList.contains("expanded") : null,
+    body: messageBody ? messageBody.classList.contains("expanded") : null,
+  };
+  return state.group === null && state.step === null && state.body === null ? null : state;
+}
+
+function applyExpansionState(element, state) {
+  if (!element || !state) return;
+  const group = element.closest?.(".process-group");
+  if (group && typeof state.group === "boolean" && group.classList.contains("expanded") !== state.group) {
+    if (typeof group.__setExpanded === "function") group.__setExpanded(state.group);
+    else group.classList.toggle("expanded", state.group);
+  }
+  const step = element.classList?.contains("process-step") ? element : element.querySelector?.(".process-step");
+  if (step && typeof state.step === "boolean" && step.classList.contains("expanded") !== state.step) {
+    if (typeof step.__setExpanded === "function") step.__setExpanded(state.step);
+    else step.classList.toggle("expanded", state.step);
+  }
+  const body = element.querySelector?.(".message-body, .message-agent-response");
+  if (body && typeof state.body === "boolean") body.classList.toggle("expanded", state.body);
+}
+
+/** Signature for one log item, given the render inputs it does not carry. */
+function currentRenderSignature(message) {
+  return messageRenderSignature(message, {
+    groupKey: _messageProcessGroups.get(message)?.key || "",
+    isStep: _messageIsProcessStep.has(message),
+    showToolArgs: Boolean(preferencesStore.showToolArgs),
+  });
 }
 
 async function renderMessageBatch(messages, options = {}) {
@@ -468,10 +669,40 @@ async function renderMessageBatch(messages, options = {}) {
         context.historyEmpty ||
         (context.isLargeAppend && i < context.cutoff);
       _windowedRender = Boolean(options.windowedRender);
+      // Reuse regardless of `massRender`: on a long chat `isLargeAppend` makes
+      // massRender true on EVERY batch, so gating on it disabled the cache
+      // entirely. A reused element is already fully rendered; only a history with
+      // no DOM at all must build from scratch.
+      if (
+        messageKey &&
+        !context.historyEmpty &&
+        !options.forceMassRender &&
+        _renderCache.shouldReuse(messageKey, currentRenderSignature(message))
+      ) {
+        const existing = context.history?.querySelector(
+          `[data-message-key="${CSS.escape(messageKey)}"]`,
+        );
+        if (existing) {
+          context.results.push({
+            args: message,
+            result: { element: existing, dontScroll: true, reused: true },
+          });
+          continue;
+        }
+        _renderCache.forget(messageKey);
+      }
+      const previousElement = messageKey
+        ? context.history?.querySelector(`[data-message-key="${CSS.escape(messageKey)}"]`)
+        : null;
+      const expansion = captureExpansionState(previousElement);
       const entry = await setMessage(message);
       if (generation !== _messageRenderGeneration) {
         context.history?.replaceChildren();
         break;
+      }
+      if (expansion) applyExpansionState(entry?.result?.element || entry?.element, expansion);
+      if (messageKey) {
+        _renderCache.remember(messageKey, currentRenderSignature(message));
       }
       context.results.push(entry);
     }
@@ -499,10 +730,14 @@ async function renderMessageBatch(messages, options = {}) {
     !options.suppressScroll &&
     (context.historyEmpty || !lastResult?.dontScroll);
 
-  if (shouldScroll) context.mainScroller?.reApplyScroll();
+  if (shouldScroll && !_messageWindowPinnedUp) context.mainScroller?.reApplyScroll();
 
   if (_scrollOnNextProcessGroup === "scroll") {
     requestAnimationFrame(() => {
+      if (_messageWindowPinnedUp) {
+        _scrollOnNextProcessGroup = null;
+        return;
+      }
       if (
         generation !== _messageRenderGeneration ||
         _scrollOnNextProcessGroup !== "scroll"
@@ -535,6 +770,26 @@ export async function setMessage({
   ...additional
 }) {
   const rawMessage = arguments[0];
+  // Older turns may have persisted a flat response protocol object verbatim.
+  // Decode only a complete, explicitly named response; ordinary JSON stays intact.
+  if (type === "response" && typeof content === "string" && content.trim().startsWith("{")) {
+    try {
+      const envelope = JSON.parse(content);
+      if (envelope && !Array.isArray(envelope) && envelope.tool_name === "response" &&
+          typeof envelope.text === "string" && envelope.text.trim()) {
+        content = envelope.text;
+      }
+    } catch (_) {
+      // Some old models emitted literal newlines inside the JSON string. Only
+      // recover an unambiguous final response wrapper, not arbitrary JSON.
+      const match = content.match(/^\s*\{\s*"headline"\s*:[\s\S]*?,\s*"text"\s*:\s*"([\s\S]*)"\s*,\s*"tool_name"\s*:\s*"response"\s*\}\s*$/);
+      if (match) {
+        try {
+          content = JSON.parse('"' + match[1].replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t') + '"');
+        } catch (_) { /* Keep the original if it cannot be decoded safely. */ }
+      }
+    }
+  }
   const handler = await getMessageHandler(type);
   // prefer log ID if set to match user message created on frontend with backend updates
   const handlerArgs = {
@@ -549,6 +804,18 @@ export async function setMessage({
     ...additional,
   };
   handlerArgs[PROCESS_GROUP_RENDER_INFO] = _messageProcessGroups.get(rawMessage);
+  // Plugins may rewrite an entry before it is drawn (or drop it entirely).
+  if (hasJsExtensions("message_before_render")) {
+    const before = { message: rawMessage, args: handlerArgs, cancel: false };
+    try {
+      await callJsExtensions("message_before_render", before);
+    } catch (beforeErr) {
+      console.error(`[messages] Error in message_before_render for "${handlerArgs.type}":`, beforeErr);
+    }
+    if (before.cancel) {
+      return { args: rawMessage, result: { element: null } };
+    }
+  }
   const handlerResult = await handler(handlerArgs);
   const messageKey = getMessageCacheKey(rawMessage);
 
@@ -557,6 +824,50 @@ export async function setMessage({
   }
   if (handlerResult?.element && no !== undefined && no !== null) {
     handlerResult.element.dataset.logNo = String(no);
+  }
+
+  if (handlerResult?.element && hasJsExtensions("message_rendered")) {
+    await callJsExtensions("message_rendered", {
+      message: rawMessage, type, id: handlerArgs.id, element: handlerResult.element,
+    });
+  }
+
+  const entryGroup = handlerResult?.element
+    ? handlerResult.step?.closest(".process-group") ||
+      handlerResult.element.closest(".process-group") ||
+      handlerResult.element.querySelector(".process-group")
+    : null;
+  const entryComplete = entryGroup ? isProcessGroupComplete(entryGroup) : false;
+
+  if (entryGroup && hasJsExtensions("process_group_rendered")) {
+    const previous = _pluginGroupCompletion.get(entryGroup);
+    _pluginGroupCompletion.set(entryGroup, entryComplete);
+    await callJsExtensions("process_group_rendered", {
+      group: entryGroup, header: entryGroup.querySelector(".process-group-header"),
+      message: rawMessage, complete: entryComplete,
+      event: previous === undefined ? "created" : (!previous && entryComplete ? "completed" : "updated"),
+    });
+  }
+
+  // A dedicated actions row inside the group header for plugin buttons. Kept
+  // independent of process_group_rendered so a plugin can use it alone.
+  if (entryGroup && hasJsExtensions("process_group_actions")) {
+    const header = entryGroup.querySelector(".process-group-header");
+    if (header) {
+      let actions = header.querySelector(":scope > .process-group-actions");
+      if (!actions) {
+        actions = document.createElement("div");
+        actions.className = "process-group-actions";
+        header.appendChild(actions);
+      }
+      try {
+        await callJsExtensions("process_group_actions", {
+          group: entryGroup, header, actions, message: rawMessage, complete: entryComplete,
+        });
+      } catch (actionsErr) {
+        console.error("[messages] Error in process_group_actions:", actionsErr);
+      }
+    }
   }
 
   if (handlerResult?.step) {
@@ -568,6 +879,61 @@ export async function setMessage({
       discardProcessStepDetail(handlerResult.step);
     handlerResult.step.__setExpanded = (expanded) =>
       toggleStepCollapse(handlerResult.step, expanded);
+
+    if (hasJsExtensions("process_step_rendered")) {
+      const stepCtx = {
+        message: rawMessage,
+        type,
+        id: handlerArgs.id,
+        step: handlerResult.step,
+        header: handlerResult.step.querySelector(".process-step-header"),
+        detail: handlerResult.detail || handlerResult.step.querySelector(".process-step-detail"),
+        log: rawMessage,
+      };
+      try {
+        await callJsExtensions("process_step_rendered", stepCtx);
+      } catch (stepErr) {
+        console.error(`[messages] Error in process_step_rendered for "${type}":`, stepErr);
+      }
+    }
+  }
+
+  // Message action buttons contribution slot
+  if (handlerResult?.element && hasJsExtensions("get_message_actions")) {
+    const actionContainer =
+      handlerResult.element.querySelector(".step-detail-actions") ||
+      handlerResult.element.querySelector(".step-action-buttons") ||
+      handlerResult.element.querySelector(".message-actions") ||
+      (handlerResult.element.classList?.contains("step-action-buttons") ? handlerResult.element : null);
+    if (actionContainer) {
+      const originalSnapshot = Array.isArray(handlerResult.actionButtons)
+        ? [...handlerResult.actionButtons]
+        : [];
+      const actionButtonsMutable = [...originalSnapshot];
+      const actionCtx = {
+        message: rawMessage,
+        type,
+        id: handlerArgs.id,
+        element: handlerResult.element,
+        container: actionContainer,
+        actionButtons: actionButtonsMutable,
+        createActionButton,
+      };
+      try {
+        await callJsExtensions("get_message_actions", actionCtx);
+        const nextActions = actionCtx.actionButtons;
+        const modified =
+          !Array.isArray(nextActions) ||
+          nextActions.length !== originalSnapshot.length ||
+          nextActions.some((btn, i) => btn !== originalSnapshot[i]);
+        if (Array.isArray(nextActions) && modified) {
+          syncActionButtons(actionContainer, nextActions);
+          handlerResult.actionButtons = nextActions;
+        }
+      } catch (actionErr) {
+        console.error(`[messages] Error in get_message_actions for "${type}":`, actionErr);
+      }
+    }
   }
 
   return {
@@ -676,6 +1042,28 @@ function getProcessGroupRenderMessages(messages) {
   });
 }
 
+function hasOutOfOrderRender(messages, history) {
+  if (!history || !Array.isArray(messages) || !messages.length) return false;
+  const renderedNos = [...history.querySelectorAll("[data-log-no]")]
+    .map((element) => Number(element.dataset.logNo))
+    .filter((value) => Number.isFinite(value));
+  if (!renderedNos.length) return false;
+  const newestRendered = Math.max(...renderedNos);
+  const renderedKeys = new Set(
+    [...history.querySelectorAll("[data-message-key]")].map(
+      (element) => element.dataset.messageKey,
+    ),
+  );
+  return messages.some((message) => {
+    const no = Number(message?.no);
+    if (!Number.isFinite(no) || no >= newestRendered) return false;
+    const key = getMessageCacheKey(message);
+    // Virtualized rows are deliberately absent from the DOM.
+    if (!key || !_messageWindow.isKeyVisible(key)) return false;
+    return !renderedKeys.has(key);
+  });
+}
+
 function hasCappedProcessGroupUpdate(messages, windowMessages, addedMessageKeys) {
   if (!messages.length) return false;
   const groupStates = getProcessGroupPageState(windowMessages);
@@ -690,6 +1078,7 @@ function hasCappedProcessGroupUpdate(messages, windowMessages, addedMessageKeys)
 }
 
 function updateProcessGroupPagingControls(history) {
+  const historyEl = history;
   history
     ?.querySelectorAll(".process-group-show-more")
     .forEach((element) => element.remove());
@@ -732,6 +1121,31 @@ function updateProcessGroupPagingControls(history) {
     }
     updateProcessGroupHeader(group);
 
+    // The paging filter only decides what to RENDER, so a step that falls behind
+    // the cap after being drawn stays in the DOM unless it is removed here. The
+    // old full-window rebuild dropped it implicitly; the incremental batch path
+    // does not, which left a capped group showing every step while still
+    // offering "Show more".
+    if (state.hidden > 0) {
+      const hiddenKeys = new Set(
+        state.steps
+          .slice(0, state.hidden)
+          .map((message) => getMessageCacheKey(message))
+          .filter(Boolean),
+      );
+      if (hiddenKeys.size) {
+        // `#chat-history` uses native scroll anchoring, so the browser adjusts the
+        // offset for removed height above the reader. Subtracting the removed
+        // height here as well moved the view a second time, the opposite way.
+        group
+          .querySelectorAll(".process-step[data-message-key]")
+          .forEach((element) => {
+            if (!hiddenKeys.has(element.dataset.messageKey)) return;
+            element.remove();
+          });
+      }
+    }
+
     if (state.hidden <= 0) continue;
     const stepsContainer = group.querySelector(":scope .process-steps");
     if (!stepsContainer) continue;
@@ -767,6 +1181,7 @@ function showMoreProcessGroupSteps(groupKey) {
 
 function shouldFollowMessageTail() {
   if (_messageWindow.size === 0) return true;
+  if (_messageWindowPinnedUp) return false;
   return _messageWindowFollowTail && _messageWindow.isAtTail();
 }
 
@@ -812,7 +1227,21 @@ function bindMessageWindow(history) {
       messageWindowNow() + MESSAGE_WINDOW_USER_SCROLL_GRACE_MS;
   };
 
-  history.addEventListener("wheel", noteUserScrollIntent, { passive: true });
+  history.addEventListener(
+    "wheel",
+    (event) => {
+      noteUserScrollIntent();
+      if (Number(event.deltaY) < 0) _messageWindowPinnedUp = true;
+      else if (
+        Number(event.deltaY) > 0 &&
+        history.scrollHeight - history.scrollTop - history.clientHeight <=
+          MESSAGE_WINDOW_TAIL_TOLERANCE_PX
+      ) {
+        _messageWindowPinnedUp = false;
+      }
+    },
+    { passive: true },
+  );
   history.addEventListener("touchstart", noteUserScrollIntent, {
     passive: true,
   });
@@ -840,6 +1269,14 @@ function bindMessageWindow(history) {
       )
     ) {
       noteUserScrollIntent();
+      if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
+        _messageWindowPinnedUp = true;
+      } else if (
+        history.scrollHeight - history.scrollTop - history.clientHeight <=
+        MESSAGE_WINDOW_TAIL_TOLERANCE_PX
+      ) {
+        _messageWindowPinnedUp = false;
+      }
     }
   });
 
@@ -863,6 +1300,13 @@ function bindMessageWindow(history) {
           history.scrollHeight - current - history.clientHeight;
 
         if (hasUserScrollIntent && direction) {
+          if (direction === "older") _messageWindowPinnedUp = true;
+          if (
+            direction === "newer" &&
+            bottomDistance <= MESSAGE_WINDOW_TAIL_TOLERANCE_PX
+          ) {
+            _messageWindowPinnedUp = false;
+          }
           _messageWindowFollowTail =
             _messageWindow.isAtTail() &&
             bottomDistance <= MESSAGE_WINDOW_TAIL_TOLERANCE_PX;
@@ -879,7 +1323,7 @@ function bindMessageWindow(history) {
         if (
           direction === "older" &&
           current <= MESSAGE_WINDOW_BOUNDARY_TOLERANCE_PX &&
-          _messageWindow.hasOlder
+          (_messageWindow.hasOlder || _olderLogPagerAvailable)
         ) {
           void shiftMessageWindow("older");
           return;
@@ -914,6 +1358,7 @@ function refreshMessageWindowResizeObserver(history) {
       if (
         _messageWindowSuppressScrollEvents ||
         _messageWindowRenderPromise ||
+        _messageWindowPinnedUp ||
         !_messageWindowFollowTail ||
         !_messageWindow.isAtTail()
       ) {
@@ -929,6 +1374,28 @@ function refreshMessageWindowResizeObserver(history) {
   history
     .querySelectorAll(":scope > .message-group")
     .forEach((group) => _messageWindowResizeObserver.observe(group));
+}
+
+let _olderLogLoader = null;
+// The window model only knows the items it was handed, so a server-windowed
+// payload (log_start > 0) looks like the head of history: hasOlder is false and
+// older pages became unreachable after a reload. Track the server cursor too.
+let _olderLogPagerAvailable = false;
+
+/** Wire a server-side pager for older log items (set by index.js). */
+export function setOlderLogLoader(loader) {
+  _olderLogLoader = typeof loader === "function" ? loader : null;
+}
+
+/** Tell the window whether older items still exist on the server. */
+export function setOlderLogAvailability(available) {
+  const next = !!available;
+  if (next === _olderLogPagerAvailable) return;
+  _olderLogPagerAvailable = next;
+  // Snapshots apply their messages before the cursor is known, so the render
+  // that created the window already ran: refresh the boundary indicator here
+  // instead of waiting for the next message.
+  updateMessageWindowIndicators(getChatHistoryEl());
 }
 
 async function shiftMessageWindow(direction) {
@@ -947,12 +1414,21 @@ export function loadAdjacentMessageWindow(direction) {
 
   const renderTask = _messageRenderQueue.then(async () => {
     if (generation !== _messageRenderGeneration) return false;
-    const shifted =
+    let shifted =
       direction === "older"
         ? _messageWindow.shiftOlder()
         : _messageWindow.shiftNewer();
+    if (!shifted && direction === "older" && _olderLogLoader) {
+      // Everything loaded is already on screen; ask the server for an older page.
+      const loaded = await _olderLogLoader();
+      if (loaded) shifted = _messageWindow.shiftOlder();
+    }
     if (!shifted) return false;
-    await renderMessageWindow({ preserveScroll: true, generation });
+    await renderMessageWindow({
+      preserveScroll: true,
+      prepend: direction === "older",
+      generation,
+    });
     return true;
   });
   const task = renderTask.finally(() => {
@@ -972,6 +1448,7 @@ export function scrollMessageWindowToEdge(edge) {
     const history = getChatHistoryEl();
 
     if (edge === "start") {
+      _messageWindowPinnedUp = true;
       _messageWindowFollowTail = false;
       cancelPendingScroll(history);
       if (!_messageWindow.hasOlder && _messageWindow.start === 0) {
@@ -984,6 +1461,7 @@ export function scrollMessageWindowToEdge(edge) {
       return true;
     }
 
+    _messageWindowPinnedUp = false;
     _messageWindowFollowTail = true;
     cancelPendingScroll(history);
     if (_messageWindow.isAtTail()) {
@@ -1012,8 +1490,13 @@ function updateMessageWindowIndicators(history) {
   history.dataset.messageWindowStart = String(_messageWindow.visibleStart);
   history.dataset.messageWindowEnd = String(_messageWindow.visibleEnd);
   history.dataset.messageWindowTotal = String(_messageWindow.size);
+  // Surfaced for debugging scroll reports: the loaded block size and whether the
+  // window is allowed to shift (pageSize) tell paging apart from render bugs.
+  history.dataset.messageWindowLimit = String(_messageWindow.initialLimit);
+  history.dataset.messageWindowPageSize = String(_messageWindow.pageSize);
+  history.dataset.messageWindowServerOlder = _olderLogPagerAvailable ? "1" : "0";
 
-  if (_messageWindow.hasOlder) {
+  if (_messageWindow.hasOlder || _olderLogPagerAvailable) {
     const older = createMessageWindowIndicator("older");
     history.insertBefore(older, history.firstChild);
   }
@@ -1128,11 +1611,13 @@ function captureMessageWindowAnchor(history) {
   const candidates = getMessageWindowAnchorCandidates(history);
   let fallback = null;
 
-  for (const element of candidates) {
+  for (let index = 0; index < candidates.length; index += 1) {
+    const element = candidates[index];
     const rect = element.getBoundingClientRect();
     if (rect.height <= 0 || rect.bottom <= historyRect.top) continue;
     const anchor = {
       identity: getMessageWindowAnchorIdentity(element),
+      index,
       offset: rect.top - historyRect.top,
     };
     if (rect.top < historyRect.bottom) return anchor;
@@ -1145,11 +1630,19 @@ function captureMessageWindowAnchor(history) {
 function restoreMessageWindowAnchor(history, anchor) {
   if (!anchor?.identity) return false;
   const historyRect = history.getBoundingClientRect();
-  const element = getMessageWindowAnchorCandidates(history).find(
-    (candidate) =>
-      getMessageWindowAnchorIdentity(candidate) === anchor.identity,
-  );
-  if (!element) return false;
+  const candidates = getMessageWindowAnchorCandidates(history);
+  const matches = [];
+  candidates.forEach((candidate, index) => {
+    if (getMessageWindowAnchorIdentity(candidate) === anchor.identity) {
+      matches.push(index);
+    }
+  });
+  // A window shift legitimately moves the same message to a different index
+  // (that is what paging in older items does), so the index is not part of the
+  // identity. It IS still the guard against a coincidental key collision: only
+  // trust the anchor when the identity is unambiguous in the new DOM.
+  if (matches.length !== 1) return false;
+  const element = candidates[matches[0]];
   const nextOffset = element.getBoundingClientRect().top - historyRect.top;
   history.scrollTop += nextOffset - anchor.offset;
   return true;
@@ -1257,11 +1750,35 @@ function getLastProcessGroup(allowCompleted = true) {
   return group;
 }
 
-function getOrCreateProcessGroup(id, allowCompleted = true, renderInfo = null) {
+function getOrCreateProcessGroup(
+  id,
+  allowCompleted = true,
+  renderInfo = null,
+  incomingNo = null,
+) {
   const groupIdentity = renderInfo?.id || id;
   // first try direct match by ID
   const byId = getChatHistoryElementById(`process-group-${groupIdentity}`);
   if (byId) return byId;
+
+  // Steps that arrive after the last group's answer still belong to that
+  // group: the answer bubble can be written before a trailing status step, and
+  // replayed/trimmed history re-adds steps once their DOM nodes are gone.
+  // Opening a fresh container here left the steps below their own answer.
+  // A user message starts a new message-group, so the check below only reuses
+  // the group when the newest entry in the transcript is that AI block.
+  const lastGroup = getLastProcessGroup();
+  if (
+    lastGroup &&
+    isProcessGroupComplete(lastGroup) &&
+    Number.isFinite(incomingNo)
+  ) {
+    const lastContainer = getLastMessageGroup();
+    const isLastLeft = !!lastContainer?.querySelector(
+      ":scope > .ai-container.has-process-group",
+    );
+    if (isLastLeft) return lastGroup;
+  }
 
   // if not found, try to find the last process group
   const existing = getLastProcessGroup(allowCompleted);
@@ -1314,7 +1831,8 @@ export function drawProcessStep({
   ...additional
 }) {
   // group and steps DOM elements
-  const stepId = `process-step-${id}`;
+  // Type-scoped: a subordinate response shares the GEN record's id and must not overwrite the GEN step
+  const stepId = `process-step-${log.type}-${id}`;
   let step = getChatHistoryElementById(stepId);
 
   const renderInfo = log[PROCESS_GROUP_RENDER_INFO];
@@ -1324,6 +1842,7 @@ export function drawProcessStep({
       id,
       allowCompletedGroup,
       renderInfo,
+      Number(log?.no),
     );
   if (renderInfo) {
     // A later process step can promote a previously standalone live utility
@@ -1360,12 +1879,12 @@ export function drawProcessStep({
     step.setAttribute("data-step-id", String(id));
     step.setAttribute("data-agent-number", log.agentno);
 
-    // set timestamp attribute (convert to milliseconds for duration calculation)
+    // Milliseconds for duration calculation. `timeToMs` normalises the three
+    // shapes the log can carry; a bare `timestamp * 1000` produced "NaN" for an
+    // ISO string and multiplied an already-millisecond value by 1000.
     if (log.timestamp) {
-      step.setAttribute(
-        "data-timestamp",
-        String(Math.round(log.timestamp * 1000)),
-      );
+      const startedMs = timeToMs(log.timestamp);
+      if (startedMs) step.setAttribute("data-timestamp", String(Math.round(startedMs)));
     }
 
     // apply step classes
@@ -1582,9 +2101,25 @@ function renderProcessStepDetail({
   };
 }
 
+/**
+ * True when removing this step's detail would move text the reader is looking at:
+ * the step sits above the viewport and `#chat-history` has `overflow-anchor: none`,
+ * so the browser will not compensate.
+ */
+function stepIsAboveViewport(step) {
+  const history = getChatHistoryEl();
+  if (!history || !step || !history.contains(step)) return false;
+  return step.getBoundingClientRect().bottom <= history.getBoundingClientRect().top + 1;
+}
+
 function discardProcessStepDetail(step, { force = false } = {}) {
   if (!step) return;
+  // Collapsing or emptying a step above the viewport shrinks the content the
+  // reader already scrolled past; the view then slides up under them. Keep the
+  // detail until they scroll back to it.
+  if (!force && stepIsAboveViewport(step)) return;
   const remove = () => {
+    if (!force && stepIsAboveViewport(step)) return;
     if (!force && step.classList.contains("expanded")) return;
     if (
       force &&
@@ -1608,6 +2143,25 @@ function adjustStepContent(content) {
   return content;
 }
 
+/**
+ * Apply a collapse/expand toggle.
+ *
+ * Collapsing a step above the viewport removes height the reader already scrolled
+ * past, and the detail node is dropped 250 ms later. `#chat-history` uses native
+ * scroll anchoring, so the browser compensates for that; correcting it here as
+ * well moved the view twice, the opposite direction (measured after anchoring was
+ * enabled). The "never discard detail above the viewport" guard lives in
+ * `discardProcessStepDetail`.
+ */
+function preserveScrollAcrossCollapse(step, mutate) {
+  const history = getChatHistoryEl();
+  if (!history || !step || !history.contains(step)) {
+    mutate();
+    return;
+  }
+  mutate();
+}
+
 function toggleStepCollapse(step, expanded) {
   if (!step) return;
 
@@ -1617,16 +2171,23 @@ function toggleStepCollapse(step, expanded) {
   }
   nextExpanded = Boolean(nextExpanded);
 
-  step.classList.toggle("expanded", nextExpanded);
+  const apply = () => {
+    step.classList.toggle("expanded", nextExpanded);
 
-  if (nextExpanded) {
-    if (step.querySelector(".process-step-detail-scroll")) return null;
-    return materializeProcessStepDetail(step);
-  }
+    if (nextExpanded) {
+      if (step.querySelector(".process-step-detail-scroll")) return null;
+      return materializeProcessStepDetail(step);
+    }
 
-  const scroller = step.querySelector(".process-step-detail-scroll");
-  if (scroller) scroller.scrollTop = 0;
-  discardProcessStepDetail(step);
+    const scroller = step.querySelector(".process-step-detail-scroll");
+    if (scroller) scroller.scrollTop = 0;
+    discardProcessStepDetail(step);
+    return undefined;
+  };
+
+  // Expanding grows content below the step, which never shifts what the user is
+  // reading; only the collapse path needs compensation.
+  return nextExpanded ? apply() : preserveScrollAcrossCollapse(step, apply);
 }
 
 function materializeProcessStepDetail(step) {
@@ -1695,6 +2256,7 @@ export function _drawMessage({
   latex = false,
   mainClass = "",
   smoothStream = false,
+  streaming = false,
 }) {
   // Find existing message div or create new one
   let messageDiv = messageContainer.querySelector(".message");
@@ -1743,7 +2305,10 @@ export function _drawMessage({
 
   // reapply scroll position or autoscroll
   bodyDiv.dataset.scrollStabilization = "1";
-  const scroller = new Scroller(bodyDiv, { smooth: !isMassRender() });
+  // Responses grow in the chat viewport; their body has no independent scroll area.
+  const scroller = mainClass === "message-agent-response"
+    ? null
+    : new Scroller(bodyDiv, { smooth: !isMassRender() });
 
   const contentText = String(content ?? "");
   const lazyContent =
@@ -1757,6 +2322,7 @@ export function _drawMessage({
     markdown,
     latex,
     smoothStream,
+    streaming,
   };
 
   if (lazyContent) {
@@ -1785,9 +2351,11 @@ export function _drawMessage({
   }
 
   // reapply scroll position or reset for collapsed
-  messageDiv.classList.contains("expanded")
-    ? scroller.reApplyScroll()
-    : (bodyDiv.scrollTop = 0);
+  if (scroller) {
+    messageDiv.classList.contains("expanded")
+      ? scroller.reApplyScroll()
+      : (bodyDiv.scrollTop = 0);
+  }
 
   return messageDiv;
 }
@@ -1796,10 +2364,11 @@ function renderStandaloneMessageContent({
   bodyDiv,
   content,
   kvps,
-  contentClasses,
+  contentClasses = [],
   markdown,
   latex,
   smoothStream,
+  streaming = false,
 }) {
   drawKvpsIncremental(bodyDiv, kvps);
   if (!content || !content.trim()) {
@@ -1807,7 +2376,53 @@ function renderStandaloneMessageContent({
     return;
   }
 
+  // Streaming responses arrive with kvps.finished === false. Markdown parsing +
+  // sanitising the whole answer on every state push is O(n) and grows with the
+  // reply, so stream append-only plain text and do the markdown pass once when
+  // the item finishes.
+  if (markdown && streaming) {
+    const responseContainer = bodyDiv.closest(".process-group-response");
+    if (responseContainer) responseContainer.setAttribute("data-response-pending", "1");
+    let streamDiv = bodyDiv.querySelector(".msg-content[data-streaming='1']");
+    if (!streamDiv) {
+      bodyDiv.querySelectorAll(".msg-content").forEach((node) => node.remove());
+      streamDiv = document.createElement("div");
+      streamDiv.className = `msg-content ${contentClasses.join(" ")}`;
+      streamDiv.style.whiteSpace = "pre-wrap";
+      streamDiv.dataset.streaming = "1";
+      bodyDiv.appendChild(streamDiv);
+    }
+    const previous = streamDiv.textContent || "";
+    const applyStream = () => {
+      // Re-read at apply time: the deferral may fire long after this push.
+      const current = streamDiv.textContent || "";
+      if (content.startsWith(current)) {
+        // Append-only: one text node, no parse, no DOM rebuild. Appending does not
+        // invalidate a selection anchored earlier in the node, so it is always safe.
+        const node =
+          streamDiv.firstChild ||
+          streamDiv.appendChild(document.createTextNode(""));
+        node.appendData(content.slice(current.length));
+        return;
+      }
+      streamDiv.textContent = content;
+    };
+    if (!content.startsWith(previous) && hasSelectionInside(streamDiv)) {
+      // Never DROP a rewrite just because the reader has text selected: before,
+      // this returned without applying anything, so the transcript silently
+      // diverged from the log until the next push. Defer until the selection ends.
+      queueContentRender(streamDiv, applyStream);
+      return;
+    }
+    applyStream();
+    return;
+  }
+
   if (markdown) {
+    // Finished (or non-streaming) content: drop the streaming node, clear the
+    // pending flag so the group can complete, and render markdown once.
+    bodyDiv.querySelectorAll(".msg-content[data-streaming='1']").forEach((node) => node.remove());
+    bodyDiv.closest(".process-group-response")?.removeAttribute("data-response-pending");
     let contentDiv = bodyDiv.querySelector(".msg-content");
     if (!contentDiv || contentDiv.tagName === "PRE") {
       contentDiv?.remove();
@@ -1870,6 +2485,39 @@ function estimateKvpTextSize(kvps) {
 export { addBlankTargetsToLinks };
 
 /**
+ * Safe client-side plain-text fallback renderer for when custom or built-in handlers throw.
+ *
+ * @param {Record<string, any>} [args]
+ * @returns {MessageHandlerResult}
+ */
+export function drawClientTextFallback(args = {}) {
+  const { id = String(Date.now()), type = "message", heading, content, kvps } = args;
+  const contentText = typeof content === "string"
+    ? content
+    : (content != null ? JSON.stringify(content, null, 2) : "");
+  const fallbackHeading = heading || `Message (${type || "unknown"})`;
+
+  const actionButtons = contentText.trim()
+    ? [createActionButton("copy", "", () => copyToClipboard(contentText))].filter(Boolean)
+    : [];
+
+  const element = drawStandaloneMessage({
+    id,
+    heading: fallbackHeading,
+    content: contentText,
+    position: "left",
+    containerClasses: ["ai-container", "fallback-message-container"],
+    mainClass: "message-fallback",
+    messageClasses: ["message-ai", "message-fallback-box"],
+    contentClasses: ["msg-fallback-content"],
+    kvps: kvps || null,
+    actionButtons,
+  });
+
+  return { element, actionButtons };
+}
+
+/**
  * @param {MessageHandlerArgs & Record<string, any>} param0
  * @returns {MessageHandlerResult}
  */
@@ -1901,7 +2549,7 @@ export function drawMessageDefault({
     actionButtons,
   });
 
-  return { element };
+  return { element, actionButtons };
 }
 
 /**
@@ -1918,8 +2566,12 @@ export function drawMessageAgent({
   agentno = 0,
   ...additional
 }) {
-  const title = cleanStepTitle(heading);
-  const reservedKeys = new Set(["thoughts", "step", "reasoning", "tool_name", "tool_args", "args", "headline"]);
+  const title = cleanStepTitle(
+    /^(?:A\d+: )?Superseded$/.test(heading || "")
+      ? heading.replace("Superseded", "LLM call") : heading,
+  );
+  // `finished` is render bookkeeping (streaming vs done), never content.
+  const reservedKeys = new Set(["thoughts", "step", "reasoning", "tool_name", "tool_args", "args", "headline", "finished"]);
   let displayKvps = {};
   if (kvps?.thoughts) displayKvps["icon://lightbulb[Thoughts]"] = kvps.thoughts;
   const isResponse = kvps?.tool_name === "response";
@@ -1933,6 +2585,7 @@ export function drawMessageAgent({
     }
   }
   if (kvps?.step) displayKvps["icon://step[Step]"] = kvps.step;
+  if (kvps?.["Rubric gate"]) displayKvps["Rubric gate"] = kvps["Rubric gate"];
   const thoughtsText = String(kvps?.thoughts ?? "");
   const headerLabels = [
     kvps?.tool_name && { label: kvps.tool_name, class: "tool-name-badge" },
@@ -1963,7 +2616,6 @@ export function drawMessageAgent({
     actionButtons,
     log: arguments[0],
   });
-  if (result.kvpsTable) renderLatexText(result.kvpsTable);
   return result;
 }
 
@@ -2017,7 +2669,6 @@ export function drawMessageResponse({
   }
   let container = getChatHistoryElementById(`message-${id}`); // first check for already existing message
 
-
   // if no container found, add to previous process group if exists
   if (!container) {
     if (group) {
@@ -2029,12 +2680,18 @@ export function drawMessageResponse({
           });
       }
 
-      container = ensureChild(
-        group,
-        `#message-${id}.process-group-response`,
-        "div",
-        "process-group-response",
-      );
+      // One answer surface per group: reuse whatever response container exists,
+      // otherwise a second response item (different id) stacks a new bubble and
+      // the group can never complete.
+      const existingResponse = group.querySelector(":scope > .process-group-response");
+      container =
+        existingResponse ||
+        ensureChild(
+          group,
+          `#message-${id}.process-group-response`,
+          "div",
+          "process-group-response",
+        );
       container.id = `message-${id}`;
     }
   }
@@ -2046,6 +2703,9 @@ export function drawMessageResponse({
     messageContainer: container,
     heading: undefined,
     content,
+    // `finished: false` marks a live stream; pass it as a flag instead of kvps so
+    // the kvps table never renders bookkeeping ('finished true') in the answer.
+    streaming: kvps?.finished === false,
     kvps: undefined,
     messageClasses: [],
     contentClasses: [],
@@ -2072,7 +2732,7 @@ export function drawMessageResponse({
 
   if (group) updateProcessGroupHeader(group);
 
-  return { element: container };
+  return { element: container, actionButtons: responseActionButtons };
 }
 
 export function drawMessageModelSetupGate({ id }) {
@@ -2230,7 +2890,7 @@ export function drawMessageUser({
     ":scope > .message-text",
   );
 
-  return { element: messageContainer };
+  return { element: messageContainer, actionButtons: userActionButtons };
 }
 
 /**
@@ -2251,16 +2911,6 @@ export async function drawMessageTool({
 
   if (!tool_name) {
     return drawMessageToolSimple({ ...arguments[0] });
-  } else if (kvps._tool_name === "skills_tool") {
-    const displayKvps = { ...(kvps || {}) };
-    delete displayKvps._tool_name;
-    return drawMessageToolSimple({ ...arguments[0], code: "SKL", displayKvps });
-  } else if (kvps._tool_name === "vision_load") {
-    return drawMessageToolSimple({ ...arguments[0], code: "EYE" });
-  } else if (kvps._tool_name === "search_engine") {
-    return drawMessageToolSimple({ ...arguments[0], code: "WEB" });
-  } else if (kvps._tool_name.startsWith("memory_")) {
-    return drawMessageToolSimple({ ...arguments[0], code: "MEM" });
   }
 
   /** @type {{ tool_name: string, kvps: any, handler: Function | undefined }} */
@@ -2271,7 +2921,15 @@ export async function drawMessageTool({
   };
   await callJsExtensions("get_tool_message_handler", extData);
   if (typeof extData.handler === "function") {
-    return extData.handler(arguments[0]);
+    try {
+      const res = await extData.handler(arguments[0]);
+      if (res && (res.element || res instanceof Element)) {
+        return res.element ? res : { element: res };
+      }
+      console.warn(`[messages] get_tool_message_handler for "${tool_name}" returned invalid result; falling back to default.`);
+    } catch (err) {
+      console.error(`[messages] Error in get_tool_message_handler for "${tool_name}":`, err);
+    }
   }
   return drawMessageToolSimple({ ...arguments[0] });
 }
@@ -2527,36 +3185,6 @@ export function drawMessageHint({
   });
 
   return { element };
-}
-
-/**
- * @param {MessageHandlerArgs & Record<string, any>} param0
- * @returns {MessageHandlerResult}
- */
-export function drawMessageProgress({
-  id,
-  type,
-  heading,
-  content,
-  kvps,
-  timestamp,
-  agentno = 0,
-  ...additional
-}) {
-  const title = cleanStepTitle(heading || content);
-  let displayKvps = { ...kvps };
-
-  return drawProcessStep({
-    id,
-    title,
-    code: "HDL",
-    classes: undefined,
-    kvps: displayKvps,
-    content,
-    // contentClasses: [],
-    actionButtons: [],
-    log: arguments[0],
-  });
 }
 
 /**
@@ -2848,15 +3476,6 @@ function renderLatexElements(container) {
   });
 }
 
-function renderLatexText(container) {
-  whenKatexReady(() => {
-    globalThis.renderMathInElement(container, {
-      throwOnError: false,
-      errorCallback: () => {},
-    });
-  });
-}
-
 function convertImgFilePaths(str) {
   return str.replace(/img:\/\//g, "/api/image_get?path=");
 }
@@ -3097,6 +3716,12 @@ function scheduleStepCollapse(
   // skip already collapsed steps
   if (!stepElement.classList.contains("expanded")) return;
 
+  // Never collapse while the reader has scrolled up into the transcript: the step
+  // is very likely above the viewport, and removing its height under `overflow-anchor:
+  // none` moves the text they are reading. Resume on the next schedule instead.
+  if (_messageWindowPinnedUp) return;
+  if (stepIsAboveViewport(stepElement)) return;
+
   // Schedule the collapse
   const timeoutId = setTimeout(() => {
     stepElement.removeAttribute("data-collapse-timeout-id");
@@ -3305,7 +3930,9 @@ function updateProcessGroupHeader(group) {
   const timeMetricEl = metricsEl?.querySelector(".metric-time .metric-value");
   const startTimestamp = group.getAttribute("data-start-timestamp");
   if (timeMetricEl && startTimestamp) {
-    const date = new Date(parseFloat(startTimestamp) * 1000);
+    // `data-start-timestamp` comes from the log item and may be seconds, millis
+    // or an ISO string depending on the producer; `timeToMs` normalises all three.
+    const date = new Date(timeToMs(startTimestamp));
     const hour12 = getUserHour12();
     timeMetricEl.textContent = new Intl.DateTimeFormat(undefined, {
       hour: hour12 ? "numeric" : "2-digit",
@@ -3320,15 +3947,16 @@ function updateProcessGroupHeader(group) {
     }
   }
 
+  // `fullStartTimestamp`/`fullEndTimestamp` hold the raw log timestamps (unix
+  // seconds from paging) while `data-timestamp` is already milliseconds. One
+  // unconditional `* 1000` here mixed the two units and produced a bogus duration
+  // (or 0) depending on which branch won. `timeToMs` normalises both.
   const firstTimestampMs = group.dataset.fullStartTimestamp
-    ? Math.round(Number(group.dataset.fullStartTimestamp) * 1000)
-    : parseInt(steps[0]?.getAttribute("data-timestamp") || "0", 10);
+    ? timeToMs(group.dataset.fullStartTimestamp)
+    : timeToMs(steps[0]?.getAttribute("data-timestamp"));
   const lastTimestampMs = group.dataset.fullEndTimestamp
-    ? Math.round(Number(group.dataset.fullEndTimestamp) * 1000)
-    : parseInt(
-      steps[steps.length - 1]?.getAttribute("data-timestamp") || "0",
-      10,
-    );
+    ? timeToMs(group.dataset.fullEndTimestamp)
+    : timeToMs(steps[steps.length - 1]?.getAttribute("data-timestamp"));
   const durationText =
     isCompleted &&
     metricsEl &&
@@ -3386,19 +4014,67 @@ function updateProcessGroupHeader(group) {
 }
 
 function isProcessGroupComplete(group) {
-  // manually closed group
+  // Once a group is closed it stays closed. This must be checked FIRST: the live
+  // guard below is only needed to stop the *premature* close, and letting it
+  // override a completed group re-opened END back to a spinner whenever a plugin
+  // emitted a post-turn info step (which re-arms `progress_active`).
   if (group?.hasAttribute?.("data-group-complete")) return true;
-  // naturally completed group
+  // A live turn must never render END. `data-turn-active` mirrors the
+  // authoritative `turn_active` snapshot field (task liveness), not the display
+  // flag; without it the badge flipped to END 1.7-3.2 s in while steps kept
+  // arriving for another 13 s.
+  const historyEl = document.getElementById("chat-history");
+  if (historyEl?.dataset?.turnActive === "1") return false;
   const response = group.querySelector(".process-group-response");
-  return !!response;
+  if (!response) return false;
+  // A response bubble that is still streaming must not close the group: the
+  // header flipped to END (and the next step split into a second group) while
+  // the turn was still running.
+  if (response.getAttribute("data-response-pending") === "1") return false;
+  return true;
+}
+
+/**
+ * Repaint the transcript header for the current turn state.
+ *
+ * `isProcessGroupComplete` refuses to render END while a turn is live, but
+ * `updateProcessGroupHeader` only runs when a step is drawn. The turn-end
+ * transition therefore arrives with no step to trigger the repaint, so the header
+ * kept the last step's badge and never showed its final END + duration.
+ */
+export function refreshProcessGroupCompletion() {
+  const group = getLastProcessGroup();
+  if (!group) return;
+  updateProcessGroupHeader(group);
 }
 
 // manually complete last process group
-export function completeLastProcessGroup() {
+export function completeLastProcessGroup({ force = false } = {}) {
   const group = getLastProcessGroup();
   if (!group || isProcessGroupComplete(group)) return;
+  // A live turn must never be force-completed. `data-turn-active` is the
+  // authoritative progress flag (set from log_progress_active); without this the
+  // header showed END with a frozen 3s duration 3.2s in, while the turn ran on
+  // and kept appending steps.
+  const historyEl = document.getElementById("chat-history");
+  if (historyEl?.dataset?.turnActive === "1" && !force) return;
+  const response = group.querySelector(".process-group-response");
+  // While streaming, only an explicit force (sustained inactivity, error path)
+  // may close the group; normal callers must not end a live answer.
+  if (response?.getAttribute("data-response-pending") === "1" && !force) return;
+  response?.removeAttribute("data-response-pending");
   group.setAttribute("data-group-complete", "true");
   updateProcessGroupHeader(group);
+  if (hasJsExtensions("process_group_rendered")) {
+    const previous = _pluginGroupCompletion.get(group);
+    _pluginGroupCompletion.set(group, true);
+    if (previous !== true) {
+      void callJsExtensions("process_group_rendered", {
+        group, header: group.querySelector(".process-group-header"),
+        message: null, complete: true, event: "completed",
+      });
+    }
+  }
 }
 
 function getStepProcessGroup(step) {
@@ -3559,7 +4235,10 @@ function queueContentRender(element, render) {
   document.addEventListener("keyup", flushPendingContentRenders, true);
 }
 
-function smoothRender(element, newContent, delay = 350) {
+function smoothRender(element, newContent, delay = 90) {
+  // 350 ms was the visible "chunkiness": every stream push only set the pending
+  // HTML and one repaint per element happened per 350 ms window. With layer reuse
+  // (below) a repaint is cheap, so paint close to the push cadence instead.
   // skip on mass render
   if (isMassRender()) {
     element.innerHTML = newContent;
@@ -3579,12 +4258,24 @@ function smoothRender(element, newContent, delay = 350) {
       ":scope > div.smooth-render-visible",
     );
     if (existing) {
-      existing.classList.remove("smooth-render-visible");
-      existing.classList.add("smooth-render-invisible");
-
-      existing.addEventListener("animationend", () => existing.remove(), {
-        once: true,
-      });
+      // Streaming: reuse the visible layer instead of cross-fading a new one.
+      // One DOM layer per chunk meant ~40 layers/second and a stutter; the fade
+      // is only worth it when the text settles, not on every token batch.
+      const now = performance.now();
+      const last = Number(element.dataset.smoothLastPaint || 0);
+      const settled = now - last > 900;
+      element.dataset.smoothLastPaint = String(now);
+      if (settled) {
+        existing.classList.remove("smooth-render-visible");
+        existing.classList.add("smooth-render-invisible");
+        existing.addEventListener("animationend", () => existing.remove(), {
+          once: true,
+        });
+      } else {
+        existing.innerHTML = pending;
+        element.style.height = `${existing.scrollHeight}px`;
+        return;
+      }
     }
 
     const nextLayer = document.createElement("div");

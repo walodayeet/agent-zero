@@ -1,9 +1,10 @@
 import asyncio
 
 from agent import Agent, AgentContext, UserMessage
-from helpers import message_queue, persist_chat, projects, subagents
+from helpers import message_queue, persist_chat, projects, subagents, task_runtime
+from helpers.defer import DeferredTask, THREAD_BACKGROUND
 from helpers.errors import RepairableException
-from helpers.tool import Tool, Response
+from helpers.tool import Tool, Response, coerce_bool
 from initialize import initialize_agent
 from extensions.python.hist_add_tool_result import _90_save_tool_call_file as save_tool_call_file
 from plugins._model_config.helpers.model_config import DEFAULT_PRESET_NAME, get_configured_preset_name
@@ -131,7 +132,7 @@ def get_or_create_subordinate(
 ) -> Agent:
     requested_profile = _validate_subordinate_profile(parent, profile)
     target_context_id = str(context_id or "").strip()
-    reset_requested = str(reset).lower().strip() == "true"
+    reset_requested = coerce_bool(reset, False)
     if target_context_id and reset_requested:
         raise RepairableException(
             "`context_id` continues an existing subordinate and requires reset=false. "
@@ -219,11 +220,39 @@ def _short_label(text: str, limit: int = 80) -> str:
     return " ".join(str(text or "").split())[:limit].rstrip()
 
 
+async def _run_background_subordinate(
+    job,
+    parent: Agent,
+    subordinate: Agent,
+    message: str,
+    attachments: list[str],
+) -> None:
+    """Run a subordinate in the background and finish its task record."""
+
+    try:
+        result = await run_subordinate(parent, subordinate, message, attachments)
+    except asyncio.CancelledError:
+        task_runtime.finish_task(job, "cancelled", error="Subordinate task was cancelled.")
+        raise
+    except Exception as exc:  # noqa: BLE001 - surfaced through the task record
+        task_runtime.finish_task(job, "error", error=str(exc))
+        return
+    task_runtime.finish_task(job, "success", result=result)
+
+
 class Delegation(Tool):
 
     async def execute(self, message="", reset="", context_id="", **kwargs):
         attachments = kwargs.get("attachments")
         attachments = attachments if isinstance(attachments, list) else []
+        # Delegation is background-first: the parent decides when to wait via the
+        # `task` tool instead of blocking every call. `wait: true` keeps the old
+        # synchronous behavior for callers that need the result in this turn.
+        raw_wait = kwargs.get(
+            "wait", self.args.get("wait") if isinstance(self.args, dict) else None
+        )
+        wait = task_runtime.coerce_bool(raw_wait, False)
+        wait_explicit = raw_wait is not None and str(raw_wait).strip() != ""
         subordinate = get_or_create_subordinate(
             self.agent,
             profile=kwargs.get("profile", kwargs.get("agent_profile", "")),
@@ -232,6 +261,16 @@ class Delegation(Tool):
             name=kwargs.get("name", ""),
             message=message,
         )
+        if not wait:
+            if subordinate.context is self.agent.context:
+                if wait_explicit:
+                    # The caller asked for background work that cannot be isolated.
+                    return self.start_background(subordinate, message, attachments)
+                # Default background mode, but this legacy subordinate shares the
+                # parent context: run inline rather than failing a normal call.
+                wait = True
+            else:
+                return self.start_background(subordinate, message, attachments)
         if subordinate.context is self.agent.context:
             result = await run_subordinate(self.agent, subordinate, message, attachments)
         else:
@@ -259,10 +298,58 @@ class Delegation(Tool):
         # result
         return Response(message=result, break_loop=False, additional=additional)
 
+    def start_background(
+        self,
+        subordinate: Agent,
+        message: str,
+        attachments: list[str],
+    ) -> Response:
+        """Start the subordinate run and return a task id immediately."""
+
+        assignment = str(message or "").strip()
+        if not assignment:
+            raise RepairableException("call_subordinate requires a non-empty `message`.")
+        if subordinate.context is self.agent.context:
+            raise RepairableException(
+                "`wait: false` needs a subordinate with its own context; omit "
+                "`context_id` and set `reset: true` to start a fresh one."
+            )
+
+        job = task_runtime.register_task(
+            self.agent.context,
+            tool_name=self.name,
+            args={"message": assignment, "context_id": subordinate.context.id},
+            kind="subordinate",
+            child_context_id=subordinate.context.id,
+            canceller=self._background_canceller(subordinate),
+            parent_agent=self.agent,
+        )
+        task = DeferredTask(thread_name=THREAD_BACKGROUND)
+        job.deferred_task = task
+        subordinate.context.task = task
+        task.start_task(
+            _run_background_subordinate,
+            job,
+            self.agent,
+            subordinate,
+            assignment,
+            attachments,
+        )
+        return Response(message=task_runtime.format_started(job), break_loop=False)
+
+    def _background_canceller(self, subordinate: Agent):
+        async def cancel(job) -> None:
+            context = subordinate.context
+            task = context.task
+            if task is not None and task.is_alive():
+                task.kill()
+
+        return cancel
+
     def get_log_object(self):
         return self.agent.context.log.log(
             type="subagent",
-            heading=f"icon://communication {self.agent.agent_name}: Calling Subordinate Agent",
+            heading="icon://communication Calling Subordinate Agent",
             content="",
             kvps=self.args,
         )

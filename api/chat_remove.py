@@ -6,7 +6,9 @@ from helpers.task_scheduler import TaskScheduler
 
 class RemoveChat(ApiHandler):
     async def process(self, input: Input, request: Request) -> Output:
-        ctxid = input.get("context", "")
+        ctxid = str(input.get("context", "") or "").strip()
+        if not ctxid:
+            return Response("Missing context id", status=400)
 
         scheduler = TaskScheduler.get()
         scheduler.cancel_tasks_by_context(ctxid, terminate_thread=True)

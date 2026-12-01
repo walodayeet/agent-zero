@@ -99,7 +99,7 @@ class Session(ProtectedConnectorApiHandler):
         context_id = str(input.get("context_id") or input.get("session_id") or "").strip()
         if not context_id:
             return None, Response(status=400, response="context_id is required")
-        context = AgentContext.get(context_id)
+        context = AgentContext.resolve(context_id)
         if context is None:
             return None, Response(status=404, response="ACP session not found")
         return context, None
@@ -164,7 +164,7 @@ class Session(ProtectedConnectorApiHandler):
         new_ids = persist_chat.load_json_chats([persist_chat.export_json_chat(context)])
         if not new_ids:
             return Response(status=500, response="Could not fork ACP session")
-        fork = AgentContext.get(new_ids[0])
+        fork = AgentContext.resolve(new_ids[0])
         if fork is None:
             return Response(status=500, response="Forked ACP session could not be loaded")
 

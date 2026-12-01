@@ -1,3 +1,4 @@
+import os
 import initialize
 from helpers import dotenv, extension, runtime
 from helpers.api import csrf_protect, requires_auth
@@ -14,6 +15,13 @@ def run():
 
     PrintStyle().print("Preparing web server runtime...")
     server_runtime, host, port = prepare_web_runtime()
+
+    # If this boot never binds (a predecessor's lock, a wedged migration), dump
+    # the stacks and exit so systemd restarts a clean process instead of sitting
+    # "active" with a dead port.
+    from helpers import boot_watchdog
+
+    boot_watchdog.arm(port, host="127.0.0.1" if host in {"0.0.0.0", "::"} else host)
 
     PrintStyle().print("Initializing Agent Zero components...")
     finish_init = init_a0()
@@ -79,6 +87,19 @@ def init_a0():
     init_chats = initialize.initialize_chats()
     init_chats.result_sync()
 
+    # LiteLLM's module import costs ~7s. Pay it once on the main thread before
+    # binding the port so the first user turn does not pay it. Threaded preload
+    # is unsafe here: litellm's logging filter re-enters its module lock.
+    if os.environ.get("A0_PRELOAD_LLM_SYNC", "0") == "1":
+        try:
+            import time as _t
+            _lt = _t.perf_counter()
+            from helpers import litellm_transport
+            litellm_transport.warmup()
+            PrintStyle().print(f"[startup] litellm preload +{_t.perf_counter()-_lt:.2f}s")
+        except Exception as exc:
+            PrintStyle().warning(f"litellm preload failed: {exc}")
+
     def finish_init():
         import time as _t
         _st = _t.perf_counter()
@@ -134,6 +155,64 @@ def init_a0():
         import os as _os
         if _os.environ.get("A0_WARMUP_EXTENSIONS", "0") == "1":
             _warm_extensions()
+        # Skill frontmatter is parsed from ~240 SKILL.md files on the first prompt
+        # build of a process. That is ~0.9 s inside `message_loop_prompts_after`
+        # (RecallRelevantSkills), i.e. pure pre-LLM latency on the first turn.
+        # Populate the same cache the prompt path uses, off the request path.
+        try:
+            from helpers import skills as _skills
+
+            _skills.list_skills(None)
+            _mark("skill list warm")
+        except Exception:
+            pass
+        # The workdir listing is informational but its first scan walks the tree
+        # synchronously (~0.3-1.0 s measured) inside `message_loop_prompts_after`,
+        # i.e. on the pre-LLM path of the first turn. Render it once here so the
+        # TTL cache is already warm when the first prompt is built.
+        try:
+            import asyncio as _asyncio
+
+            from extensions.python.message_loop_prompts_after import (
+                _75_include_workdir_extras as _workdir,
+            )
+            from helpers import files as _files
+            from helpers import file_tree as _file_tree
+            from helpers import settings as _settings
+
+            _cfg = _settings.get_settings_for_prompt()
+            if _cfg.get("workdir_show"):
+                _scan = _files.get_abs_path_development(_cfg["workdir_path"])
+                _files.create_dir(_scan)
+                _value = str(
+                    _file_tree.file_tree(
+                        _scan,
+                        max_depth=_cfg["workdir_max_depth"],
+                        max_files=_cfg["workdir_max_files"],
+                        max_folders=_cfg["workdir_max_folders"],
+                        max_lines=_cfg["workdir_max_lines"],
+                        ignore=_cfg["workdir_gitignore"],
+                        output_mode=_file_tree.OUTPUT_MODE_INDENT,
+                    )
+                )
+                _workdir._TREE_CACHE[
+                    (
+                        "workdir",
+                        str(_scan),
+                        _cfg["workdir_max_depth"],
+                        _cfg["workdir_max_files"],
+                        _cfg["workdir_max_folders"],
+                        _cfg["workdir_max_lines"],
+                        _cfg["workdir_gitignore"],
+                    )
+                ] = (
+                    __import__("time").monotonic(),
+                    __import__("os").stat(_scan).st_mtime_ns,
+                    _value,
+                )
+                _mark("workdir tree warm")
+        except Exception:
+            pass
         if _os.environ.get("A0_PREBUILD_UI", "0") == "1":
             try:
                 from helpers.ui_bundler import get_ui_asset_bundle

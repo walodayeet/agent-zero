@@ -66,7 +66,7 @@ def test_skills_tool_parallel_only_for_read_actions():
 
 
 def test_search_engine_stays_serialized():
-    from tools.search_engine import SearchEngine
+    from plugins._search_engine.tools.search_engine import SearchEngine
 
     tool = object.__new__(SearchEngine)
     tool.name = "search_engine"

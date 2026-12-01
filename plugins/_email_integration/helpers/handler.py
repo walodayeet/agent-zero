@@ -196,7 +196,7 @@ async def _dispatch_message(agent: Agent, handler_cfg: dict, msg: InboundMessage
     reason = decision.reason or ""
 
     if decision.action == "continue_chat" and decision.context_id:
-        ctx = AgentContext.get(decision.context_id)
+        ctx = AgentContext.resolve(decision.context_id)
         if ctx:
             await _route_to_chat(agent, handler_cfg, msg, decision.context_id)
             return
@@ -310,7 +310,7 @@ async def _route_to_chat(
     msg: InboundMessage,
     context_id: str,
 ):
-    context = AgentContext.get(context_id)
+    context = AgentContext.resolve(context_id)
     if not context:
         return
 
@@ -382,7 +382,7 @@ async def _handle_control_email(
             )
             return True
 
-    context = AgentContext.get(target_context_id)
+    context = AgentContext.resolve(target_context_id)
     if not context:
         await _send_control_email_reply(
             handler_cfg,

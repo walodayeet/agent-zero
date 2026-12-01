@@ -47,7 +47,13 @@ def test_role_config_falls_back_to_chat(monkeypatch):
 
 
 def test_update_preset_preserves_fallback(monkeypatch):
-    preset = {"name": "P", "chat": {"name": "chat"}, "fallback": [{"name": "backup"}]}
+    preset = {
+        "name": "P",
+        "chat": {"name": "chat"},
+        "fallback": [{"name": "backup"}],
+        "roles": {"vision": {"name": "v"}},
+        "utility_models": {"judge": {"name": "j"}},
+    }
     monkeypatch.setattr(model_config, "get_presets", lambda: [preset])
     monkeypatch.setattr(model_config, "save_presets", lambda _presets: None)
     monkeypatch.setattr(
@@ -57,6 +63,8 @@ def test_update_preset_preserves_fallback(monkeypatch):
     )
     updated = model_config.update_preset_from_config("P", {})
     assert updated["fallback"] == [{"name": "backup"}]
+    assert updated["roles"] == {"vision": {"name": "v"}}
+    assert updated["utility_models"] == {"judge": {"name": "j"}}
 
 
 def test_connection_errors_are_fallback_eligible():
@@ -78,11 +86,13 @@ def test_preset_clean_and_validate_round_trip_keep_extras():
         "chat": {"provider": "other", "name": "chat"},
         "fallback": [{"provider": "other", "name": "backup"}],
         "roles": {"vision": {"provider": "other", "name": "vision"}},
+        "utility_models": {"naming": {"provider": "other", "name": "naming-model"}},
     }
     cleaned = model_config.clean_presets_for_file([preset])
     validated = model_config.validate_presets(cleaned, require_default=False)
     assert validated[0]["fallback"] == preset["fallback"]
     assert validated[0]["roles"] == preset["roles"]
+    assert validated[0]["utility_models"] == preset["utility_models"]
 
 
 def test_utility_and_vision_roles_override_slots(monkeypatch):

@@ -1,3 +1,30 @@
+const _UPSTREAM_RETRY_STATUSES = new Set([502, 503, 504]);
+const _UPSTREAM_RETRY_DELAYS_MS = [400, 1200, 2500];
+
+/**
+ * Turn an API error response into a short, human-readable message.
+ *
+ * A gateway/proxy failure (Cloudflare 502/503/504) returns an HTML error page,
+ * not JSON. That page used to be put straight into an Error and surfaced as a
+ * huge toast -- most visible on iOS, where returning to the tab triggers a
+ * reconnect while the origin is still waking up.
+ */
+function _apiErrorMessage(rawBody, status, statusText) {
+  const text = String(rawBody ?? "").trim();
+  const looksHtml = /^<!doctype|^<html|<\s*body[\s>]|<title>/i.test(text.slice(0, 400));
+  if (!text || looksHtml) {
+    const label = statusText || (status ? `HTTP ${status}` : "Request failed");
+    // 502/503/504 come from an intermediary, not from Agent Zero itself.
+    const upstream = status === 502 || status === 503 || status === 504;
+    return upstream
+      ? `${label}: the server is unreachable right now (an upstream proxy returned ${status}). It will retry automatically.`
+      : `${label}: the server returned an empty or unreadable response.`;
+  }
+  // Keep JSON/text bodies, but never more than a toast can show.
+  const single = text.replace(/\s+/g, " ");
+  return single.length > 300 ? `${single.slice(0, 300)}…` : single;
+}
+
 /**
  * Call a JSON-in JSON-out API endpoint
  * Data is automatically serialized
@@ -33,8 +60,10 @@ export async function callJsonApi(endpoint, data) {
   ctx.response = response;
 
   if (!response.ok) {
-    const error = await response.text();
-    ctx.error = new Error(error);
+    const rawError = await response.text();
+    ctx.error = new Error(
+      _apiErrorMessage(rawError, response.status, response.statusText),
+    );
 
     if (await _shouldCallApiExtensions(apiUrl)) {
       const extensions = await _getExtensions();
@@ -94,7 +123,25 @@ export async function fetchApi(url, request) {
       await extensions.callJsExtensions("fetch_api_call_before", ctx);
     }
 
-    const response = ctx.response || (await fetch(ctx.apiUrl, ctx.request));
+    const fetchNow = async () =>
+      ctx.response || (await fetch(ctx.apiUrl, ctx.request));
+
+    let response = await fetchNow();
+    // An intermediary (Cloudflare tunnel, proxy) answers 502/503/504 while the
+    // origin is still waking up -- the shape seen on iOS when returning to the
+    // tab. Retry briefly instead of surfacing a hard failure; a genuinely down
+    // server still ends up as one clean, short message.
+    if (!ctx.response && _UPSTREAM_RETRY_STATUSES.has(response.status)) {
+      for (const delay of _UPSTREAM_RETRY_DELAYS_MS) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        const retryResponse = await fetch(ctx.apiUrl, ctx.request);
+        if (!_UPSTREAM_RETRY_STATUSES.has(retryResponse.status)) {
+          response = retryResponse;
+          break;
+        }
+        response = retryResponse;
+      }
+    }
     ctx.response = response;
 
     if (await _shouldCallApiExtensions(apiUrl)) {

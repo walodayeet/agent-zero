@@ -10,7 +10,9 @@ from helpers.ws import WsHandler
 from helpers.ws_limits import A0_WS_MAX_PAYLOAD_BYTES
 from helpers.ws_manager import WsPayloadTooLargeError, WsResult
 
+import plugins._a0_connector.helpers.chat_context as connector_context
 from plugins._a0_connector.helpers.exec_config import build_exec_config
+from plugins._a0_connector.helpers.remote_tree import build_remote_tree_config
 from plugins._a0_connector.helpers.event_bridge import (
     get_context_log_entries,
     get_context_log_entry_count,
@@ -84,6 +86,11 @@ WS_FEATURES = [
 _SNAPSHOT_REPLAY_PAGE_SIZE = 50
 _TAIL_HISTORY_PAGE_SIZE = 100
 _LIVE_STREAM_PAGE_SIZE = 100
+# A streaming answer only reaches the client if the live loop re-reads the log
+# faster than the model emits. 0.5 s idle kept the socket quiet between page
+# boundaries; 60 ms matches the UI's own stream cadence.
+_LIVE_STREAM_TICK = 0.06
+_LIVE_STREAM_IDLE_TICK = 0.5
 _ATTACHMENT_METADATA_DECODE_LIMIT = 3
 
 
@@ -228,6 +235,7 @@ class WsConnector(WsHandler):
                     "transfer_protocol": TRANSFER_PROTOCOL_VERSION,
                 },
                 "exec_config": build_exec_config(),
+                "remote_tree_config": build_remote_tree_config(),
                 "remote_tools": self._remote_tool_state(sid),
             }
 
@@ -374,14 +382,14 @@ class WsConnector(WsHandler):
             clear_sid_launcher_gateway_metadata(sid)
 
     def _associate_declared_context(self, data: dict[str, Any], sid: str) -> str:
-        context_id = str(data.get("context_id", "") or "").strip()
+        context_id = connector_context.extract_context_id(data)
         if not context_id:
             return ""
 
         try:
             from agent import AgentContext
 
-            if AgentContext.get(context_id) is None:
+            if connector_context.resolve_context(context_id) is None:
                 return ""
         except Exception:
             return ""
@@ -417,7 +425,7 @@ class WsConnector(WsHandler):
     ) -> dict[str, Any] | WsResult:
         from agent import AgentContext
 
-        context_id = str(data.get("context_id", "")).strip()
+        context_id = connector_context.extract_context_id(data)
         from_sequence = int(data.get("from", 0) or 0)
         history_mode = str(data.get("history", "")).strip().lower()
         history_before = data.get("history_before")
@@ -429,7 +437,7 @@ class WsConnector(WsHandler):
                 correlation_id=data.get("correlationId"),
             )
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return WsResult.error(
                 code="CONTEXT_NOT_FOUND",
@@ -530,7 +538,7 @@ class WsConnector(WsHandler):
         data: dict[str, Any],
         sid: str,
     ) -> dict[str, Any] | WsResult:
-        context_id = str(data.get("context_id", "")).strip()
+        context_id = connector_context.extract_context_id(data)
         if not context_id:
             return WsResult.error(
                 code="MISSING_CONTEXT_ID",
@@ -550,7 +558,7 @@ class WsConnector(WsHandler):
         from plugins._a0_connector.helpers.chat_context import ConnectorContextError
 
         message = str(data.get("message", "")).strip()
-        context_id = str(data.get("context_id", "")).strip() or None
+        context_id = connector_context.extract_context_id(data) or None
         current_context_id = (
             str(data.get("current_context", data.get("current_context_id", ""))).strip()
             or None
@@ -622,6 +630,21 @@ class WsConnector(WsHandler):
             )
 
         message_id = client_message_id or data.get("correlationId") or ""
+        if message_id:
+            try:
+                if any(str(getattr(item, "id", "")) == str(message_id) for item in context.log.logs):
+                    return {
+                        "context_id": context_id,
+                        "status": "accepted",
+                        "duplicate": True,
+                        "correlationId": data.get("correlationId"),
+                    }
+            except Exception:
+                pass
+
+        from helpers import task_runtime
+        task_runtime.resume_wakes(context)
+
         context.log.log(
             type="user",
             heading="",
@@ -636,6 +659,7 @@ class WsConnector(WsHandler):
                 context_id=context_id,
                 message=message,
                 attachments=attachments,
+                message_id=message_id,
             )
         )
 
@@ -654,7 +678,7 @@ class WsConnector(WsHandler):
         from helpers import message_queue as mq
         from helpers.state_monitor_integration import mark_dirty_for_context
 
-        context_id = str(data.get("context_id", data.get("context", ""))).strip()
+        context_id = connector_context.extract_context_id(data)
         message = str(data.get("message", data.get("text", ""))).strip()
         client_message_id = str(data.get("client_message_id", data.get("item_id", ""))).strip()
         raw_attachments = list(data.get("attachments", [])) if isinstance(data.get("attachments"), list) else []
@@ -678,7 +702,7 @@ class WsConnector(WsHandler):
                 correlation_id=data.get("correlationId"),
             )
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return WsResult.error(
                 code="CONTEXT_NOT_FOUND",
@@ -711,7 +735,7 @@ class WsConnector(WsHandler):
         from helpers import message_queue as mq
         from helpers.state_monitor_integration import mark_dirty_for_context
 
-        context_id = str(data.get("context_id", data.get("context", ""))).strip()
+        context_id = connector_context.extract_context_id(data)
         item_id = str(data.get("item_id", "") or "").strip() or None
         if not context_id:
             return WsResult.error(
@@ -720,7 +744,7 @@ class WsConnector(WsHandler):
                 correlation_id=data.get("correlationId"),
             )
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return WsResult.error(
                 code="CONTEXT_NOT_FOUND",
@@ -748,7 +772,7 @@ class WsConnector(WsHandler):
         from helpers import message_queue as mq
         from helpers.state_monitor_integration import mark_dirty_for_context
 
-        context_id = str(data.get("context_id", data.get("context", ""))).strip()
+        context_id = connector_context.extract_context_id(data)
         item_id = str(data.get("item_id", "") or "").strip() or None
         send_all = bool(data.get("send_all", False))
         if not context_id:
@@ -758,7 +782,7 @@ class WsConnector(WsHandler):
                 correlation_id=data.get("correlationId"),
             )
 
-        context = AgentContext.get(context_id)
+        context = connector_context.resolve_context(context_id)
         if context is None:
             return WsResult.error(
                 code="CONTEXT_NOT_FOUND",
@@ -858,7 +882,7 @@ class WsConnector(WsHandler):
         try:
             from agent import AgentContext
 
-            context = AgentContext.get(context_id)
+            context = connector_context.resolve_context(context_id)
         except Exception:
             context = None
 
@@ -870,7 +894,7 @@ class WsConnector(WsHandler):
         try:
             from agent import AgentContext
 
-            context = AgentContext.get(context_id)
+            context = connector_context.resolve_context(context_id)
             return bool(context is not None and context.is_running())
         except Exception:
             return False
@@ -952,6 +976,7 @@ class WsConnector(WsHandler):
             "sid": sid,
             "tree_hash": tree_hash,
             "updated_at": snapshot.updated_at,
+            "remote_tree_config": build_remote_tree_config(),
         }
 
     def _handle_exec_op_result(
@@ -1077,13 +1102,14 @@ class WsConnector(WsHandler):
         context_id: str,
         message: str,
         attachments: list[Any],
+        message_id: str = "",
     ) -> None:
         from agent import AgentContext, UserMessage
 
         try:
             AgentContext.use(context_id)
             task = context.communicate(
-                UserMessage(message=message, attachments=attachments)
+                UserMessage(message=message, attachments=attachments, id=message_id or None)
             )
             result = await task.result()
         except Exception as exc:
@@ -1212,6 +1238,9 @@ class WsConnector(WsHandler):
         cursor = max(int(from_sequence or 0), 0)
         last_queue_signature, _ = self._queue_state_for_context_id(context_id)
         was_running = self._context_is_running(context_id)
+        # Per-sequence signature of the last event sent: an item that is still
+        # growing is re-read on every tick, so only a real change may go out.
+        emitted_signatures: dict[int, tuple[int, bool]] = {}
         try:
             if replay_history:
                 cursor = await self._replay_history_snapshots(
@@ -1225,8 +1254,19 @@ class WsConnector(WsHandler):
                     context_id,
                     after=cursor,
                     limit=_LIVE_STREAM_PAGE_SIZE,
+                    reemit_streaming=True,
                 )
                 for event in events:
+                    sequence = int(event.get("sequence") or 0)
+                    payload = event.get("data") or {}
+                    meta = payload.get("meta") or {}
+                    signature = (
+                        len(str(payload.get("text") or "")),
+                        meta.get("finished") is not False,
+                    )
+                    if emitted_signatures.get(sequence) == signature:
+                        continue
+                    emitted_signatures[sequence] = signature
                     await self.emit_to(sid, "connector_context_event", event)
                 cursor = max(cursor, int(next_cursor or cursor))
                 queue_signature, queue_items = self._queue_state_for_context_id(context_id)
@@ -1251,7 +1291,10 @@ class WsConnector(WsHandler):
                         },
                     )
                 was_running = is_running
-                await asyncio.sleep(0 if events else 0.5)
+                if events:
+                    await asyncio.sleep(_LIVE_STREAM_TICK)
+                else:
+                    await asyncio.sleep(_LIVE_STREAM_IDLE_TICK)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

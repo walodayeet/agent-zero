@@ -1,1 +1,4 @@
-Terminal session {{session}} might be still running. Check previous outputs and decide whether to reset and continue or wait for more output is needed.
+Terminal session {{session}} is still busy from the previous command.
+session {{session}} · command: {{command}} · captured so far: {{bytes}} bytes.
+
+Next step: poll it with a no-op (`echo`) to pull more output, or `reset` to drop the session. Re-running the command would stack a second job in the same shell.

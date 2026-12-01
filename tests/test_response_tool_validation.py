@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +10,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from helpers.errors import RepairableException
+from helpers.log import Log
 from tools.response import ResponseTool
 
 
@@ -59,7 +61,8 @@ async def test_response_tool_rejects_empty_arguments(args) -> None:
 
 
 @pytest.mark.asyncio
-async def test_response_tool_rejects_nested_response_args() -> None:
+async def test_response_tool_unwraps_nested_envelope_args_with_siblings() -> None:
+    """Providers echo the envelope with siblings; the answer must not be discarded."""
     tool = ResponseTool(
         None,
         "response",
@@ -74,5 +77,7 @@ async def test_response_tool_rejects_nested_response_args() -> None:
         None,
     )
 
-    with pytest.raises(RepairableException, match="non-empty top-level"):
-        await tool.execute()
+    response = await tool.execute()
+
+    assert response.message == "nested"
+    assert response.break_loop is True

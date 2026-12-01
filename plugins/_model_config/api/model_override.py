@@ -34,43 +34,51 @@ class ModelOverride(ApiHandler):
         if not context_id:
             return Response(status=400, response="Missing context_id")
 
-        ctx = AgentContext.get(context_id)
+        ctx = AgentContext.use(context_id)
         if not ctx:
             return Response(status=404, response="Context not found")
 
+        # A context is registered in ``_contexts`` BEFORE ``agent0`` is assigned
+        # (agent.py registers at the top of __init__, then constructs Agent(0) at
+        # the end). A request arriving inside that window - or a context built by
+        # a path that failed part-way - has no ``agent0`` attribute at all, and
+        # ``agent`` raised AttributeError -> HTTP 500 for the whole model
+        # picker. Every helper below already accepts ``agent=None``.
+        agent = getattr(ctx, "agent0", None)
+
         if action == "get":
             override = ctx.get_data("chat_model_override")
-            allowed = model_config.is_chat_override_allowed(ctx.agent0)
+            allowed = model_config.is_chat_override_allowed(agent)
             return {
                 "override": override,
                 "allowed": allowed,
-                "configured_preset": model_config.get_configured_preset_name(agent=ctx.agent0),
-                "effective_preset": model_config.get_effective_preset_name(ctx.agent0),
+                "configured_preset": model_config.get_configured_preset_name(agent=agent),
+                "effective_preset": model_config.get_effective_preset_name(agent),
             }
 
         elif action == "set":
-            if not model_config.is_chat_override_allowed(ctx.agent0):
+            if not model_config.is_chat_override_allowed(agent):
                 return Response(status=403, response="Per-chat override is disabled")
             override_config = input.get("override")
             if not override_config or not isinstance(override_config, dict):
                 return Response(status=400, response="Missing or invalid override config")
-            previous_embedding = model_config.get_embedding_model_config(ctx.agent0)
+            previous_embedding = model_config.get_embedding_model_config(agent)
             ctx.set_data("chat_model_override", override_config)
             save_tmp_chat(ctx)
             _notify_model_override_changed(ctx)
             _notify_embedding_if_changed(
                 previous_embedding,
-                model_config.get_embedding_model_config(ctx.agent0),
+                model_config.get_embedding_model_config(agent),
             )
             return {"ok": True, "override": override_config}
 
         elif action == "set_preset":
-            if not model_config.is_chat_override_allowed(ctx.agent0):
+            if not model_config.is_chat_override_allowed(agent):
                 return Response(status=403, response="Per-chat override is disabled")
             preset_name = input.get("preset_name", "")
             if not preset_name:
                 return Response(status=400, response="Missing preset_name")
-            previous_embedding = model_config.get_embedding_model_config(ctx.agent0)
+            previous_embedding = model_config.get_embedding_model_config(agent)
             # Verify preset exists
             preset = model_config.get_preset_by_name(preset_name)
             if not preset:
@@ -83,23 +91,23 @@ class ModelOverride(ApiHandler):
             _notify_model_override_changed(ctx)
             _notify_embedding_if_changed(
                 previous_embedding,
-                model_config.get_embedding_model_config(ctx.agent0),
+                model_config.get_embedding_model_config(agent),
             )
             return {"ok": True, "preset_name": canonical_name}
 
         elif action == "clear":
-            previous_embedding = model_config.get_embedding_model_config(ctx.agent0)
+            previous_embedding = model_config.get_embedding_model_config(agent)
             ctx.set_data("chat_model_override", None)
             save_tmp_chat(ctx)
             _notify_model_override_changed(ctx)
             _notify_embedding_if_changed(
                 previous_embedding,
-                model_config.get_embedding_model_config(ctx.agent0),
+                model_config.get_embedding_model_config(agent),
             )
             return {
                 "ok": True,
                 "override": None,
-                "effective_preset": model_config.get_configured_preset_name(agent=ctx.agent0),
+                "effective_preset": model_config.get_configured_preset_name(agent=agent),
             }
 
         return Response(status=400, response=f"Unknown action: {action}")

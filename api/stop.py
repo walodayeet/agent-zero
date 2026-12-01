@@ -5,6 +5,12 @@ from helpers.api import ApiHandler, Request, Response
 def stop_context(context: AgentContext) -> dict:
     was_running = context.is_running()
 
+    from helpers import task_runtime
+
+    # Stop must actually silence the turn: drop queued wakes and keep background
+    # completions from starting an unprompted turn seconds later.
+    task_runtime.clear_pending_wakes(context)
+    task_runtime.suppress_wakes(context)
     context.kill_process()
     context.paused = False
     context.log.set_progress("", active=False)

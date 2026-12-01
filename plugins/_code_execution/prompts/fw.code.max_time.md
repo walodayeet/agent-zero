@@ -1,1 +1,4 @@
-Returning control to agent after {{timeout}} seconds of execution. Process might be still running. Check previous outputs and decide whether to reset and continue or wait for more output is needed.
+Terminal command exceeded {{timeout}}s of execution; it may still be running.
+Output so far is included above.
+
+Next step: poll with a no-op (`echo`) to collect more, `reset` to drop it, or rerun with `wait: false` if this is a long job.

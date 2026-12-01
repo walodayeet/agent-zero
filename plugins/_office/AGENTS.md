@@ -7,6 +7,7 @@
 ## Ownership
 
 - `tools/office_artifact.py` owns the agent-facing office artifact tool.
+- The tool logs its message with an `icon://description` gerund headline naming the action and document name, such as `Office: Reading report.odt`; `extensions/webui/get_tool_message_handler/` owns the `OFF` badge presentation with the document-blue accent shared with the `DOC` family; `extensions/webui/page-head/` loads the badge styles.
 - `helpers/` owns artifact editing, canvas context, document storage, LibreOffice runtime, and presentation writing.
 - `api/` owns office session and WebSocket handlers.
 - `hooks.py`, `prompts/`, `skills/`, `extensions/`, and `webui/` own lifecycle behavior, prompts, skill guidance, hooks, and office panel UI.
@@ -18,6 +19,7 @@
 - Atomic writes preserve the existing file mode and owner/group; Rename and Save As inherit them from the source. Temporary files and new files from atomic writes start private (0600). Metadata failures must leave the original untouched.
 - Version backups use private files (0600) inside a process-owned private directory (0700); `ensure_dirs` also restricts existing backup directories.
 - Keep LibreOffice operations bounded to intended workspaces and artifact paths.
+- LibreOffice conversions and validations are blocking subprocesses (up to `CONVERT_TIMEOUT_SECONDS`). Async callers must use the `libreoffice.avalidate_docx`/`avalidate_odf`/`aconvert_document` wrappers, which offload through `helpers.blocking.run_blocking`, so document work cannot stall the agent event loop. Sync `validate_*`/`convert_document` stay available for tests and synchronous callers.
 - Route APT commands through `system_packages.run_runtime_apt`; Kali repairs must use the build's snapshot when resolving LibreOffice/UNO dependencies.
 - Do not expose document contents or temporary files beyond intended UI/tool flows.
 - `office_artifact` reads canonical args `target_format` (export), `open_in_canvas`/`open_in_desktop` (UI intent); legacy aliases `export_format`, `open_canvas`, `open_desktop`, `open_document`, `desktop` still work. Edit operations also read legacy input kwargs: `text`/`value`/`body` for `content`, `old`/`old_text` for `find`, `new`/`new_text`/`replacement` for `replace`, `add_lines`/`append_lines` for append-content, and `edit`/`edits`/`update`/`patch` wrapper kwargs carrying the structured spec. Document only canonical args in model-facing prompts.

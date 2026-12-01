@@ -138,7 +138,7 @@ async def send_message(
 
     context: AgentContext | None = None
     if chat_id:
-        context = AgentContext.get(chat_id)
+        context = AgentContext.use(chat_id)
         if not context:
             return ToolError(error="Chat not found", chat_id=chat_id)
         else:
@@ -233,7 +233,7 @@ async def finish_chat(
     if not chat_id:
         return ToolError(error="Chat ID is required", chat_id="")
 
-    context = AgentContext.get(chat_id)
+    context = AgentContext.use(chat_id)
     if not context:
         return ToolError(error="Chat not found", chat_id=chat_id)
     else:

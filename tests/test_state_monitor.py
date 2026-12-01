@@ -8,10 +8,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
-def test_state_monitor_defaults_to_ten_pushes_per_second() -> None:
+def test_state_monitor_batching_stays_below_response_stream_cadence() -> None:
     from helpers.state_monitor import StateMonitor
 
-    assert StateMonitor().debounce_seconds == 0.1
+    assert StateMonitor().debounce_seconds == 0.025
 
 
 @pytest.mark.asyncio
@@ -135,6 +135,7 @@ async def test_collection_delta_tracks_full_and_stream_dirty_waves(monkeypatch) 
             "log_version": request.log_from,
             "log_progress": "",
             "log_progress_active": False,
+            "turn_active": False,
             "paused": False,
             "notifications": [],
             "notifications_guid": "notifications",
@@ -200,3 +201,92 @@ async def test_collection_delta_tracks_full_and_stream_dirty_waves(monkeypatch) 
     assert emitted[0]["tasks"] is None
     assert emitted[1]["contexts"] == []
     assert emitted[2]["contexts"] == []
+
+
+@pytest.mark.asyncio
+async def test_log_reset_forces_a_full_window_push(monkeypatch) -> None:
+    """After `log.reset()` the client cursor belongs to the old log.
+
+    Compaction resets the chat log: a new guid and item numbering restarting at
+    0. An incremental push (`log_from` = old version) would serialize an empty
+    window and the WebUI would keep a half-rendered answer until the chat is
+    reopened. The push must switch to a full window instead.
+    """
+    import asyncio
+
+    import helpers.state_monitor as state_monitor_module
+    from helpers.state_monitor import StateMonitor
+    from helpers.state_snapshot import StateRequestV1
+
+    namespace, sid = "/ws", "sid-reset"
+    identity = (namespace, sid)
+    requests: list[int] = []
+    emitted: list[dict] = []
+
+    class FakeContext:
+        class Log:
+            guid = "guid-new"
+
+        log = Log()
+
+    class FakeAgentContext:
+        @staticmethod
+        def get(_ctxid):
+            return FakeContext()
+
+    monkeypatch.setattr("agent.AgentContext", FakeAgentContext, raising=False)
+
+    async def fake_snapshot(*, request, include_collections=True):
+        requests.append(request.log_from)
+        logs = [] if request.log_from else [{"no": 0, "type": "response", "content": "hi"}]
+        return {
+            "deselect_chat": False,
+            "context": request.context or "",
+            "contexts": [] if include_collections else None,
+            "tasks": [] if include_collections else None,
+            "logs": logs,
+            "log_guid": FakeContext.Log.guid,
+            "log_version": 1 if request.log_from else 4,
+            "log_start": 0,
+            "log_progress": "",
+            "log_progress_active": False,
+            "turn_active": False,
+            "paused": False,
+            "notifications": [],
+            "notifications_guid": "n",
+            "notifications_version": 0,
+        }
+
+    class FakeManager:
+        def __init__(self, loop):
+            self._dispatcher_loop = loop
+
+        async def emit_to(self, _namespace, _sid, _event_type, payload, **_kwargs):
+            emitted.append(payload["snapshot"])
+
+    monitor = StateMonitor(debounce_seconds=60.0)
+    monitor.bind_manager(FakeManager(asyncio.get_running_loop()))
+    monitor.register_sid(namespace, sid)
+    monitor.update_projection(
+        namespace,
+        sid,
+        request=StateRequestV1(
+            context="ctx-reset", log_from=600, notifications_from=0, timezone="UTC"
+        ),
+        seq_base=1,
+    )
+    monkeypatch.setattr(state_monitor_module, "build_snapshot_from_request", fake_snapshot)
+
+    # The projection has never seen this log: first push records the guid.
+    monitor.mark_dirty(namespace, sid)
+    await monitor._flush_push(identity)
+    assert monitor._projections[identity].log_guid == "guid-new"
+
+    # Reset the log guid, then push again: the request must be rebuilt from 0.
+    monkeypatch.setattr(FakeContext.Log, "guid", "guid-next", raising=False)
+    monitor.mark_dirty(namespace, sid)
+    await monitor._flush_push(identity)
+
+    assert requests[-1] == 0
+    assert emitted[-1]["logs"], "reset push must carry a full window"
+    assert monitor._projections[identity].log_guid == "guid-next"

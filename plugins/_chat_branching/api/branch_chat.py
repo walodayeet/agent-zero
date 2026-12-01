@@ -102,7 +102,7 @@ class BranchChat(ApiHandler):
         if log_no is None:
             return Response("Missing log_no", 400)
 
-        context = AgentContext.get(ctxid)
+        context = AgentContext.use(ctxid)
         if not context:
             return Response("Context not found", 404)
 

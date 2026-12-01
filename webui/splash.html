@@ -37,6 +37,8 @@
     <script>
         (() => {
             const APP_DOCUMENT_PATH = "/ui/index"
+            const EXPECTED_UI_VERSION = "__A0_UI_VERSION__"
+            const CONTROLLER_VERSION_TIMEOUT_MS = 1500
             const ACTIVATION_TIMEOUT_MS = 8000
             const CACHE_TIMEOUT_MS = 10000
             const FALLBACK_TIMEOUT_MS = 15000
@@ -181,11 +183,52 @@
                 }), CACHE_TIMEOUT_MS, "Asset cache preparation")
             }
 
+            const readControllerVersion = () =>
+                new Promise((resolve) => {
+                    const controller = navigator.serviceWorker?.controller
+                    if (!controller) return resolve("")
+                    const channel = new MessageChannel()
+                    const timer = setTimeout(() => resolve(""), CONTROLLER_VERSION_TIMEOUT_MS)
+                    channel.port1.onmessage = (event) => {
+                        clearTimeout(timer)
+                        resolve(String(event.data?.version || ""))
+                    }
+                    try {
+                        controller.postMessage({ type: "get-ui-bundle-version" }, [channel.port2])
+                    } catch (_error) {
+                        clearTimeout(timer)
+                        resolve("")
+                    }
+                })
+
             const initialize = async () => {
                 if (!navigator.serviceWorker) {
                     bundleReady = true
                     resolveBundleReady()
                     return
+                }
+                // First visit: nothing controls this document, so priming a
+                // worker cannot speed up (or affect) the load in progress.
+                // Release the app before the ~500 KB bundle download instead of
+                // holding first paint hostage to a cache the next navigation
+                // needs, not this one. Registration and priming run detached
+                // below for that next visit.
+                const hasController = Boolean(navigator.serviceWorker.controller)
+                if (!hasController) {
+                    bundleReady = true
+                    resolveBundleReady()
+                } else {
+                    // If the controlling worker already serves this exact UI
+                    // version, skip the multi-MB bundle download entirely: release
+                    // the app now and let the worker answer module fetches from its
+                    // persisted cache. Payload only matters when versions differ.
+                    const version = await readControllerVersion()
+                    if (version && EXPECTED_UI_VERSION && version === EXPECTED_UI_VERSION) {
+                        controllerHasBundle = true
+                        bundleReady = true
+                        resolveBundleReady()
+                        return
+                    }
                 }
                 const response = await fetch("/ui/asset-bundle", {
                     cache: "no-cache",
@@ -207,7 +250,10 @@
                     location.origin,
                 ).href
 
-                const previousWorker = navigator.serviceWorker.controller
+                // Pinned to the decision made before the fetch: a worker that
+                // claimed this document mid-load must not pull us back onto the
+                // blocking prime path after the app was already released.
+                const previousWorker = hasController ? navigator.serviceWorker.controller : null
                 if (previousWorker) {
                     // Update the current controller's in-memory map before app
                     // modules load, closing its stale-cache window.
@@ -215,6 +261,15 @@
                     controllerHasBundle = true
                 } else {
                     controllerHasBundle = true
+                }
+
+                if (!previousWorker) {
+                    navigator.serviceWorker
+                        .register(expectedWorkerUrl, { scope: "/", updateViaCache: "none" })
+                        .then((registration) => waitForExpectedWorker(registration, expectedWorkerUrl))
+                        .then((worker) => sendBundle(worker, bundle, false))
+                        .catch((error) => console.warn("WebUI bootstrap cache unavailable.", error))
+                    return
                 }
 
                 const registration = await navigator.serviceWorker.register(expectedWorkerUrl, {

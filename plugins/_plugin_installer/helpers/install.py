@@ -296,10 +296,22 @@ def update_from_git(plugin_name: str) -> dict:
 
 
 def run_install_hook(plugin_name: str):
-    return plugins.call_plugin_hook(plugin_name, "install")
+    try:
+        from helpers import plugin_signature
+
+        plugin_dir = plugins.find_plugin_dir(plugin_name)
+        if plugin_dir:
+            plugin_signature.enforce_policy(plugin_dir)
+    except ValueError:
+        raise
+    result = plugins.call_plugin_hook(plugin_name, "install")
+    plugins.post_install(plugin_name)
+    return result
 
 def run_pre_update_hook(plugin_name: str):
-    return plugins.call_plugin_hook(plugin_name, "pre_update")
+    result = plugins.call_plugin_hook(plugin_name, "pre_update")
+    plugins.post_install(plugin_name)
+    return result
 
 def get_plugin_hub_index(force: bool = False) -> dict[str, Any]:
     """Return the plugin index plus installed Plugin Hub keys."""

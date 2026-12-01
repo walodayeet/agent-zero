@@ -29,7 +29,7 @@ class SkillsImportPreview(ApiHandler):
         ctxid = request.form.get("ctxid", "")
         if not ctxid:
             return {"success": False, "error": "No context id provided"}
-        _context = self.use_context(ctxid)
+        _context = self.use_context(ctxid, create_if_not_exists=False)
 
         conflict = (request.form.get("conflict", "skip") or "skip").strip().lower()
         if conflict not in ("skip", "overwrite", "rename"):

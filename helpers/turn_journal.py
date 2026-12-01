@@ -24,7 +24,11 @@ def append(context_id: str, event: str, **fields) -> None:
         return
     try:
         path = _path(context_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        # The journal lives inside the chat folder, so a missing folder means the
+        # chat was deleted (or never saved). mkdir() here resurrected an empty
+        # folder for a chat that was removed while its turn was still finishing.
+        if not path.parent.is_dir():
+            return
         record = {"ts": round(time.time(), 6), "event": event, **fields}
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, separators=(",", ":")) + "\n")
@@ -78,8 +82,15 @@ def compact(context_id: str, keep: int | None = None) -> None:
         if len(starts) <= limit:
             return
         cut = starts[-limit]
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines[cut:]) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = path.parent / f".tmp_{path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
+        try:
+            tmp.write_text("\n".join(lines[cut:]) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
     except Exception:
         pass

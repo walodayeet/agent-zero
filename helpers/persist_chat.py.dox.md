@@ -40,6 +40,8 @@
 ## Runtime Contracts
 
 - `saved_chat_ids()` is cached against the chats directory mtime; creating or removing a chat folder invalidates it. The returned set is always a copy.
+- Sidebar metadata never uses the context id as the display name. `_chat_meta_from_data()` and `_chat_meta_from_context()` emit `name: ""` when a chat has none, so `chats-store.js::displayName()` falls back to `Chat #N`. Returning the id there surfaced a raw UUID in the sidebar (chats persisted before naming existed).
+- `refresh_chat_index()` re-derives a row whose cached `meta.name` still equals its context id, even when the `chat.json` signature is unchanged; otherwise the stale UUID survives every restart. Covered by `tests/test_chat_index_lazy.py`.
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion, settings/state persistence, scheduler state.

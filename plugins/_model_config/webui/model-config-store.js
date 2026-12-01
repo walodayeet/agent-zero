@@ -65,6 +65,7 @@ function presetAdditiveFields(preset) {
   for (const key of ['fallback', 'roles']) {
     if (preset && preset[key] !== undefined) extras[key] = clonePlain(preset[key]);
   }
+  if (preset && preset.utility_models !== undefined) extras.utility_models = clonePlain(preset.utility_models);
   return extras;
 }
 
@@ -222,6 +223,14 @@ export const store = createStore("modelConfig", {
   _modelsSummaryPromise: null,
   presetEditorInitialName: DEFAULT_PRESET_NAME,
   _presetEditorSelectionPinned: false,
+  presetEditor: null,
+
+  get selectedPreset() {
+    return this.presetEditor?.selectedPreset || null;
+  },
+  get activePreset() {
+    return this.selectedPreset;
+  },
 
   // Switcher state (from mixin)
   ...switcherState,
@@ -371,7 +380,7 @@ export const store = createStore("modelConfig", {
       || presets[0]
       || null;
 
-    return {
+    const editor = {
       presets,
       selectedKey: initial?._key ?? null,
       get selectedPreset() {
@@ -463,6 +472,9 @@ export const store = createStore("modelConfig", {
         globalThis.justToast?.('Presets reset to default.', 'info');
       },
     };
+
+    store.presetEditor = editor;
+    return editor;
   },
 
   async loadGlobalPresets() {

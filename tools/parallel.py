@@ -1,4 +1,4 @@
-from helpers.tool import Tool, Response
+from helpers.tool import Tool, Response, coerce_bool
 from helpers import parallel_tools
 from helpers.strings import sanitize_string
 
@@ -46,16 +46,22 @@ class ParallelTool(Tool):
             all_job_ids = [*job_ids, *started_job_ids]
 
             if not all_job_ids:
+                # Echo what actually arrived: a provider that nested the calls one
+                # level deeper (or truncated the payload) repeated the same shape
+                # across seven calls because the error never named the problem.
                 return Response(
                     message=(
-                        "Error: provide `tool_calls` to start parallel jobs, "
-                        "or `job_ids` to await/cancel existing jobs."
+                        "Error: no callable payload reached this call "
+                        f"({parallel_tools.tool_call_arg_hint(args)}). `parallel` needs a "
+                        "flat `tool_calls` array, and the arguments payload may have been "
+                        "truncated — resend with fewer/smaller calls rather than "
+                        "re-reading its schema."
                     ),
                     break_loop=False,
                 )
 
             wait_default = action not in {"start", "background", "collect"}
-            wait = parallel_tools.coerce_bool(args.get("wait"), wait_default)
+            wait = coerce_bool(args.get("wait"), wait_default)
             if action in {"await", "wait"}:
                 wait = True
 
@@ -92,7 +98,8 @@ class ParallelTool(Tool):
             )
             self._collect_job_ids = [result["job_id"] for result in results]
             return Response(
-                message=parallel_tools.format_parallel_results(results),
+                message=parallel_tools.format_parallel_results(results)
+                + parallel_tools.salvaged_call_note(),
                 break_loop=False,
             )
         except ValueError as exc:

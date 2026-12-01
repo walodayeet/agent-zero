@@ -449,7 +449,7 @@ def activate_project(context_id: str, name: str, *, mark_dirty: bool = True):
     from agent import AgentContext
 
     data = load_edit_project_data(name)
-    context = AgentContext.get(context_id)
+    context = AgentContext.use(context_id)
     if context is None:
         raise Exception("Context not found")
     display_name = str(data.get("title", name))
@@ -472,7 +472,7 @@ def activate_project(context_id: str, name: str, *, mark_dirty: bool = True):
 def deactivate_project(context_id: str, *, mark_dirty: bool = True):
     from agent import AgentContext
 
-    context = AgentContext.get(context_id)
+    context = AgentContext.use(context_id)
     if context is None:
         raise Exception("Context not found")
     context.set_data(CONTEXT_DATA_KEY_PROJECT, None)
@@ -489,10 +489,22 @@ def deactivate_project(context_id: str, *, mark_dirty: bool = True):
 
 def reactivate_project_in_chats(name: str):
     from agent import AgentContext
+    from helpers.dotenv import env_flag
 
+    matched_ids = set()
     for context in AgentContext.all():
         if context.get_data(CONTEXT_DATA_KEY_PROJECT) == name:
-            activate_project(context.id, name, mark_dirty=False)
+            matched_ids.add(context.id)
+
+    if env_flag("A0_LAZY_CHATS"):
+        for row in persist_chat.indexed_chat_outputs():
+            proj = row.get("project")
+            proj_name = proj.get("name") if isinstance(proj, dict) else proj
+            if proj_name == name and row.get("id"):
+                matched_ids.add(str(row["id"]))
+
+    for ctx_id in matched_ids:
+        activate_project(ctx_id, name, mark_dirty=False)
 
     from helpers.state_monitor_integration import mark_dirty_all
     mark_dirty_all(reason="projects.reactivate_project_in_chats")
@@ -500,10 +512,22 @@ def reactivate_project_in_chats(name: str):
 
 def deactivate_project_in_chats(name: str):
     from agent import AgentContext
+    from helpers.dotenv import env_flag
 
+    matched_ids = set()
     for context in AgentContext.all():
         if context.get_data(CONTEXT_DATA_KEY_PROJECT) == name:
-            deactivate_project(context.id, mark_dirty=False)
+            matched_ids.add(context.id)
+
+    if env_flag("A0_LAZY_CHATS"):
+        for row in persist_chat.indexed_chat_outputs():
+            proj = row.get("project")
+            proj_name = proj.get("name") if isinstance(proj, dict) else proj
+            if proj_name == name and row.get("id"):
+                matched_ids.add(str(row["id"]))
+
+    for ctx_id in matched_ids:
+        deactivate_project(ctx_id, mark_dirty=False)
 
     from helpers.state_monitor_integration import mark_dirty_all
     mark_dirty_all(reason="projects.deactivate_project_in_chats")

@@ -21,8 +21,8 @@ class CreateChat(ApiHandler):
         current_ctxid = input.get("current_context", "") # current context id
         new_ctxid = input.get("new_context", guids.generate_id()) # given or new guid
 
-        # context instance - get or create
-        current_context = AgentContext.get(current_ctxid)
+        # context instance - get or hydrate lazy chat from disk
+        current_context = AgentContext.use(current_ctxid) if current_ctxid else None
 
         # get/create new context
         new_context = self.use_context(new_ctxid)

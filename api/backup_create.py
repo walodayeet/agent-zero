@@ -1,6 +1,6 @@
 from helpers.api import ApiHandler, Request, Response, send_file
 from helpers.backup import BackupService
-from helpers.persist_chat import save_tmp_chats
+from helpers.persist_chat import save_tmp_chats_async
 
 
 class BackupCreate(ApiHandler):
@@ -31,8 +31,8 @@ class BackupCreate(ApiHandler):
                     else:
                         include_patterns.append(line)
 
-            # Save all chats to the chats folder
-            save_tmp_chats()
+            # Save all chats to the chats folder (waits for in-flight writes)
+            await save_tmp_chats_async()
 
             # Create backup service and generate backup
             backup_service = BackupService()

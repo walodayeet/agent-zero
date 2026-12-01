@@ -1,5 +1,6 @@
 """POST /api/plugins/_a0_connector/v1/model_switcher."""
 from __future__ import annotations
+import plugins._a0_connector.helpers.chat_context as connector_context
 
 import time
 from typing import Callable
@@ -105,8 +106,8 @@ class ModelSwitcher(connector_base.ProtectedConnectorApiHandler):
         from plugins._model_config.helpers import model_config
 
         action = str(input.get("action", "get")).strip() or "get"
-        context_id = str(input.get("context_id", "")).strip()
-        context = AgentContext.get(context_id) if context_id else None
+        context_id = connector_context.extract_context_id(input)
+        context = connector_context.resolve_context(context_id) if context_id else None
         agent = getattr(context, "agent0", None) if context is not None else None
 
         def build_state() -> dict[str, object]:

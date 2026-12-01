@@ -104,7 +104,11 @@ class Localization:
         on every poll): apply it in memory without rewriting ``.env``.
         """
         try:
-            # Validate timezone and compute its current offset
+            # Validate timezone and compute its current offset. Non-string payloads
+            # (int/None/objects from an API body) made pytz raise AttributeError,
+            # which escaped as a 500 instead of the "keep current tz" fallback.
+            if not isinstance(timezone, str):
+                raise pytz.exceptions.UnknownTimeZoneError(str(timezone))
             _ = pytz.timezone(timezone)
             new_offset = self._compute_offset_minutes(timezone)
             if new_offset == self._offset_minutes:
@@ -150,7 +154,11 @@ class Localization:
         Returns None if input is None or invalid.
         When input lacks tzinfo, assume the configured user timezone.
         """
-        if not localtime_str:
+        if not isinstance(localtime_str, str):
+            # Epoch numbers / datetimes reached this from API payloads and used to
+            # raise AttributeError on .strip(), logging a scary error per call.
+            return None
+        if not localtime_str.strip():
             return None
 
         try:
@@ -186,11 +194,8 @@ class Localization:
         Convert a UTC datetime object to a local time ISO string using the user's timezone.
         Returns None if input is None.
         """
-        if utc_dt is None:
+        if not isinstance(utc_dt, datetime):
             return None
-
-        # At this point, utc_dt is definitely not None
-        assert utc_dt is not None
 
         try:
             # Ensure datetime is timezone aware in UTC
@@ -211,11 +216,8 @@ class Localization:
         Serialize a datetime object to ISO format string using the user's timezone.
         This ensures the frontend receives dates with the correct offset for display.
         """
-        if dt is None:
+        if not isinstance(dt, datetime):
             return None
-
-        # At this point, dt is definitely not None
-        assert dt is not None
 
         try:
             # Ensure datetime is timezone aware (if not, assume the user's timezone)

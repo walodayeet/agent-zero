@@ -20,6 +20,59 @@ PROCESS_GROUP_DOM_JS = (
 MESSAGE_COLLAPSE_JS = PROJECT_ROOT / "webui" / "js" / "message-collapse.js"
 
 
+def test_response_updates_leave_scrolling_to_the_chat_viewport():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required to execute the message-render regression.")
+
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    draw_message = source[
+        source.index("export function _drawMessage("):
+        source.index("\nfunction renderStandaloneMessageContent(")
+    ].replace("export function", "function", 1)
+    script = f"""
+import assert from "node:assert/strict";
+let measurements = 0, scrolls = 0, renders = 0;
+class Scroller {{
+  constructor(body) {{ measurements++; void body.scrollHeight; }}
+  reApplyScroll() {{ scrolls++; }}
+}}
+const renderStandaloneMessageContent = () => renders++;
+const isMassRender = () => false;
+const _windowedRender = false;
+{draw_message}
+
+function update(mainClass, expanded) {{
+  const body = {{ dataset: {{}}, scrollTop: 8,
+    get scrollHeight() {{
+      assert.notEqual(mainClass, "message-agent-response",
+        "response updates must not force layout for an inner scroll viewport");
+      return 100;
+    }},
+  }};
+  const message = {{
+    classList: {{ contains: name => name === "expanded" && expanded, remove() {{}} }},
+    querySelector: selector => selector === ".message-body" ? body : null,
+  }};
+  _drawMessage({{
+    messageContainer: {{ querySelector: () => message }},
+    mainClass, content: "streaming content", markdown: true,
+  }});
+  return body;
+}}
+
+update("message-agent-response", true);
+update("message-agent-response", false);
+assert.equal(measurements, 0);
+assert.equal(scrolls, 0);
+update("message-default", true);
+assert.equal(scrolls, 1, "other standalone messages must retain auto-scroll");
+assert.equal(update("message-default", false).scrollTop, 0);
+assert.equal(measurements, 2);
+assert.equal(renders, 4, "scroll changes must not skip content rendering");
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+
+
 def test_text_editor_and_code_execution_keep_memory_search_in_the_process_group():
     if not shutil.which("node"):
         pytest.skip("Node.js is required to execute the message-window regression.")
@@ -54,7 +107,7 @@ for (const type of ["code_exe", "text_editor", "custom_plugin_step"]) {{
   assert.equal(completed[2].group, null, "post-response utilities must stay separate");
 }}
 """
-    subprocess.run(["node", "--input-type=module"], input=script, check=True, text=True)
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
 
 
 def test_message_window_keeps_tail_and_pages_bidirectionally():
@@ -226,7 +279,7 @@ assert(windowed.end === 1000, "an unfollowed live append must not move the visib
 assert(windowed.newerCount === 1, "an unfollowed live append must remain available as a newer page");
 """
     subprocess.run(
-        ["node", "--input-type=module"], input=script,
+        ["node", "--input-type=module", "-e", script],
         check=True,
         text=True,
     )
@@ -353,7 +406,7 @@ assert(
 );
 """
     subprocess.run(
-        ["node", "--input-type=module"], input=script,
+        ["node", "--input-type=module", "-e", script],
         check=True,
         text=True,
     )
@@ -495,7 +548,7 @@ assert(
 );
 """
     subprocess.run(
-        ["node", "--input-type=module"], input=script,
+        ["node", "--input-type=module", "-e", script],
         check=True,
         text=True,
     )
@@ -539,7 +592,7 @@ assert(!("scrollerTimeout" in element.dataset), "timeout state must be cleared")
 assert(!("scrollingTo" in element.dataset), "smooth-scroll state must be cleared");
 """
     subprocess.run(
-        ["node", "--input-type=module"], input=script,
+        ["node", "--input-type=module", "-e", script],
         check=True,
         text=True,
     )
@@ -579,3 +632,28 @@ def test_virtual_window_preserves_live_and_navigation_contracts():
     assert "Load ${Math.min" not in messages
     assert "overflow-anchor: none" in message_css
     assert ".message-container.message-window-restored" in message_css
+
+
+def test_an_older_row_is_never_appended_below_newer_steps():
+    """A re-created earlier row must not land under the current turn's steps.
+
+    `appendToMessageGroup` only appends, so a pruned/re-sent earlier message (the
+    previous turn's answer) was re-appended after the live process steps and read
+    as if the new turn had already answered. The batch path must detect that case
+    and rebuild the window in log order instead.
+    """
+    messages = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert "function hasOutOfOrderRender(" in messages
+    # Compares against the newest row already on screen, per message key.
+    assert 'querySelectorAll("[data-log-no]")' in messages
+    assert "const newestRendered = Math.max(...renderedNos);" in messages
+    # The guard runs before the incremental batch and forces the ordered rebuild.
+    guard_at = messages.index("hasOutOfOrderRender(renderMessages, history)")
+    batch_at = messages.index("await renderMessageBatch(renderMessages")
+    assert guard_at < batch_at, "out-of-order guard must run before the batch render"
+    assert messages.index('preserveScroll: !followTail,', guard_at) < batch_at
+    # Filtered/visible rows only: paged-away steps never get DOM nodes.
+    assert "_messageWindow.isKeyVisible(key)" in messages

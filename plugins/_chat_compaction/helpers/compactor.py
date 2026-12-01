@@ -10,7 +10,6 @@ from helpers.persist_chat import (
     export_json_chat,
     get_chat_folder_path,
     save_tmp_chat,
-    remove_msg_files,
 )
 from helpers.state_monitor_integration import mark_dirty_all
 from helpers.localization import Localization
@@ -69,8 +68,8 @@ def _build_model(use_chat_model: bool, preset_name: str | None, agent):
         cfg = get_chat_model_config(agent)
         return cfg, build_chat_model(agent)
     else:
-        cfg = get_utility_model_config(agent)
-        return cfg, build_utility_model(agent)
+        cfg = get_utility_model_config(agent, purpose="compaction")
+        return cfg, build_utility_model(agent, purpose="compaction")
 
 
 async def run_compaction(
@@ -153,18 +152,20 @@ async def run_compaction(
         agent.data.pop(Agent.DATA_NAME_SUBORDINATE, None)
         context.streaming_agent = None
         
-        # Step 7: Reset log and create response
-        context.log.reset()
+        # Step 7: Keep the visible transcript and append a boundary marker.
+        # Resetting the log erased every message the user had already seen, so
+        # the chat looked empty after a reload even though the model context was
+        # intact. Only agent.history (what the model reads) is compacted.
         context.log.log(
-            type="response",
+            type="info",
             heading="Context compacted",
             content=compacted_content,
             update_progress="none",
         )
-        
-        # Step 8: Persist and notify
+
+        # Step 8: Persist and notify. Message files stay: the retained log
+        # still references them.
         save_tmp_chat(context)
-        remove_msg_files(context.id)
         
         # Step 9: Force progress bar to inactive state LAST
         # This must happen after all log operations and persist

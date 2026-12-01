@@ -12,7 +12,7 @@ from helpers.localization import Localization
 from helpers.log import LogItem
 from helpers.print_style import PrintStyle
 from agent import Agent
-from plugins._memory.tools.memory_load import DEFAULT_THRESHOLD as DEFAULT_MEMORY_THRESHOLD
+from plugins._memory.tools.memory import DEFAULT_THRESHOLD as DEFAULT_MEMORY_THRESHOLD
 
 
 class ConsolidationAction(Enum):
@@ -407,7 +407,8 @@ class MemoryConsolidator:
             keywords_response = await self.agent.call_utility_model(
                 system=system_prompt,
                 message=message_prompt,
-                background=True
+                background=True,
+                purpose="memory_consolidation",
             )
 
             # Parse the response - expect JSON array of strings
@@ -465,7 +466,8 @@ class MemoryConsolidator:
                 system=system_prompt,
                 message=message_prompt,
                 callback=None,
-                background=True
+                background=True,
+                purpose="memory_consolidation",
             )
 
             # Parse LLM response

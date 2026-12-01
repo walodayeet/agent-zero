@@ -69,7 +69,10 @@ After loading this skill, use `skills_tool` with `action: "read_file"`, `skill_n
 | Manifest, layout, backend, tools, settings, hooks, runtime verification | `references/implementation.md` |
 | Channel integrations: shared slash commands, effects, menus, authorization | [references/channel-commands.md](references/channel-commands.md) |
 | Alpine stores, settings UI, `x-overflow` controls, notifications, custom message/process-step handlers | [references/webui.md](references/webui.md) |
+| Component seams: HTML slots, message/step/chat-row JS hooks, payloads and rules | [references/webui.md](references/webui.md#component-seams-js--html-slots) + `/a0/docs/guides/webui-plugin-seams.md` |
 | Review existing code or verify a completed change | `references/review.md` |
+| Capability declarations, grants, audit and the scaffold command | `/a0/docs/guides/plugin-capabilities.md` |
+| Dev reload, conformance, settings schema, telemetry, signing, isolation, migrations | `/a0/docs/guides/plugin-system.md` |
 | Standalone repository, license, Index entry, validation and PR | `references/contribute.md` |
 
 ## Working Flow

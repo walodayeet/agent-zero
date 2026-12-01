@@ -117,7 +117,7 @@ def import_chats(source: str, conversations, chat_projects: dict[str, str] | Non
         raise RuntimeError("Imported chat count does not match the migration preview")
     chat_projects = chat_projects or {}
     for ctxid, conversation in zip(ctxids, conversations):
-        context = AgentContext.get(ctxid)
+        context = AgentContext.resolve(ctxid)
         if context is None:
             raise RuntimeError(f"Imported chat was not loaded: {ctxid}")
         project_name = chat_projects.get(conversation.source_id)

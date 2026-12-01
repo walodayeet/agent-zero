@@ -5,6 +5,10 @@ from helpers import files, persist_chat
 import os, re
 
 LEN_MIN = 500
+# Keep the cacheable prompt prefix small: oversized tool results are already
+# persisted above; inline only a preview and a handle for the model to include.
+INLINE_MAX_CHARS = 16_000
+PREVIEW_CHARS = 4_000
 
 class SaveToolCallFile(Extension):
     def execute(self, data: dict[str, Any] | None = None, **kwargs):
@@ -42,3 +46,9 @@ class SaveToolCallFile(Extension):
 
         # add the path to the history
         data["file"] = new_file
+        text = result if isinstance(result, str) else str(result)
+        if len(text) > INLINE_MAX_CHARS:
+            data["tool_result"] = (
+                text[:PREVIEW_CHARS]
+                + f"\n... [{len(text)} chars total; full result: {new_file}]"
+            )

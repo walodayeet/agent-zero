@@ -287,6 +287,8 @@ class Log:
         # Capture the effective type for truncation without holding the lock during
         # masking/truncation work.
         with self._lock:
+            if no < 0 or no >= len(self.logs):
+                return
             current_type = self.logs[no].type
         type_for_truncation = type if type is not None else current_type
 
@@ -312,6 +314,14 @@ class Log:
             kwargs_out = _truncate_value(kwargs_out)
 
         with self._lock:
+            # `no` is positional, and the cheap index read above released the lock
+            # before masking/truncation. A concurrent `reset()` (turn abort, chat
+            # compaction, chat reset) truncates `self.logs`, so this write-back can
+            # land on a stale index: it raised IndexError inside a log call, taking
+            # down whichever turn happened to be logging, and worse could write into
+            # an unrelated item when the log had grown past `no` again.
+            if no < 0 or no >= len(self.logs):
+                return
             item = self.logs[no]
 
             if id is not None:
@@ -338,7 +348,6 @@ class Log:
                 if item.kvps is None:
                     item.kvps = OrderedDict()
                 item.kvps.update(kwargs_out)
-
             self.updates.append(item.no)
 
             if item.heading and item.update_progress != "none":
@@ -379,7 +388,10 @@ class Log:
 
             self.progress = progress
             if not no:
-                no = len(self.logs)
+                # `0` means "unspecified": the progress belongs to the NEXT item.
+                # Never move the cursor BACKWARDS for an unspecified update — a
+                # lower progress_no lets older items overwrite the text later.
+                no = max(len(self.logs), self.progress_no)
             self.progress_no = no
             self.progress_active = active
 
@@ -392,6 +404,34 @@ class Log:
 
     def set_initial_progress(self):
         self.set_progress("Waiting for input", 0, False)
+
+    def items(self, start_no: int = 0, limit: int = 0) -> "LogOutput":
+        """Item-space slice by item number (``no``), independent of update churn.
+
+        Streaming appends one update per push, so ``updates`` grows far faster than
+        ``logs``; windowing over updates returned a handful of items and produced a
+        cursor the client could never page from.
+        """
+        with self._lock:
+            logs = list(self.logs)
+        start_no = max(0, int(start_no))
+        selected = logs[start_no:]
+        if limit and limit > 0:
+            selected = selected[:limit]
+        items = [item.output() for item in selected]
+        end_no = selected[-1].no + 1 if selected else start_no
+        return LogOutput(items=items, start=start_no, end=end_no)
+
+    @property
+    def item_count(self) -> int:
+        with self._lock:
+            return len(self.logs)
+
+    @property
+    def length(self) -> int:
+        """Number of log updates (the cursor space used by /poll)."""
+        with self._lock:
+            return len(self.updates)
 
     def output(self, start=None, end=None):
         with self._lock:
@@ -415,6 +455,12 @@ class Log:
             self.guid = str(uuid.uuid4())
             self.updates = []
             self.logs = []
+            # The cursor indexes into `self.logs`, which just became empty, and item
+            # numbering restarts at 0. Leaving the pre-reset value here (e.g. 4) made
+            # every later `_update_item` check `item.no >= progress_no` false, so the
+            # chat stayed stuck on "Waiting for input" until it grew past the OLD
+            # length. Reset it with the items.
+            self.progress_no = 0
         self.set_initial_progress()
 
     def _mask_recursive(self, obj: T) -> T:

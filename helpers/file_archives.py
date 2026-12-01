@@ -15,7 +15,11 @@ from helpers.file_transfers import copy_stream, FileLimitExceeded
 
 
 def normalize_paths(paths) -> list[str]:
-    if not isinstance(paths, list):
+    if paths is None:
+        return []
+    if isinstance(paths, (str, bytes)):
+        paths = [paths.decode("utf-8") if isinstance(paths, bytes) else paths]
+    elif not isinstance(paths, list):
         raise ValueError("Paths must be a list")
 
     normalized: list[str] = []
@@ -171,16 +175,23 @@ TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar", ".tgz", ".tbz", ".tbz2
 
 
 def resolve_archive_path(path: str) -> Path:
+    if not path or not isinstance(path, (str, Path)):
+        raise ValueError("Archive path is required")
     base = Path(files.get_base_dir()).resolve()
     candidate = Path(path)
     if candidate.is_absolute():
         resolved = Path(files.get_abs_path(path)).resolve()
     else:
         resolved = (base / candidate).resolve()
-    try:
-        resolved.relative_to(base)
-    except ValueError as exc:
-        raise ValueError("Invalid archive path") from exc
+    from helpers import runtime
+
+    # Bare metal browses the host filesystem, so absolute paths outside the
+    # install base are valid archives.
+    if not runtime.is_local_runtime():
+        try:
+            resolved.relative_to(base)
+        except ValueError as exc:
+            raise ValueError("Invalid archive path") from exc
     if not resolved.is_file():
         raise ValueError("Archive file was not found")
     return resolved

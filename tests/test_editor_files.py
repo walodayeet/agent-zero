@@ -8,7 +8,9 @@ def test_shared_editor_file_routing_and_dirty_tabs():
     def model(path):
         source = Path(path).read_text()
         source = re.sub(r'^import\b[\s\S]*?;\n', '', source, flags=re.M)
-        return source.replace('export const store = createStore', 'const store = createStore')
+        source = re.sub(r'^export default ', '', source, flags=re.M)
+        source = re.sub(r'^export ', '', source, flags=re.M)
+        return source
 
     browser = model('webui/components/modals/file-browser/file-browser-store.js')
     editor = model('plugins/_editor/webui/editor-store.js')
@@ -16,6 +18,7 @@ def test_shared_editor_file_routing_and_dirty_tabs():
 import assert from 'node:assert/strict';
 const window = globalThis;
 const createStore = (_name, model) => model;
+const getStore = () => null;
 const createFileTree = () => ({});
 const getNamespacedClient = () => ({ addHandlers() {} });
 const registerUrlHandler = () => {};

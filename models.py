@@ -24,7 +24,11 @@ from helpers.providers import ModelType as ProviderModelType, get_provider_confi
 from helpers.rate_limiter import RateLimiter
 from helpers.tokens import approximate_tokens
 from helpers.extension import extensible  # extensible: allows plugins to intercept get_api_key()
-from helpers.litellm_transport import LiteLLMTransport, ResponsesTransport
+from helpers.litellm_transport import (
+    LITELLM_IMPORT_LOCK,
+    LiteLLMTransport,
+    ResponsesTransport,
+)
 from helpers.llm_result import LLMResult
 
 from langchain_core.language_models.chat_models import SimpleChatModel
@@ -56,10 +60,11 @@ def _litellm() -> Any:
     needed before the first chat/embedding request, so it stays lazy.
     """
     global _LITELLM_MODULE
-    if _LITELLM_MODULE is None:
-        import litellm as _module
+    with LITELLM_IMPORT_LOCK:
+        if _LITELLM_MODULE is None:
+            import litellm as _module
 
-        _LITELLM_MODULE = _module
+            _LITELLM_MODULE = _module
     return _LITELLM_MODULE
 
 
@@ -208,6 +213,37 @@ class ChatChunk(TypedDict):
     reasoning_delta: str
 
 
+
+def _stream_idle_timeout() -> float:
+    """Seconds of silence after which a stalled model stream is aborted."""
+    try:
+        return max(5.0, float(os.environ.get("A0_STREAM_IDLE_TIMEOUT", "120") or 120))
+    except ValueError:
+        return 120.0
+
+
+async def _stream_with_idle_timeout(source, timeout: float):
+    """Yield stream items, failing loudly when the provider goes silent.
+
+    A stalled read otherwise hangs the turn forever with no error, which is the
+    "freezes and shows nothing" symptom.
+    """
+    import asyncio as _asyncio
+
+    iterator = source.__aiter__()
+    while True:
+        try:
+            item = await _asyncio.wait_for(iterator.__anext__(), timeout)
+        except StopAsyncIteration:
+            return
+        except (_asyncio.TimeoutError, TimeoutError):
+            raise RuntimeError(
+                f"Model stream stalled: no data for {timeout:.0f}s. "
+                "The provider or gateway stopped responding; the turn was aborted."
+            )
+        yield item
+
+
 class ChatGenerationResult:
     """Chat generation result object"""
     def __init__(self, chunk: ChatChunk|None = None):
@@ -222,6 +258,15 @@ class ChatGenerationResult:
             self.add_chunk(chunk)
 
     def add_chunk(self, chunk: ChatChunk) -> ChatChunk:
+        if chunk.get("is_tool_preview"):
+            # Synthesized tool envelopes exist only so the UI can show the call
+            # while arguments stream. Accumulating them into the answer text
+            # contaminated the final response when a turn ended without calls.
+            return ChatChunk(
+                response_delta=chunk.get("response_delta", ""),
+                reasoning_delta="",
+            )
+
         if chunk["reasoning_delta"]:
             self.native_reasoning = True
 
@@ -571,7 +616,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
             kwargs=call_kwargs,
             stop=stop,
         )
-        async for parsed in transport.astream():
+        async for parsed in _stream_with_idle_timeout(transport.astream(), _stream_idle_timeout()):
             output = result.add_chunk(parsed)
             if output["response_delta"]:
                 yield ChatGenerationChunk(
@@ -636,7 +681,9 @@ class LiteLLMChatWrapper(SimpleChatModel):
             try:
                 if stream:
                     stop_response: str | None = None
-                    async for parsed in transport.astream():
+                    async for parsed in _stream_with_idle_timeout(
+                        transport.astream(), _stream_idle_timeout()
+                    ):
                         got_any_chunk = True
                         output = result.add_chunk(parsed)
 
@@ -755,7 +802,9 @@ class LiteLLMChatWrapper(SimpleChatModel):
             try:
                 if stream:
                     stop_response: str | None = None
-                    async for parsed in transport.astream():
+                    async for parsed in _stream_with_idle_timeout(
+                        transport.astream(), _stream_idle_timeout()
+                    ):
                         got_any_chunk = True
                         output = result.add_chunk(parsed)
 
@@ -782,17 +831,20 @@ class LiteLLMChatWrapper(SimpleChatModel):
                                     output["response_delta"],
                                     parsed.get("response_preview", result.response),
                                 )
-                            if tokens_callback:
-                                await tokens_callback(
-                                    output["response_delta"],
-                                    approximate_tokens(output["response_delta"]),
-                                )
-                            if limiter:
-                                limiter.add(
-                                    output=approximate_tokens(
-                                        output["response_delta"]
+                            if not parsed.get("is_tool_preview"):
+                                # Synthesized preview text is not model output; do not
+                                # bill it to the rate limiter or token counters.
+                                if tokens_callback:
+                                    await tokens_callback(
+                                        output["response_delta"],
+                                        approximate_tokens(output["response_delta"]),
                                     )
-                                )
+                                if limiter:
+                                    limiter.add(
+                                        output=approximate_tokens(
+                                            output["response_delta"]
+                                        )
+                                    )
                             if (
                                 stop_response is not None
                                 and not transport.policy.using_responses
@@ -818,6 +870,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
                     input_items=ResponsesTransport.input_from_messages(msgs_conv),
                     provider_model_key=self.model_name,
                     capability=transport._capability_metadata(),
+                    finish_reason=transport.last_finish_reason,
                 )
                 if result.output()["response_delta"] and not llm_result.function_calls:
                     llm_result.response = result.output()["response_delta"]
@@ -1032,6 +1085,7 @@ def _adjust_call_args(provider_name: str, model_name: str, kwargs: dict):
     return provider_name, model_name, kwargs
 
 
+@extensible
 def _merge_provider_defaults(
     provider_type: ProviderModelType, original_provider: str, kwargs: dict
 ) -> tuple[str, dict]:

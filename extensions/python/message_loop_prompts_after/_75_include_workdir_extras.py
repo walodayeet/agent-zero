@@ -8,6 +8,24 @@ from helpers import runtime
 from helpers import file_tree
 from helpers import files
 
+from helpers import workdir_cache as _workdir_cache
+
+# Kept as a name for the invalidator/tests; it is the shared cache object.
+_TREE_CACHE = _workdir_cache.CACHE
+_TREE_TTL_S = _workdir_cache.TTL_S
+_root_signature = _workdir_cache.root_signature
+
+
+async def _cached_tree(key: tuple, render, root: str = "") -> str:
+    """Reuse a tree render while it is fresh, or while the root is unchanged."""
+    hit = _workdir_cache.get(key, root)
+    if hit is not None:
+        return hit
+    value = await render()
+    _workdir_cache.put(key, value, root)
+    return value
+
+
 class IncludeWorkdirExtras(Extension):
     async def execute(self, loop_data: LoopData = LoopData(), **kwargs):
         if not self.agent:
@@ -38,10 +56,14 @@ class IncludeWorkdirExtras(Extension):
 
             # The scan is synchronous and can take hundreds of ms on a large
             # project; keep it off the shared event loop.
-            file_structure = await asyncio.to_thread(
-                projects.get_file_structure,
-                project_name,
-                output_mode=file_tree.OUTPUT_MODE_INDENT,
+            file_structure = await _cached_tree(
+                ("project", project_name, max_depth),
+                lambda: asyncio.to_thread(
+                    projects.get_file_structure,
+                    project_name,
+                    output_mode=file_tree.OUTPUT_MODE_INDENT,
+                ),
+                root=projects.get_project_folder(project_name),
             )
         else:
             set = settings.get_settings_for_prompt()
@@ -76,7 +98,19 @@ class IncludeWorkdirExtras(Extension):
                     )
                 )
 
-            file_structure = await _render_tree()
+            file_structure = await _cached_tree(
+                (
+                    "workdir",
+                    str(scan_path),
+                    max_depth,
+                    max_files,
+                    max_folders,
+                    max_lines,
+                    gitignore_raw,
+                ),
+                _render_tree,
+                root=scan_path,
+            )
 
         gitignore = cleanup_gitignore(gitignore_raw)
 

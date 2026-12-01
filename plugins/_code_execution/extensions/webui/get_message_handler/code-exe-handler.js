@@ -26,11 +26,12 @@ function drawMessageCodeExe({
   agentno = 0,
   ...additional
 }) {
+  const commandText = String(kvps?.code ?? "");
   let title = "Code Execution";
   // show command at the start and end
-  if (kvps?.code && /done_all|code_execution_tool/.test(heading || "")) {
+  if (commandText && /done_all|code_execution_tool/.test(heading || "")) {
     const s = kvps.session;
-    title = `${s != null ? `[${s}] ` : ""}${kvps.runtime || "bash"}> ${kvps.code.trim()}`;
+    title = `${s != null ? `[${s}] ` : ""}${kvps.runtime || "bash"}> ${commandText.trim()}`;
   } else {
     // during execution show the original heading (current step)
     title = cleanStepTitle(heading);
@@ -46,14 +47,25 @@ function drawMessageCodeExe({
     },
   ].filter(Boolean);
 
-  const commandText = String(kvps?.code ?? "");
-  const outputText = String(content ?? "");
+  // `commandText` is already declared above (it feeds the `[session] runtime>`
+  // title). Re-declaring it in the same function scope was a SyntaxError, which
+  // stopped this whole module from loading -- so `code_exe` never registered a
+  // handler and every terminal call rendered as a generic tool row.
+  let outputText = String(content ?? "");
+  // Expand only the command preview for copying; keep the rendered log compact.
+  const commandLine = outputText.match(/^(bash>|PS>|python> |node> )([^\n]+)\n\n/);
+  if (
+    commandText && commandLine &&
+    commandText.replace(/\s+/g, " ").trim().startsWith(commandLine[2].replace(/\.\.\.$/, ""))
+  ) {
+    outputText = `${commandLine[1]}${commandText}\n\n${outputText.slice(commandLine[0].length)}`;
+  }
 
   const actionButtons = [];
   actionButtons.push(
     createActionButton("detail", "", () =>
       stepDetailStore.showStepDetail(
-        buildDetailPayload(arguments[0], { headerLabels }),
+        buildDetailPayload(arguments[0], { headerLabels, content: outputText }),
       ),
     ),
   );

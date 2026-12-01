@@ -36,11 +36,11 @@ class OfficeSession(ApiHandler):
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             if doc["extension"] in {"odt", "ods", "odp"}:
-                validation = libreoffice.validate_odf(doc["path"])
+                validation = await libreoffice.avalidate_odf(doc["path"])
                 if not validation.get("ok"):
                     return {"ok": False, "error": validation.get("error") or "ODF validation failed."}
             if doc["extension"] == "docx":
-                validation = libreoffice.validate_docx(doc["path"])
+                validation = await libreoffice.avalidate_docx(doc["path"])
                 if not validation.get("ok"):
                     return {"ok": False, "error": validation.get("error") or "DOCX validation failed."}
             return await self._open_document(doc, input, request)

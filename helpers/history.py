@@ -74,8 +74,22 @@ class Record:
 
     @staticmethod
     def from_dict(data: dict, history: "History"):
-        cls = data["_cls"]
-        return globals()[cls].from_dict(data, history=history)
+        # A legacy or foreign payload (pre-"_cls" chat.json, Hermes migration) must
+        # not make the whole history unloadable, but defaulting everything to
+        # Message would silently flatten a Bulk/Topic ("Content lost"). Prefer the
+        # declared class, then the payload's shape.
+        if not isinstance(data, dict):
+            data = {}
+        cls_name = data.get("_cls") or ""
+        cls = globals().get(cls_name) if isinstance(cls_name, str) else None
+        if not isinstance(cls, type) or not issubclass(cls, Record):
+            if isinstance(data.get("records"), list):
+                cls = Bulk
+            elif isinstance(data.get("messages"), list):
+                cls = Topic
+            else:
+                cls = Message
+        return cls.from_dict(data, history=history)
 
     def output_langchain(self):
         return output_langchain(self.output())
@@ -167,25 +181,40 @@ class Message(Record):
 
     @staticmethod
     def from_dict(data: dict, history: "History"):
+        if not isinstance(data, dict):
+            data = {}
         content = data.get("content", "Content lost")
         metadata = data.get("metadata", {})
         metadata = metadata if isinstance(metadata, dict) else {}
-        if data["ai"]:
+        ai = bool(data.get("ai", False))
+        if ai:
             from helpers.llm_result import result_from_metadata
 
             result = result_from_metadata(metadata)
             if result:
                 metadata = {**metadata, **result.metadata()}
+        raw_tokens = data.get("tokens", 0)
+        if raw_tokens is None:
+            msg_tokens = None  # recount on access
+        else:
+            try:
+                msg_tokens = int(raw_tokens)
+            except (TypeError, ValueError):
+                msg_tokens = 0
+        try:
+            sequence = int(data.get("sequence", 0) or 0)
+        except (TypeError, ValueError):
+            sequence = 0
         msg = Message(
-            ai=data["ai"],
+            ai=ai,
             content=content,
-            tokens=data.get("tokens", 0),
+            tokens=msg_tokens,
             id=data.get("id", ""),
             metadata=metadata,
-            sequence=int(data.get("sequence", 0) or 0),
+            sequence=sequence,
         )
-        msg.summary = data.get("summary", "")
-        msg.tokens = data.get("tokens", 0)
+        msg.summary = data.get("summary", "") or ""
+        msg.tokens = msg_tokens
         return msg
 
 
@@ -332,10 +361,14 @@ class Topic(Record):
 
     @staticmethod
     def from_dict(data: dict, history: "History"):
+        if not isinstance(data, dict):
+            data = {}
         topic = Topic(history=history)
-        topic.summary = data.get("summary", "")
+        topic.summary = data.get("summary", "") or ""
+        messages = data.get("messages", [])
         topic.messages = [
-            Message.from_dict(m, history=history) for m in data.get("messages", [])
+            Message.from_dict(m, history=history)
+            for m in (messages if isinstance(messages, list) else [])
         ]
         return topic
 
@@ -382,10 +415,15 @@ class Bulk(Record):
 
     @staticmethod
     def from_dict(data: dict, history: "History"):
+        if not isinstance(data, dict):
+            data = {}
         bulk = Bulk(history=history)
-        bulk.summary = data["summary"]
-        cls = data["_cls"]
-        bulk.records = [Record.from_dict(r, history=history) for r in data["records"]]
+        bulk.summary = data.get("summary", "") or ""
+        records = data.get("records", [])
+        bulk.records = [
+            Record.from_dict(r, history=history)
+            for r in (records if isinstance(records, list) else [])
+        ]
         return bulk
 
 
@@ -539,10 +577,28 @@ class History(Record):
 
     @staticmethod
     def from_dict(data: dict, history: "History"):
-        history.counter = data.get("counter", 0)
-        history.bulks = [Bulk.from_dict(b, history=history) for b in data["bulks"]]
-        history.topics = [Topic.from_dict(t, history=history) for t in data["topics"]]
-        history.current = Topic.from_dict(data["current"], history=history)
+        if not isinstance(data, dict):
+            data = {}
+        try:
+            history.counter = int(data.get("counter", 0) or 0)
+        except (TypeError, ValueError):
+            history.counter = 0
+        bulks = data.get("bulks", [])
+        history.bulks = [
+            Bulk.from_dict(b, history=history)
+            for b in (bulks if isinstance(bulks, list) else [])
+        ]
+        topics = data.get("topics", [])
+        history.topics = [
+            Topic.from_dict(t, history=history)
+            for t in (topics if isinstance(topics, list) else [])
+        ]
+        current = data.get("current")
+        history.current = (
+            Topic.from_dict(current, history=history)
+            if isinstance(current, dict)
+            else Topic(history=history)
+        )
         return history
 
     def to_dict(self):

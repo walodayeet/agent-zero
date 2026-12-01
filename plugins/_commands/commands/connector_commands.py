@@ -75,7 +75,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _context(context_id: str) -> AgentContext | None:
     if context_id:
-        return AgentContext.get(context_id)
+        return AgentContext.use(context_id)
     return AgentContext.current() or AgentContext.first()
 
 
@@ -101,7 +101,7 @@ def _handle_chat(arguments: dict[str, Any]) -> dict[str, Any]:
     selector = str((arguments.get("positional") or [""])[0] or "").strip()
     if not selector:
         return _effects(_toast("Usage: /chat <context_id>", level="error"))
-    if not AgentContext.get(selector):
+    if not AgentContext.use(selector):
         return _effects(_toast(f"Chat context '{selector}' was not found.", level="error"))
     return _effects(_toast(f"Switched to {selector}."), {"type": "select_chat", "context_id": selector})
 

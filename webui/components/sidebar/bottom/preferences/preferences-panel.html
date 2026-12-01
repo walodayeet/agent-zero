@@ -73,12 +73,20 @@
               </label>
             </li>
             <li x-data>
+              <span>Show LLM calls</span>
+              <label class="switch">
+                <input type="checkbox" aria-label="Show LLM calls" x-model="$store.preferences.showLlmCalls">
+                <span class="slider"></span>
+              </label>
+            </li>
+            <li x-data>
               <span>Show verbose tool calls</span>
               <label class="switch">
                 <input type="checkbox" x-model="$store.preferences.showToolArgs">
                 <span class="slider"></span>
               </label>
             </li>
+            <x-extension id="sidebar-preferences-end"></x-extension>
           </ul>
         </span>
       </div>
@@ -124,6 +132,9 @@
       height: 19px;
       margin-left: auto;
     }
+    .pref-section .config-list > x-extension,
+    .pref-section .config-list > x-extension > x-component,
+    .pref-section .config-list > x-extension > x-component > [x-data] { display: contents; }
     .pref-section li { display: flex; align-items: center; }
 
     /* Chat width button bar */

@@ -31,21 +31,24 @@ class LiveResponse(Extension):
             ):
                 return  # not a response
 
-            # create log message and store it in loop data temporary params
-            if "log_item_response" not in loop_data.params_temporary:
+            # One bubble per turn: the handle lives in params_persistent, which
+            # survives model iterations (params_temporary does not).
+            from agent import get_response_item, set_response_item
+
+            log_item = get_response_item(loop_data)
+            if log_item is None:
                 # Share id with the agent log item so branching covers the response bubble
                 gen_item = loop_data.params_temporary.get("log_item_generating")
                 shared_id = gen_item.id if gen_item and gen_item.id else ""
-                loop_data.params_temporary["log_item_response"] = (
-                    self.agent.context.log.log(
-                        type="response",
-                        heading=f"icon://chat {self.agent.agent_name}: Responding",
-                        id=shared_id,
-                    )
+                log_item = self.agent.context.log.log(
+                    type="response",
+                    heading=f"icon://chat {self.agent.agent_name}: Responding",
+                    id=shared_id,
                 )
+                set_response_item(loop_data, log_item)
 
-            # update log message
-            log_item = loop_data.params_temporary["log_item_response"]
-            log_item.update(content=message)
+            # update log message; `finished: False` lets the client stream plain
+            # text and run the markdown pass only once, at the end.
+            log_item.update(content=message, kvps={**(log_item.kvps or {}), "finished": False})
         except Exception as e:
             pass

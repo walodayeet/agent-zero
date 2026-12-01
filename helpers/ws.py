@@ -493,7 +493,9 @@ def register_ws_namespace(
                     if isinstance(auth, dict) else None
                 ),
                 csrf_cookie=request.cookies.get(
-                    f"csrf_token_{runtime.get_runtime_id()}"
+                    # Same name the client writes and api.csrf_protect reads; a
+                    # per-process id rotated it on restart and 403'd every event.
+                    f"csrf_token_{runtime.get_persistent_id()}"
                 ),
                 remote_addr=str(request.remote_addr) if request.remote_addr else None,
                 api_key=(

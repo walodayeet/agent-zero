@@ -101,7 +101,7 @@ def test_load_tmp_chats_reuses_only_version_and_isolates_bad_files(
 
 
 def test_save_tmp_chat_preserves_existing_file_until_atomic_replace(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, isolated_chat_storage
 ) -> None:
     from agent import AgentContextType
     from helpers import persist_chat
@@ -112,6 +112,9 @@ def test_save_tmp_chat_preserves_existing_file_until_atomic_replace(
 
     monkeypatch.setattr(persist_chat, "_get_chat_file_path", lambda _ctxid: str(path))
     monkeypatch.setattr(persist_chat, "_serialize_context", lambda _context: {"new": True})
+    # save_tmp_chat only writes contexts that are still registered (a chat deleted
+    # mid-turn must not be resurrected), so the stub must look registered.
+    monkeypatch.setattr(persist_chat.AgentContext, "get", lambda _ctxid: context)
     real_replace = persist_chat.os.replace
 
     def interrupted_replace(_source: str, destination: str) -> None:

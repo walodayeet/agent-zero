@@ -138,6 +138,14 @@ const model = {
     };
   },
 
+  /** Bumped by row-list extensions when their ordering data changes, so views
+   *  that memoise their row list (`a0_nested_projects`) rebuild it. */
+  rowOrderVersion: 0,
+
+  bumpRowOrderVersion() {
+    this.rowOrderVersion = (this.rowOrderVersion || 0) + 1;
+  },
+
   registerRowListExtension(kind, name, extension) {
     if (!this.rowListExtensions[kind] || !name) return;
     this.rowListExtensions = {

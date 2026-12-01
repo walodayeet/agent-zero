@@ -166,6 +166,46 @@ The context contains a fresh `Set` seeded with core types. Add only your process
 
 Examples: `/a0/plugins/_code_execution/extensions/webui/get_message_handler/code-exe-handler.js` and `/a0/plugins/_text_editor/extensions/webui/get_message_handler/_10_text_editor_handler.js`. Verify live updates, replay, hidden/visible utilities, root-response completion, paging beyond 50 steps, and rendering old logs with the plugin disabled.
 
+## Component Seams (JS + HTML slots)
+
+Plugins alter existing components through named seams instead of patching core
+files. Two mechanisms:
+
+**HTML slots** — components render `<x-extension id="slot-name">`; drop
+`extensions/webui/<slot-name>/<file>.html` in the plugin and it appears in place.
+Inventory and payload-free usage: `/a0/docs/guides/webui-plugin-seams.md`.
+High-value slots: `chat-input-bottom-actions-start|end`, `chat-top-start|end`,
+`sidebar-chats-list-start|end`, `sidebar-row-actions-menu`, `welcome-*-*`,
+`right-canvas-*`, `settings-panels`, `mode l-context-strip-end`.
+
+**JS seams** — `extensions/webui/<point>/<file>.js`, default export receives one
+mutable object:
+
+| Point | Payload | Use |
+|---|---|---|
+| `message_before_render` | `{message, args, cancel}` | rewrite `args.heading/content/kvps/type`; `cancel: true` drops the entry |
+| `message_rendered` | `{message, type, id, element}` | decorate a drawn entry (streaming hot path: keep cheap) |
+| `get_message_actions` | `{actionButtons, createActionButton}` | add/replace message action buttons |
+| `process_step_rendered` | `{step, header, detail, message}` | decorate one step |
+| `process_group_rendered` | `{group, header, complete, event}` | react to group lifecycle |
+| `process_group_actions` | `{group, header, actions}` | append buttons to the group header (container provided) |
+| `chat_row_rendered` | `{element, context, id}` | decorate each sidebar chat row |
+| `get_message_handler`, `get_tool_message_handler` | handler slot | replace a renderer |
+| `get_process_step_types` | `{processStepTypes}` | register a custom step type |
+| `apply_snapshot_before` | `{snapshot, willUpdateMessages, skip}` | mutate/skip a state snapshot |
+
+Rules:
+- Mutate only the payload/DOM you are given; never re-render core components.
+- Every seam must be fail-open: wrap optional DOM/network work in `try/catch`.
+- `message_rendered`/`process_step_rendered` run per streaming update — no awaits
+  on network, no layout thrash, no full-list rebuilding.
+- Return `drawProcessStep(...)` result for custom step handlers; pass the raw
+  `log` argument through unchanged.
+- Reference implementation: `/a0/usr/plugins/a0_ui_seams` (one extension per seam,
+  disable the plugin to remove all additions).
+- Verify in the live browser: element count per seam, the button's action, and a
+  reload (replay path).
+
 ## Verification
 
 Check the browser console, store loading, settings persistence in the intended scope, and the rendered feature in the target instance. Verify desktop and narrow layouts for UI changes. Close only test surfaces you opened.

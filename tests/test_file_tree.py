@@ -178,14 +178,21 @@ assert.ok(calls > 0, 'current host still cleans up');
         subprocess.run(['node', '-e', script], check=True, timeout=15)
 
     registration = Path('plugins/_editor/extensions/webui/right_canvas_register_surfaces/register-editor.js').read_text()
+    # The store is loaded lazily now; substitute a stub loader instead of the real import.
     registration = re.sub(r'^import .*;\n', '', registration)
+    registration = re.sub(
+        r'let editorStorePromise = null;\nfunction editorStore\(\) \{.*?\n\}\n',
+        '',
+        registration,
+        flags=re.S,
+    )
     registration = registration.replace('export default ', '')
     script = '''
 const assert = require('node:assert/strict');
 const panel = {};
 let cleaned;
 let surface;
-const editorStore = { cleanup(element) { cleaned = element; } };
+const editorStore = async () => ({ async cleanup(element) { cleaned = element; } });
 const document = { querySelector(selector) { assert.equal(selector, '.editor-canvas-surface .editor-panel'); return panel; } };
 ''' + registration + '''
 await registerEditorSurface({registerSurface(value) { surface = value; }});

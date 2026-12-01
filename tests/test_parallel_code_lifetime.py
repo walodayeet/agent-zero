@@ -42,7 +42,11 @@ async def test_code_job_keeps_polling_after_output_timeout_without_reexecuting(m
         tool.get_terminal_output.assert_awaited_once_with(
             cfg, session=0, reset_full_output=False, timeouts=cfg["output_timeouts"],
         )
-        shell.session.close.assert_awaited_once()
+        # Session teardown belongs to `reset` (and agent shutdown), never to one
+        # parallel job: terminal sessions live in agent-level state shared by
+        # every concurrent call, so closing here killed the PTY under its
+        # siblings with `running` still true and their wait loop never ended.
+        shell.session.close.assert_not_called()
     else:
         tool.get_terminal_output.assert_not_called()
         shell.session.close.assert_not_called()
@@ -71,3 +75,21 @@ async def test_cancelled_shell_connection_closes_partial_resources(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await tool.prepare_state({"ssh_enabled": False}, session=0)
     shell.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_parallel_worker_never_uses_shared_shell_pool(monkeypatch):
+    shell = SimpleNamespace(connect=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(code, "LocalInteractiveSession", lambda **kwargs: shell)
+    monkeypatch.setattr(parallel_tools, "is_parallel_worker", lambda _: True)
+    take = AsyncMock(side_effect=AssertionError("parallel worker touched shared pool"))
+    monkeypatch.setattr(code.shell_pool, "take_prewarmed", take)
+    monkeypatch.setattr(code.shell_pool, "ensure_prewarm", lambda *_: pytest.fail("parallel worker prewarmed"))
+    data = {}
+    tool = object.__new__(code.CodeExecution)
+    tool.agent = SimpleNamespace(get_data=data.get, set_data=data.__setitem__)
+    tool.ensure_cwd = AsyncMock(return_value=None)
+    state = await tool.prepare_state({"ssh_enabled": False}, session=0)
+    assert state.shells[0].session is shell
+    shell.connect.assert_awaited_once()
+    take.assert_not_awaited()

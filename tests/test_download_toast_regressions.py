@@ -95,7 +95,17 @@ def test_notification_store_supports_persistent_grouped_toasts():
 
     assert "isPersistentToast(toast)" in store
     assert "return this.getToastDisplayTime(toast) <= 0;" in store
-    assert store.count("if (this.isPersistentToast(toast)) return;") >= 2
+    # The persistence guard must NOT live in `clearToastTimer`: returning early there
+    # left a timer armed on a toast that had just become persistent, so it vanished
+    # anyway. It belongs only where a NEW timer would be scheduled.
+    assert store.count("if (this.isPersistentToast(toast)) return;") == 1
+    assert "clearToastTimer(toastId) {" in store
+    clear_body = store.split("clearToastTimer(toastId) {", 1)[1].split("\n  },", 1)[0]
+    assert "isPersistentToast" not in clear_body, "clearing a timer is always safe"
+    # ...and the persistent-toast survival path is still wired.
+    restart_body = store.split("restartToastTimer(toastId) {", 1)[1].split("\n  },", 1)[0]
+    assert "this.clearToastTimer(toastId);" in restart_body
+    assert "if (this.isPersistentToast(toast)) return;" in restart_body
     assert "this.restartToastTimer(toast.toastId);" in store
     assert "this.removeFromToastStack(existingToast.toastId);" in store
     assert "if display_time < 0:" in api
@@ -114,7 +124,14 @@ def test_notification_store_supports_persistent_grouped_toasts():
     assert "margin-top: var(--spacing-sm);" in toast_stack
     assert "async dismissToastAndReload(toastId)" in store
     assert 'await API.callJsonApi("notifications_mark_read"' in store
-    assert "if (response?.success) window.location.reload();" in store
+    # The reload must be unconditional: gating it on `response.success` meant a
+    # `{success:true, marked_count:0}` (unknown id) or a thrown request left the user
+    # with no reload at all. Persist first, then always reload.
+    assert "window.location.reload();" in store
+    assert "if (response?.success) window.location.reload();" not in store
+    reload_body = store.split("async dismissToastAndReload(toastId) {", 1)[1].split("\n  },", 1)[0]
+    assert "try {" in reload_body and "await API.callJsonApi" in reload_body
+    assert reload_body.index("window.location.reload();") > reload_body.index("} catch")
 
 
 def test_notification_action_buttons_work_in_notifications_modal():
@@ -125,7 +142,13 @@ def test_notification_action_buttons_work_in_notifications_modal():
     # toast-stack scope (``toast.toastId``). The notifications modal renders the
     # same message HTML through x-html, so it must expose a toast-compatible
     # scope or the buttons silently fail there.
-    assert "toast: { ...notification, toastId: 'toast-' + notification.id }" in modal
+    # The requirement is a toast-compatible scope (so `toast.toastId` resolves), not
+    # one particular inline expression. Building the id inline was a THIRD copy of the
+    # scheme and produced `toast-undefined` for id-less items, so it now comes from the
+    # store's `toastViewFor()`.
+    assert "toast: $store.notificationStore?.toastViewFor(notification)" in modal
+    assert "'toast-' + notification.id" not in modal
+    assert "toastViewFor(notification)" in store
 
     # Reload actions must keep working when the notification is not in the
     # toast stack anymore (clicked from the notifications modal).

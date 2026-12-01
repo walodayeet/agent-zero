@@ -170,8 +170,10 @@ def test_subordinate_prompts_share_reusable_tree_contract() -> None:
 
     assert "A0 creates A1 children, A1 creates A2 children" in call_prompt
     assert "stable child ID" in call_prompt
-    assert "same child lifecycle here as it does top-level" in parallel_prompt
-    assert "each job's `context_id`" in parallel_prompt
+    # `call_subordinate` is blocked by tool policy, so the parallel docs must not
+    # advertise it: the subagent tool is the only delegation surface.
+    assert "call_subordinate" not in parallel_prompt
+    assert "`subagent` runs like any other tool" in parallel_prompt
 
 
 def test_normalize_parallel_tool_calls_rejects_nested_parallel() -> None:
@@ -679,6 +681,9 @@ async def test_failed_parallel_subordinate_continues_directly_or_in_parallel(
             context_id=child_id,
             reset=False,
             name="Direct continuation",
+            # Delegation is background-first; this case asserts the inline
+            # continuation path, so it must ask for it explicitly.
+            wait=True,
         )
         assert direct_result.message == "A1 continuation 2"
         assert direct_result.additional == {"context_id": child_id}
@@ -1185,9 +1190,10 @@ def test_chats_sidebar_projects_parallel_children_as_indented_accordion() -> Non
     html += (PROJECT_ROOT / "webui/components/sidebar/chats/chat-tree.html").read_text(encoding="utf-8")
 
     assert "parent_context_id" in store
-    assert "this.expandedParents[selectedId] === undefined" in store
+    # The chevron is the only writer: no snapshot or selection auto-expansion.
+    assert "expandAncestors" not in store
     assert "...this.expandedParents," in store
-    assert "[selectedId]: true," in store
+    assert "toggleChildren(parentId)" in store
     assert "topLevelContexts()" in html
     assert "childContexts(context.id)" in html
     assert "chat-child-container" in html

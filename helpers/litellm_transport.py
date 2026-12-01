@@ -6,10 +6,13 @@ from enum import Enum
 import hashlib
 import inspect
 import json
+import os
 from typing import Any, AsyncIterator, Iterator, Optional
 
 from helpers import images, responses_history
 from helpers.llm_result import LLMResult
+
+# Single lock so concurrent first-time imports cannot interleave.
 from helpers.responses_tools import project_system_prompt
 
 
@@ -39,20 +42,45 @@ def warmup() -> None:
     _litellm()
 
 
+def _gate_llm_call(kwargs: dict[str, Any]) -> None:
+    """Plugins may call the model only with llm.call (+ override) capabilities."""
+    try:
+        from helpers import plugin_capabilities
+    except Exception:
+        return
+    if plugin_capabilities.mode() == "off":
+        return
+    try:
+        plugin_capabilities.require("llm.call", str(kwargs.get("model") or ""))
+        if kwargs.get("model"):
+            plugin_capabilities.require("llm.model_override", str(kwargs.get("model")))
+        if kwargs.get("api_base") or kwargs.get("custom_llm_provider"):
+            plugin_capabilities.require("llm.provider_override", str(kwargs.get("api_base") or ""))
+    except Exception as exc:
+        from helpers import plugin_capabilities as _pc
+
+        if isinstance(exc, _pc.PluginCapabilityDenied):
+            raise
+
+
 # Thin lazy bindings: same call shapes the module used to import eagerly.
 def completion(*args: Any, **kwargs: Any) -> Any:
+    _gate_llm_call(kwargs)
     return _litellm().completion(*args, **kwargs)
 
 
 def responses(*args: Any, **kwargs: Any) -> Any:
+    _gate_llm_call(kwargs)
     return _litellm().responses(*args, **kwargs)
 
 
 async def acompletion(*args: Any, **kwargs: Any) -> Any:
+    _gate_llm_call(kwargs)
     return await _litellm().acompletion(*args, **kwargs)
 
 
 async def aresponses(*args: Any, **kwargs: Any) -> Any:
+    _gate_llm_call(kwargs)
     return await _litellm().aresponses(*args, **kwargs)
 
 
@@ -81,6 +109,9 @@ class TransportRecovery(Enum):
     RETRY_RESPONSES = "retry_responses"
     RETRY_LOCAL_RESPONSES = "retry_local_responses"
     FALLBACK_TO_CHAT = "fallback_to_chat"
+
+
+LITELLM_IMPORT_LOCK = __import__("threading").RLock()
 
 
 RESPONSES_ALIASES = {"response", "responses", "responses_api"}
@@ -223,11 +254,13 @@ class LiteLLMTransport:
     stop: Optional[list[str]] = None
     policy: TransportPolicy = field(init=False)
     last_result: LLMResult | None = field(init=False, default=None)
+    last_finish_reason: str = field(init=False, default="")
     last_request_state: str = field(init=False, default=RESPONSES_STATE_PROVIDER)
     explicit_prompt_caching: bool = field(init=False, default=False)
     history_prefix_hash: str = field(init=False, default="")
     history_extras: str = field(init=False, default="")
     stream_usage_retried: bool = field(init=False, default=False)
+    live_tool_preview: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         self.kwargs = _without_stream_kwarg(dict(self.kwargs))
@@ -240,11 +273,25 @@ class LiteLLMTransport:
                 model=self.model,
                 kwargs=self.kwargs,
             )
+        # Read the chat-native projection inputs before the policy drops every
+        # Responses-only kwarg (the replacement map is one of them).
+        native_tools_prompt = bool(self.kwargs.pop("a0_native_tools_prompt", False))
+        native_tools_replacements = self.kwargs.get("responses_prompt_replacements")
+        self.live_tool_preview = bool(self.kwargs.get("tools"))
         self.policy = TransportPolicy.from_request(
             self.model,
             self.kwargs,
             messages=self.messages,
         )
+        if native_tools_prompt and self.policy.mode is TransportMode.CHAT_COMPLETIONS:
+            # Native schemas carry each tool's description and parameters, and the
+            # native communication block replaces the text-JSON reply protocol for
+            # this request only; rendered prompt and stored history stay as-is.
+            from helpers.responses_tools import project_system_prompt
+
+            self.messages = project_system_prompt(
+                self.messages, native_tools_replacements
+            )
 
     def complete(self) -> ChatChunk:
         while True:
@@ -252,6 +299,7 @@ class LiteLLMTransport:
                 if self.policy.mode is TransportMode.CHAT_COMPLETIONS:
                     raw_response = completion(**self._chat_request(stream=False))
                     parsed = ChatCompletionsTransport.parse(raw_response)
+                    self.last_finish_reason = _finish_reason(raw_response)
                     self.last_result = self._llm_result_from_chat(
                         parsed, raw_response
                     )
@@ -276,6 +324,7 @@ class LiteLLMTransport:
                         **self._chat_request(stream=False)
                     )
                     parsed = ChatCompletionsTransport.parse(raw_response)
+                    self.last_finish_reason = _finish_reason(raw_response)
                     self.last_result = self._llm_result_from_chat(
                         parsed, raw_response
                     )
@@ -303,14 +352,18 @@ class LiteLLMTransport:
                     parser = ChatCompletionsStreamParser()
                     for chunk in iterator:
                         parsed = parser.parse(chunk)
+                        if parser.finish_reason:
+                            self.last_finish_reason = parser.finish_reason
+                            self.last_result = self._stream_result_from_chat_parser(parser)
                         if _has_chunk_delta(parsed):
                             got_any_chunk = True
                             yield parsed
                     parsed = parser.flush()
+                    self.last_finish_reason = parser.finish_reason
+                    self.last_result = self._stream_result_from_chat_parser(parser)
                     if _has_chunk_delta(parsed):
                         got_any_chunk = True
                         yield parsed
-                    self.last_result = self._stream_result_from_chat_parser(parser)
                 else:
                     request = self._responses_request(stream=True)
                     iterator = responses(**request)
@@ -341,17 +394,28 @@ class LiteLLMTransport:
             try:
                 if self.policy.mode is TransportMode.CHAT_COMPLETIONS:
                     iterator = await acompletion(**self._chat_request(stream=True))
-                    parser = ChatCompletionsStreamParser()
+                    if iterator is None:
+                        raise RuntimeError(
+                            "LiteLLM returned no response stream. Check whether the gateway "
+                            "rejected the request or the API key budget was exceeded."
+                        )
+                    parser = ChatCompletionsStreamParser(
+                        live_tool_preview=self.live_tool_preview
+                    )
                     async for chunk in iterator:  # type: ignore[union-attr]
                         parsed = parser.parse(chunk)
+                        if parser.finish_reason:
+                            self.last_finish_reason = parser.finish_reason
+                            self.last_result = self._stream_result_from_chat_parser(parser)
                         if _has_chunk_delta(parsed):
                             got_any_chunk = True
                             yield parsed
                     parsed = parser.flush()
+                    self.last_finish_reason = parser.finish_reason
+                    self.last_result = self._stream_result_from_chat_parser(parser)
                     if _has_chunk_delta(parsed):
                         got_any_chunk = True
                         yield parsed
-                    self.last_result = self._stream_result_from_chat_parser(parser)
                 else:
                     request = self._responses_request(stream=True)
                     iterator = await aresponses(**request)
@@ -493,6 +557,7 @@ class LiteLLMTransport:
             output_items=parsed.get("_output_items"),
             provider_model_key=self.model,
             capability=self._capability_metadata(),
+            finish_reason=self.last_finish_reason,
         )
 
     def _llm_result_from_response(
@@ -530,6 +595,7 @@ class LiteLLMTransport:
             output_items=output_items,
             provider_model_key=self.model,
             capability=self._capability_metadata(),
+            finish_reason=self.last_finish_reason,
         )
 
     def _capability_metadata(self) -> dict[str, Any]:
@@ -714,13 +780,50 @@ class ChatCompletionsTransport:
         return ResponsesTransport.function_call_object(item)
 
 
+def _partial_json_string(arguments: str, key: str) -> str:
+    """Best-effort decode of an incomplete JSON string value for live display."""
+    if not arguments:
+        return ""
+    marker = '"' + key + '"'
+    index = arguments.find(marker)
+    if index < 0:
+        return ""
+    colon = arguments.find(":", index + len(marker))
+    if colon < 0:
+        return ""
+    start = arguments.find('"', colon + 1)
+    if start < 0:
+        return ""
+    out: list[str] = []
+    escaped = False
+    for char in arguments[start + 1 :]:
+        if escaped:
+            out.append({
+                "n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "/": "/",
+            }.get(char, char))
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char == '"':
+            break
+        out.append(char)
+    return "".join(out)
+
+
 class ChatCompletionsStreamParser:
-    def __init__(self) -> None:
+    def __init__(self, *, live_tool_preview: bool = False) -> None:
+        # Streaming a partial tool envelope is a UI concern, so it is opt-in: the
+        # default contract stays "no delta until the whole call is complete".
+        self.live_tool_preview = bool(live_tool_preview)
         self.reasoning_filter = _ChatReasoningFilter()
         self.tool_calls: dict[str, dict[str, Any]] = {}
         self.order: list[str] = []
         self.emitted = False
+        self._last_preview = ""
         self.usage: dict[str, Any] = {}
+        self.finish_reason = ""
 
     def parse(self, chunk: Any) -> ChatChunk:
         if usage := _reported_usage(chunk):
@@ -731,10 +834,27 @@ class ChatCompletionsStreamParser:
         self._append_tool_calls(_get_value(delta, "tool_calls"))
         self._append_legacy_function_call(_get_value(delta, "function_call"))
 
-        if _get_value(choice, "finish_reason") in {"tool_calls", "function_call"}:
+        if finish_reason := _finish_reason(chunk):
+            self.finish_reason = finish_reason
+        if finish_reason in {"tool_calls", "function_call"}:
+            # Always deliver the completed envelope: earlier chunks may already
+            # carry public commentary, and flush() would otherwise emit nothing.
             text = self._emit()
-            if text and not parsed["response_delta"]:
+            if text:
                 parsed["response_delta"] = text
+        elif self.live_tool_preview and not parsed["response_delta"]:
+            preview = self._preview()
+            if preview and preview != self._last_preview:
+                self._last_preview = preview
+                parsed["response_delta"] = preview
+                parsed["is_tool_preview"] = True
+            answer = self.response_text_preview()
+            if answer:
+                parsed["response_text_preview"] = answer
+                # `unified_turn` forwards `response_preview` as the callback's
+                # full-text argument, so a native answer streams to the UI while
+                # its tool-call arguments are still arriving.
+                parsed["response_preview"] = answer
         return parsed
 
     def flush(self) -> ChatChunk:
@@ -793,6 +913,45 @@ class ChatCompletionsStreamParser:
         if text:
             self.emitted = True
         return text
+
+    def response_text_preview(self) -> str:
+        """Partially decoded `text` argument of an in-flight `response` call.
+
+        Providers stream a native call's arguments as JSON text, so a long final
+        answer would otherwise reach the UI only when the whole call completes.
+        """
+        for key in self.order:
+            call = self.tool_calls.get(key) or {}
+            function = call.get("function") or {}
+            if str(function.get("name") or "") != "response":
+                continue
+            partial = _partial_json_string(str(function.get("arguments") or ""), "text")
+            if partial:
+                return partial
+        return ""
+
+    def _preview(self) -> str:
+        """Incremental canonical JSON so the UI can show the call as it streams."""
+        previews = []
+        for call in self._ordered_tool_calls():
+            function = call.get("function") or {}
+            name = str(function.get("name") or "")
+            if not name:
+                continue
+            arguments = str(function.get("arguments") or "").strip() or "{}"
+            previews.append(
+                '{"tool_name":' + json.dumps(name, ensure_ascii=False)
+                + ',"tool_args":' + arguments + "}"
+            )
+        if not previews:
+            return ""
+        if len(previews) == 1:
+            return previews[0]
+        return (
+            '{"tool_name":"parallel_tool_calls","tool_args":{"calls":['
+            + ",".join(previews)
+            + "]}}"
+        )
 
     @staticmethod
     def _tool_call_key(tool_call: Any, fallback_index: int) -> str:
@@ -2261,6 +2420,10 @@ def _without_stream_kwarg(kwargs: dict[str, Any]) -> dict[str, Any]:
 def _first_choice(chunk: Any) -> Any:
     choices = _get_value(chunk, "choices") or []
     return choices[0] if choices else {}
+
+
+def _finish_reason(chunk: Any) -> str:
+    return str(_get_value(_first_choice(chunk), "finish_reason") or "")
 
 
 def _get_value(obj: Any, key: str) -> Any:

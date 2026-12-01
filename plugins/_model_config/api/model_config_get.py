@@ -10,7 +10,7 @@ class ModelConfigGet(ApiHandler):
         project_name = input.get("project_name", "")
         agent_profile = input.get("agent_profile", "")
         context_id = str(input.get("context_id") or "").strip()
-        context = AgentContext.get(context_id) if context_id else None
+        context = AgentContext.use(context_id) if context_id else None
         agent = context.agent0 if context else None
 
         if agent:

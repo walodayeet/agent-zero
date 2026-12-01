@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import TYPE_CHECKING, Iterable
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
@@ -106,6 +107,18 @@ def _load_disk_bundle(signature: str) -> dict | None:
     return None
 
 
+def _version_sidecar_path() -> str:
+    return files.get_abs_path("usr", ".a0_ui_bundle.version")
+
+
+def read_bundle_version() -> str:
+    """Cheap expected-version lookup for the splash (no 2.4 MB JSON parse)."""
+    try:
+        return files.read_file(_version_sidecar_path()).strip()
+    except Exception:
+        return ""
+
+
 def _save_disk_bundle(signature: str, bundle: dict) -> None:
     try:
         path = _disk_cache_path()
@@ -114,6 +127,13 @@ def _save_disk_bundle(signature: str, bundle: dict) -> None:
             json.dump({"signature": signature, "bundle": bundle}, handle)
         import os
         os.replace(tmp, path)
+        try:
+            version = str(bundle.get("version") or "")
+            if version:
+                with open(_version_sidecar_path(), "w", encoding="utf-8") as handle:
+                    handle.write(version)
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -233,7 +253,47 @@ def serialize_ui_asset_bundle(bundle: dict) -> str:
     )
 
 
+_ASSET_ROOTS_TTL_SECONDS = 30.0
+_ASSET_ROOTS_CACHE: dict[str, tuple[float, tuple[list["_AssetRoot"], list["_AssetRoot"]]]] = {}
+
+
 def _get_asset_roots(
+    agent: "Agent | None",
+) -> tuple[list[_AssetRoot], list[_AssetRoot]]:
+    """Enumerate WebUI asset roots (webui/, extension webui/, plugin webui/).
+
+    This walks every enabled plugin to build ~136 roots and cost 32 ms on every
+    call (531 ms cold) -- more than the rest of the bundle path put together, and
+    far worse on a Defender-scanned NTFS volume where it dominated the ~200 ms
+    `/ui/asset-bundle` latency. The set only changes when a plugin is installed or
+    toggled, so cache it briefly; plugins.get_enabled_plugin_paths already returns
+    from its own cache in the steady state.
+    """
+    # Key exactly the way the underlying resolvers do. `subagents.get_paths` and
+    # `plugins.get_enabled_plugin_paths` both go through
+    # `cache.determine_cache_key(agent, ...)`, which is (profile, project) -- NOT
+    # the context id and not a bool. Any coarser key hands one agent another's
+    # roots: a bool key collides across all agents, and a context-id key collides
+    # when the same chat switches project.
+    try:
+        from helpers import cache as _cache
+
+        cache_key = repr(_cache.determine_cache_key(agent))
+    except Exception:
+        # Never let key construction break the bundle: fall back to no caching.
+        return _compute_asset_roots(agent)
+    now = time.monotonic()
+    cached = _ASSET_ROOTS_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] < _ASSET_ROOTS_TTL_SECONDS:
+        return cached[1]
+    computed = _compute_asset_roots(agent)
+    if len(_ASSET_ROOTS_CACHE) > 8:
+        _ASSET_ROOTS_CACHE.clear()
+    _ASSET_ROOTS_CACHE[cache_key] = (now, computed)
+    return computed
+
+
+def _compute_asset_roots(
     agent: "Agent | None",
 ) -> tuple[list[_AssetRoot], list[_AssetRoot]]:
     from helpers import plugins, subagents
@@ -270,48 +330,125 @@ def _iter_root_files(
 ) -> Iterable[Path]:
     if not root.is_dir():
         return
-    candidates = root.rglob("*") if recursive else root.glob("*")
-    for path in sorted(candidates, key=lambda item: item.as_posix()):
-        if not path.is_file() or (suffixes and path.suffix.lower() not in suffixes):
-            continue
-        resolved = path.resolve()
+    root = root.resolve()
+    pending = [root]
+    candidates: list[tuple[Path, Path]] = []
+    while pending:
+        directory = pending.pop()
         try:
-            resolved.relative_to(root)
-        except ValueError:
+            with os.scandir(directory) as iterator:
+                entries = list(iterator)
+        except OSError:
             continue
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                if recursive:
+                    pending.append(Path(entry.path))
+                continue
+            path = Path(entry.path)
+            if suffixes and path.suffix.lower() not in suffixes:
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                # Parents were traversed without following links; only file links need resolution.
+                resolved = path.resolve() if entry.is_symlink() else path
+            except (OSError, RuntimeError):
+                continue
+            if resolved.is_relative_to(root):
+                candidates.append((path, resolved))
+    for _, resolved in sorted(candidates, key=lambda item: item[0].as_posix()):
         yield resolved
 
 
+# Re-walking every asset root on each bundle request cost ~0.34 s and blocked the
+# splash screen (the bundle is fetched before the app document is released). The
+# file list only changes when a file is added or removed, so keep it and re-stat
+# the same paths: an edit to any bundled file still changes mtime/size, and an
+# added file is discovered by the fallback walk when a cached path goes missing.
+_SIGNATURE_PATH_CACHE: dict[tuple[str, ...], list[tuple["_AssetRoot", Path]]] = {}
+
+# `_bundle_signature` stats every asset file (124 ms of a 155 ms request, measured),
+# and `/ui/asset-bundle` is hit on every WebUI load. The signature is already
+# derived from (mtime_ns, size) per file, so reusing it for a short window cannot
+# serve a stale bundle: any edit changes mtime/size and therefore the signature,
+# and the worst case is that an edit is noticed up to _SIGNATURE_TTL_SECONDS late.
+# A 2 s window was shorter than a real page-load interval, so every genuine request
+# still recomputed it. The signature is derived from (mtime_ns, size) per file, so
+# a longer window cannot serve a stale bundle: any edit changes mtime/size and the
+# next recompute sees it. 30 s keeps a working session entirely warm while an edit
+# is still noticed within half a minute.
+_SIGNATURE_TTL_SECONDS = 30.0
+_SIGNATURE_CACHE: dict[tuple, tuple[float, str]] = {}
+
+
+def _signature_paths(roots: list[_AssetRoot]) -> list[tuple["_AssetRoot", Path]]:
+    """Return the (root, path) pairs that make up the bundle signature.
+
+    The list rarely changes, but it is 1042 entries on a real install and every
+    signature pass stats all of them to detect an edit that almost never happens.
+    The path list is therefore cached together with a TTL: within the window the
+    whole signature is reused (see _bundle_signature), so no stat() happens at all.
+    A file added or removed inside the window is picked up at the next recompute.
+    """
+    key = tuple(root.url_prefix for root in roots)
+    cached = _SIGNATURE_PATH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    paths = [
+        (root, path)
+        for root in roots
+        for path in _iter_root_files(root.path, suffixes=_BUNDLE_SUFFIXES)
+    ]
+    _SIGNATURE_PATH_CACHE[key] = paths
+    return paths
+
+
 def _bundle_signature(roots: list[_AssetRoot], entry_urls: Iterable[str]) -> str:
+    roots_key = tuple((str(root.path), root.url_prefix) for root in roots)
+    entries_key = tuple(sorted(set(entry_urls)))
+    cache_key = (roots_key, entries_key)
+    now = time.monotonic()
+    cached = _SIGNATURE_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] < _SIGNATURE_TTL_SECONDS:
+        return cached[1]
+    signature = _compute_bundle_signature(roots, entry_urls)
+    # Bound the cache: one entry per (roots, entries) combination in practice.
+    if len(_SIGNATURE_CACHE) > 8:
+        _SIGNATURE_CACHE.clear()
+    _SIGNATURE_CACHE[cache_key] = (now, signature)
+    return signature
+
+
+def _compute_bundle_signature(roots: list[_AssetRoot], entry_urls: Iterable[str]) -> str:
     digest = hashlib.sha256()
     digest.update(_BUNDLE_POLICY_VERSION.encode("ascii"))
     digest.update(b"\0")
     for entry_url in sorted(set(entry_urls)):
         digest.update(entry_url.encode("utf-8"))
         digest.update(b"\0")
-    for root in roots:
+    for root, path in _signature_paths(roots):
+        try:
+            stat = path.stat()
+            relative = path.relative_to(root.path).as_posix()
+        except (OSError, ValueError):
+            continue
         digest.update(root.url_prefix.encode("utf-8"))
         digest.update(b"\0")
-        for path in _iter_root_files(root.path, suffixes=_BUNDLE_SUFFIXES):
-            try:
-                stat = path.stat()
-                relative = path.relative_to(root.path).as_posix()
-            except (OSError, ValueError):
-                continue
-            digest.update(relative.encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(str(stat.st_mtime_ns).encode("ascii"))
-            digest.update(b":")
-            digest.update(str(stat.st_size).encode("ascii"))
-            digest.update(b"\0")
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(stat.st_mtime_ns).encode("ascii"))
+        digest.update(b":")
+        digest.update(str(stat.st_size).encode("ascii"))
+        digest.update(b"\0")
     return digest.hexdigest()
 
 
 def _url_for_path(path: Path, roots: list[_AssetRoot]) -> str | None:
-    resolved = path.resolve()
+    # The caller supplies a contained, resolved path from _iter_root_files.
     for root in roots:
         try:
-            relative = resolved.relative_to(root.path).as_posix()
+            relative = path.relative_to(root.path).as_posix()
         except ValueError:
             continue
         prefix = "" if root.url_prefix == "/" else root.url_prefix

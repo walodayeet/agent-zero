@@ -14,6 +14,27 @@ For architecture and source-linked internals, use
 stays practical: what to ask, where files appear, what to check, and how to know
 the plugin actually works.
 
+## Start From A Scaffold
+
+You do not have to hand-assemble the tree. One command produces a valid plugin
+with the manifest, lifecycle hooks, and working stubs:
+
+```bash
+python scripts/new_plugin.py --name my_plugin \
+  --description "What it does." \
+  --capabilities fs.write.workdir \
+  --tool my_tool --hook monologue_end --webui message_rendered
+```
+
+Or from a JSON spec (this is what agents call): `python scripts/new_plugin.py --spec plugin.json`,
+or `POST /api/plugin_scaffold`. Every generated stub is a real contract — the tool
+stub ships with its `prompts/agent.system.tool.<name>.md`, the extension stub is
+loadable, and `tests/test_<name>.py` asserts the manifest.
+
+Plugins declare the side effects they need in `plugin.yaml` `capabilities:`.
+The framework audits (and later enforces) them: see
+[Plugin Capabilities](plugin-capabilities.md).
+
 ## What You Are Making
 
 `unread_dot` is intentionally tiny:
@@ -116,6 +137,19 @@ When you open that chat again, the dot clears.
 This example watches for chat activity. In normal use, that means "the agent did
 something in a chat you were not watching." It does not read every message in
 every other chat.
+
+## Tooling Around The Plugin
+
+| need | command |
+|---|---|
+| scaffold a plugin + test | `python scripts/new_plugin.py --name … --tool … --hook …` |
+| check a plugin before shipping | `python scripts/plugin_conformance.py <plugin>` |
+| live-edit loop | `A0_PLUGIN_DEV=1` (watcher reloads modules + WebUI cache) |
+| settings page from a schema | `settings_schema:` in `plugin.yaml`; install renders `webui/config.html` |
+| run a plugin's hooks in tests | `helpers.plugin_testing.run_hook(plugin, point, **kwargs)` |
+| signing / lockfile / telemetry | `python scripts/plugin_admin.py <action>` |
+
+Full reference: [Plugin System](plugin-system.md).
 
 ## Review It
 

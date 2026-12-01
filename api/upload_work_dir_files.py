@@ -13,7 +13,7 @@ import posixpath
 class UploadWorkDirFiles(ApiHandler):
     async def process(self, input: dict, request: Request) -> dict | Response:
         if "files[]" not in request.files:
-            raise Exception("No files uploaded")
+            return Response(json.dumps({"error": "No files uploaded"}), status=400, mimetype="application/json")
 
         current_path = request.form.get("path", "")
         uploaded_files = request.files.getlist("files[]")

@@ -31,7 +31,8 @@ def test_direct_subordinate_task_lifecycle(monkeypatch, outcome, depth):
 
     async def delegate(parent):
         tool = call_subordinate.Delegation(parent, "call_subordinate", None, {}, "", None)
-        return await tool.execute(message="work")
+        # Blocking delegation is now opt-in: background starts by default.
+        return await tool.execute(message="work", wait=True)
 
     async def leaf():
         started.set()
@@ -127,3 +128,57 @@ async def test_legacy_subordinate_keeps_shared_task(monkeypatch):
     tool = call_subordinate.Delegation(parent, "call_subordinate", None, {}, "", None)
     assert (await tool.execute(message="work")).message == "legacy"
     assert parent.context.task is None
+
+
+def _background_child(monkeypatch, parent, ran):
+    """Child with its own context whose monologue records execution."""
+    child = Agent(1, AgentConfig(mcp_servers=""))
+    monkeypatch.setattr(
+        call_subordinate, "get_or_create_subordinate", lambda *a, **kw: child
+    )
+
+    async def monologue():
+        ran.append(True)
+        return "child-result"
+
+    monkeypatch.setattr(child, "monologue", monologue)
+    return child
+
+
+def test_delegation_defaults_to_background(monkeypatch):
+    """Delegation must not block the parent unless `wait: true` is explicit."""
+    monkeypatch.setattr(extension, "call_extensions_sync", lambda *args, **kwargs: None)
+    monkeypatch.setattr(AgentContext, "_contexts", {})
+    monkeypatch.setattr(Agent, "hist_add_user_message", lambda *args: None)
+    monkeypatch.setattr(
+        call_subordinate.message_queue, "log_user_message", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(call_subordinate.persist_chat, "save_tmp_chat", lambda ctx: None)
+
+    parent = Agent(0, AgentConfig(mcp_servers=""))
+    ran = []
+    child = _background_child(monkeypatch, parent, ran)
+    started = []
+
+    def fake_register(context, **kwargs):
+        record = call_subordinate.task_runtime.ParallelJob(
+            id="task-test",
+            parent_context_id=context.id,
+            index=0,
+            tool_name=kwargs.get("tool_name", ""),
+            tool_args=kwargs.get("args") or {},
+            kind=kwargs.get("kind", "tool"),
+        )
+        started.append(record)
+        return record
+
+    monkeypatch.setattr(call_subordinate.task_runtime, "register_task", fake_register)
+    monkeypatch.setattr(call_subordinate.DeferredTask, "start_task", lambda self, *a, **kw: None)
+
+    tool = call_subordinate.Delegation(parent, "call_subordinate", None, {}, "", None)
+    result = asyncio.run(tool.execute(message="work"))
+
+    assert started, "default delegation must register a background task"
+    assert result.message == call_subordinate.task_runtime.format_started(started[0])
+    assert not ran, "background delegation must not run the child inside this turn"
+    assert child.context is not parent.context

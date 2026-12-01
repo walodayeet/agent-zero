@@ -9,11 +9,20 @@ def read(*parts: str) -> str:
     return (PROJECT_ROOT / Path(*parts)).read_text(encoding="utf-8")
 
 
-def test_full_log_replays_replace_existing_message_dom():
+def test_render_state_resets_on_a_log_guid_change_only():
+    """A *delta* window that starts at item 0 must not wipe the pane.
+
+    Incremental windows are `[first..last]` of the changed update cursors, so a
+    delta that happens to begin at item 0 used to clear every rendered record
+    and re-merge only that delta; earlier rows (the user message, the answer)
+    were never re-sent and the chat stayed truncated until a reload. Real log
+    resets arrive as a guid change, which still resets the render state.
+    """
     index_js = read("webui", "index.js")
     messages_js = read("webui", "js", "messages.js")
 
-    assert "snapshot.logs?.[0]?.no === 0" in index_js
+    assert "snapshot.logs?.[0]?.no === 0" not in index_js
+    assert "if (lastLogGuid != snapshot.log_guid)" in index_js
     assert "msgs.resetMessageRenderState();" in index_js
     assert "export function resetMessageRenderState" in messages_js
     assert "normalized.sort(" in messages_js
@@ -81,11 +90,22 @@ def test_context_switch_uses_three_bubble_chat_loading_splash():
     assert "const CHAT_LOADING_SPLASH_DELAY_MS = 300" in index_js
     assert "chatLoadingSplashVisible = true" in index_js
     assert "@keyframes chat-loading-splash-fade-in" in messages_css
+    splash_css = re.search(
+        r"\.chat-loading-splash \{(?P<body>.*?)\}",
+        messages_css,
+        flags=re.DOTALL,
+    )
+    assert splash_css and "background" not in splash_css.group("body")
     index_css = read("webui", "index.css")
     assert "'chat-active': $store.welcomeStore" in index_html
     assert "#right-panel.chat-active" in index_css
     assert "background-color 0.2s ease-out" in index_css
-    assert "background: var(--color-background)" not in welcome_html
+    welcome_container_css = re.search(
+        r"\.welcome-container \{(?P<body>.*?)\}",
+        welcome_html,
+        flags=re.DOTALL,
+    )
+    assert welcome_container_css and "background" not in welcome_container_css.group("body")
     assert "--three-bubble-loader-delay: 0.16s" in loading_css
     assert "--three-bubble-loader-delay: 0.32s" in loading_css
     assert "animation-delay: var(--three-bubble-loader-delay)" in loading_css

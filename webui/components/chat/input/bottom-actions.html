@@ -12,6 +12,7 @@
 <body>
   <template x-if="$store.chatInput">
     <div class="chat-bottom-actions-menu">
+      <x-extension id="chat-more-actions-start"></x-extension>
       <input
         type="file"
         x-ref="chatFileInput"
@@ -95,6 +96,7 @@
         </svg>
         <span>Context</span>
       </button>
+      <x-extension id="chat-more-actions-end"></x-extension>
     </div>
   </template>
 

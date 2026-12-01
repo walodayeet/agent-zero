@@ -2,9 +2,11 @@
 run terminal, python, or nodejs commands
 args:
 - `runtime`: `terminal`, `python`, `nodejs`, or `output`
-- `code`: command or script code
+- `code`: command or script code as a single string; required for `terminal`, `python`, and `nodejs`
 - `session`: terminal session id; default `0`
 - `reset`: kill a session before running; `true` or `false`
+- `wait`: `true` (default) blocks for output; `false` starts the command in the background and returns a task id immediately
+- `background`: same as `wait: false`; use it for long servers, builds and tests, then read the result with the `task` tool
 rules:
 - place the command or script in `code`
 - use `runtime=output` to poll running work

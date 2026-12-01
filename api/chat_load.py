@@ -6,8 +6,8 @@ from helpers import persist_chat
 class LoadChats(ApiHandler):
     async def process(self, input: Input, request: Request) -> Output:
         chats = input.get("chats", [])
-        if not chats:
-            raise Exception("No chats provided")
+        if not chats or not isinstance(chats, list):
+            return Response("No chats provided", status=400)
 
         ctxids = persist_chat.load_json_chats(chats)
 

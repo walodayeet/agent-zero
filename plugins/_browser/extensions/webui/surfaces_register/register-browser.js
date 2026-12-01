@@ -1,4 +1,11 @@
-import { store as browserStore } from "/plugins/_browser/webui/browser-store.js";
+// Registration must stay cheap: it runs before the workspace can paint, and
+// browser-store pulls websocket/api/file-browser (~200 KB). Load it only when
+// the Browser surface is actually opened.
+let browserStorePromise = null;
+function browserStore() {
+  browserStorePromise ||= import("/plugins/_browser/webui/browser-store.js").then((m) => m.store);
+  return browserStorePromise;
+}
 
 function waitForElement(selector, timeoutMs = 3000) {
   const found = document.querySelector(selector);
@@ -76,19 +83,19 @@ export default async function registerBrowserSurface(canvas) {
     icon: "language",
     order: 10,
     modalPath: "/plugins/_browser/webui/main.html",
-    beginDockHandoff() {
-      browserStore.beginSurfaceHandoff?.();
+    async beginDockHandoff() {
+      (await browserStore()).beginSurfaceHandoff?.();
     },
-    finishDockHandoff() {
-      browserStore.finishSurfaceHandoff?.();
+    async finishDockHandoff() {
+      (await browserStore()).finishSurfaceHandoff?.();
     },
-    cancelDockHandoff() {
-      browserStore.cancelSurfaceHandoff?.();
+    async cancelDockHandoff() {
+      (await browserStore()).cancelSurfaceHandoff?.();
     },
     async open(payload = {}) {
       await waitForElement('[data-surface-id="browser"] .browser-panel');
       const panel = await waitForVisibleCanvasPanel('[data-surface-id="browser"] .browser-panel');
-      const browser = browserStore;
+      const browser = await browserStore();
       if (panel && browser?.onOpen) {
         await browser.onOpen(panel, {
           mode: "canvas",
@@ -98,7 +105,8 @@ export default async function registerBrowserSurface(canvas) {
       }
     },
     async close() {
-      await browserStore.cleanup?.();
+      const store = await browserStore();
+      await store.cleanup?.();
     },
   });
 }

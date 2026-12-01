@@ -12,7 +12,16 @@
 
 ## Local Contracts
 
+- Filesystem watchdog reconciliation is a full unschedule/reschedule repass serialized by `_observer_lock`, with `_scheduled_roots` recording only the roots that actually scheduled (a failed repass must not leave stale state); `watchdog.py.dox.md` owns the locking contract.
+- UI bundle inventory uses directory-entry metadata to avoid repeated host-mount path checks while preserving symlink containment; `ui_bundler.py.dox.md` owns the details.
 - Preserve public helper APIs used by core code and plugins unless all callers, docs, and tests are updated.
+- Session/CSRF cookie NAMES must derive from `runtime.get_persistent_id()` and never from
+  `get_runtime_id()` (per-process, so a restart renames the cookie and logs everyone out). Cookie
+  SIGNATURES need `FLASK_SECRET_KEY` in `usr/.env`; and login must set `session.permanent = True` or Flask
+  emits no `Expires` and the client drops the cookie on close. `runtime_epoch` / restart `runtimeId` stay
+  per-process on purpose — they are liveness signals.
+- `git.get_remote_releases` is TTL-cached (300 s, successes only) because it shells out to `git ls-remote`
+  against GitHub and the self-update panel calls it on every WebUI load; measured 5.6 s of page load without
 - Use structured parsers and serializers for YAML, JSON, paths, and URLs instead of ad hoc string handling.
 - Keep path handling constrained to intended roots for user files, uploads, downloads, projects, and workdirs.
 - Project metadata defaults must remain backwards-compatible; missing `include_agents_md` is treated as enabled, project instruction file content is injected with an explicit source path, and active-project AGENTS.md path-chain guidance is assembled into prompt protocol without duplicating the project root AGENTS.md.

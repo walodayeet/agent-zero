@@ -12,4 +12,6 @@ class SaveChat(Extension):
         if self.agent.context.type == AgentContextType.BACKGROUND:
             return
 
-        persist_chat.save_tmp_chat(self.agent.context)
+        # Disk write + fsync run on a worker thread so the event loop keeps
+        # streaming; the per-context lock keeps successive writes in order.
+        await persist_chat.save_tmp_chat_async(self.agent.context)

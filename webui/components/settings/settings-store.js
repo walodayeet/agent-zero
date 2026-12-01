@@ -8,6 +8,7 @@ import {
   setConfiguredTimeFormat,
   setConfiguredTimezone,
 } from "/js/time-utils.js";
+import { callJsExtensions } from "/js/extensions.js";
 
 // Constants
 const VIEW_MODE_STORAGE_KEY = "settingsActiveTab";
@@ -102,6 +103,24 @@ const TAB_ITEMS = Object.freeze([
   },
 ]);
 
+const BUILTIN_TAB_IDS = new Set(TAB_ITEMS.map((item) => item.id));
+
+function normalizePluginId(id) {
+  if (typeof id !== "string") return null;
+  const trimmed = id.trim().toLowerCase();
+  if (!trimmed || !/^[a-z0-9_-]+$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function isValidPluginComponentPath(path) {
+  if (typeof path !== "string") return false;
+  const trimmed = path.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("://") || trimmed.startsWith("//")) {
+    return false;
+  }
+  return /^\/?(plugins|components)\/[a-zA-Z0-9_/-]+\.html?$/i.test(trimmed);
+}
+
 // Field button actions (field id -> modal path)
 const FIELD_BUTTON_MODAL_BY_ID = Object.freeze({
   mcp_servers_config: "settings/mcp/client/mcp-servers.html",
@@ -133,6 +152,10 @@ const model = {
   expandedNavGroups: {},
   searchQuery: "",
   uiVisibility: null,
+  _pluginTabs: [],
+  _mountedPanels: null,
+  _loadingContributions: false,
+  _openedWithExplicitTab: false,
   
   // Tab state
   _activeTab: DEFAULT_TAB,
@@ -160,11 +183,36 @@ const model = {
     this.expandedNavGroups = this.createDefaultExpandedNavGroups(this._activeTab);
   },
 
+  async loadPluginContributions() {
+    if (this._loadingContributions) return;
+    this._loadingContributions = true;
+    try {
+      // Re-initialize plugin tabs to prevent disabled plugins remaining after reload
+      this._pluginTabs = [];
+      const hasManifest = Boolean(globalThis.runtimeInfo?.webuiExtensions);
+      const canCallExtensions =
+        typeof callJsExtensions === "function" &&
+        (hasManifest || typeof globalThis.runtimeInfo !== "undefined");
+
+      if (canCallExtensions) {
+        await callJsExtensions("settings_tabs_register", this);
+      }
+    } catch (e) {
+      console.error("[settings] Error loading plugin contributions:", e);
+    } finally {
+      this._loadingContributions = false;
+    }
+  },
+
   async onOpen() {
     this.error = null;
     this.isLoading = true;
     this.uiVisibility = preferencesStore.uiVisibilitySnapshot();
-    
+
+    // 1. Ensure plugin contributions load BEFORE resolving persisted tab ID
+    await this.loadPluginContributions();
+
+    // 2. Fetch settings
     try {
       const response = await API.callJsonApi("settings_get", null);
       if (response && response.settings) {
@@ -186,7 +234,19 @@ const model = {
 
     this.refreshUpdateStatus();
 
+    // 3. Restore persisted tab or hash
     const hashSectionId = this.getHashSectionId();
+    if (!this._openedWithExplicitTab) {
+      try {
+        const saved = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+        if (saved) {
+          const normalized = this.normalizeTabId(saved);
+          if (normalized) this._activeTab = normalized;
+        }
+      } catch {}
+    }
+    this._openedWithExplicitTab = false;
+
     const openedHashSection = hashSectionId
       ? this.activateSection(hashSectionId, { persist: false })
       : false;
@@ -211,6 +271,7 @@ const model = {
     this.isLoading = false;
     this.searchQuery = "";
     this.uiVisibility = null;
+    this._mountedPanels?.clear();
   },
 
   get uiControls() {
@@ -266,11 +327,149 @@ const model = {
   },
 
   normalizeTabId(tabName) {
-    return TAB_ITEMS.some((item) => item.id === tabName) ? tabName : DEFAULT_TAB;
+    if (!tabName) return DEFAULT_TAB;
+    const name = String(tabName).trim().toLowerCase();
+    return this.navItems.some((item) => item.id === name) ? name : DEFAULT_TAB;
+  },
+
+  get pluginTabs() {
+    return Array.isArray(this._pluginTabs) ? this._pluginTabs : [];
   },
 
   get navItems() {
-    return TAB_ITEMS;
+    return [...TAB_ITEMS, ...this.pluginTabs];
+  },
+
+  isPluginTab(tabName) {
+    return !BUILTIN_TAB_IDS.has(this.normalizeTabId(tabName));
+  },
+
+  getCategory(tabName) {
+    const id = this.normalizeTabId(tabName);
+    return this.navItems.find((item) => item.id === id) || null;
+  },
+
+  getPluginCategory(tabName) {
+    const id = this.normalizeTabId(tabName);
+    return this.pluginTabs.find((item) => item.id === id) || null;
+  },
+
+  get activeCategory() {
+    return this.getCategory(this.activeTab);
+  },
+
+  isPanelMounted(tabName) {
+    if (!this._mountedPanels) this._mountedPanels = new Set();
+    const id = this.normalizeTabId(tabName);
+    if (this._activeTab === id) {
+      this._mountedPanels.add(id);
+      return true;
+    }
+    return this._mountedPanels.has(id);
+  },
+
+  registerCategory(definition) {
+    if (!definition || typeof definition !== "object") {
+      console.warn("[settings] registerCategory: expected definition object", definition);
+      return false;
+    }
+
+    const id = normalizePluginId(definition.id);
+    if (!id) {
+      console.warn(`[settings] registerCategory: invalid or missing category ID "${definition?.id}". Must match [a-z0-9_-]+`);
+      return false;
+    }
+
+    if (BUILTIN_TAB_IDS.has(id)) {
+      console.warn(`[settings] Cannot override built-in settings category "${id}". Registration ignored.`);
+      return false;
+    }
+
+    const componentPath = typeof definition.componentPath === "string" ? definition.componentPath.trim() : "";
+    if (!isValidPluginComponentPath(componentPath)) {
+      console.warn(`[settings] registerCategory: invalid componentPath "${definition.componentPath}". Must be local plugin/component HTML path.`);
+      return false;
+    }
+
+    const label = String(definition.label || id).trim();
+    const icon = String(definition.icon || "extension").trim();
+    const order = typeof definition.order === "number" ? definition.order : 100;
+    const description = definition.description ? String(definition.description).trim() : "";
+    const keywords = Array.isArray(definition.keywords) ? definition.keywords.map((k) => String(k).trim()) : [];
+
+    let sections = [];
+    if (Array.isArray(definition.sections) && definition.sections.length > 0) {
+      sections = definition.sections
+        .map((sec, idx) => {
+          const secId = String(sec?.id || `section-${id}-${idx}`).trim();
+          return {
+            id: secId,
+            label: String(sec?.label || `Section ${idx + 1}`).trim(),
+            icon: String(sec?.icon || icon).trim(),
+            description: sec?.description ? String(sec.description).trim() : "",
+            keywords: Array.isArray(sec?.keywords) ? sec.keywords.map((k) => String(k).trim()) : [],
+          };
+        })
+        .filter((sec) => Boolean(sec.id));
+    }
+
+    if (sections.length === 0) {
+      sections = [
+        {
+          id: `section-${id}`,
+          label,
+          icon,
+          description,
+          keywords,
+        },
+      ];
+    }
+
+    const normalized = {
+      id,
+      label,
+      icon,
+      componentPath,
+      order,
+      description,
+      keywords,
+      sections,
+    };
+
+    if (!Array.isArray(this._pluginTabs)) this._pluginTabs = [];
+
+    const existingIndex = this._pluginTabs.findIndex((item) => item.id === id);
+    if (existingIndex >= 0) {
+      this._pluginTabs.splice(existingIndex, 1, normalized);
+    } else {
+      this._pluginTabs.push(normalized);
+    }
+
+    this._pluginTabs.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+
+    if (typeof this.expandedNavGroups?.[id] === "undefined") {
+      this.expandedNavGroups = {
+        ...(this.expandedNavGroups || {}),
+        [id]: this._activeTab === id,
+      };
+    }
+
+    return true;
+  },
+
+  escapeHtmlAttr(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  },
+
+  getCategoryComponentHtml(category) {
+    if (!category?.componentPath) return "";
+    const path = String(category.componentPath).trim();
+    return `<x-component path="${this.escapeHtmlAttr(path)}" data-settings-tab="${this.escapeHtmlAttr(category.id)}"></x-component>`;
   },
 
   get normalizedSearchQuery() {
@@ -283,9 +482,9 @@ const model = {
 
   get filteredNavItems() {
     const query = this.normalizedSearchQuery;
-    if (!query) return TAB_ITEMS;
+    if (!query) return this.navItems;
 
-    return TAB_ITEMS
+    return this.navItems
       .map((item) => {
         const itemMatches = this.getNavSearchText(item).includes(query);
         const sections = itemMatches
@@ -297,7 +496,7 @@ const model = {
   },
 
   get activeTabItem() {
-    return TAB_ITEMS.find((item) => item.id === this.activeTab) || TAB_ITEMS[0];
+    return this.navItems.find((item) => item.id === this.activeTab) || this.navItems[0];
   },
 
   get sectionItems() {
@@ -305,16 +504,18 @@ const model = {
   },
 
   getFirstSectionId(tabName = this.activeTab) {
-    const tab = TAB_ITEMS.find((item) => item.id === tabName) || TAB_ITEMS[0];
+    const tab = this.navItems.find((item) => item.id === tabName) || this.navItems[0];
     return tab?.sections?.[0]?.id || null;
   },
 
   getNavSearchText(item) {
-    return `${item?.label || ""} ${item?.id || ""}`.toLowerCase();
+    const parts = [item?.label || "", item?.id || "", item?.description || ""];
+    if (Array.isArray(item?.keywords)) parts.push(...item.keywords);
+    return parts.join(" ").toLowerCase();
   },
 
   createDefaultExpandedNavGroups(activeTab = this.activeTab) {
-    return TAB_ITEMS.reduce((groups, item) => {
+    return this.navItems.reduce((groups, item) => {
       groups[item.id] = item.id === activeTab;
       return groups;
     }, {});
@@ -388,7 +589,7 @@ const model = {
 
   getTabIdForSection(sectionId) {
     if (!sectionId) return null;
-    const tab = TAB_ITEMS.find((item) =>
+    const tab = this.navItems.find((item) =>
       item.sections?.some((section) => section.id === sectionId)
     );
     return tab?.id || null;
@@ -733,6 +934,7 @@ const model = {
   // Open settings modal from external callers
   async open(initialTab = null, initialSection = null) {
     if (initialTab) {
+      this._openedWithExplicitTab = true;
       this.activeTab = initialTab;
       history.replaceState(null, "", `#${initialSection || this.getFirstSectionId(this.activeTab)}`);
     }

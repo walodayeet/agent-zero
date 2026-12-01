@@ -10,7 +10,7 @@
 - `AlpineStore.js` owns store creation and persistence helpers.
 - `api.js` owns CSRF-aware HTTP helpers.
 - `websocket.js` owns browser WebSocket client behavior.
-- `extensions.js` owns frontend extension loading.
+- `extensions.js` owns frontend extension loading, manifest path resolution, per-extension load isolation via `Promise.allSettled`, and in-flight promise deduplication.
 - `components.js` owns `<x-component>` loading, component caching, module injection, nested component processing, and `globalThis.xAttrs`.
 - `modals.js` owns the stacked modal shell, `openModal`, `closeModal`, `scrollModal`, footer relocation, backdrop, and modal z-index behavior.
 - `surfaces.js` owns shared surface registration, right-canvas/modal mode routing, surface modal action rails, and reusable draggable/focus modal chrome.
@@ -20,13 +20,16 @@
 - `vendor-lazy.js` owns deferred loading of optional vendor libraries (Ace, KaTeX + auto-render, QRCode, Flatpickr) and their stylesheets. It starts at `DOMContentLoaded`, loads them independently, and dispatches `a0-vendor-ready` when settling finishes. Code that needs them must wait for `window.ace`/`window.katex` or that event.
 - `messages.js` KaTeX rendering is deferred-safe: `renderLatexElements`/`renderLatexText` queue until `katex`/`renderMathInElement` exist and re-render on `a0-vendor-ready`, so restored chats with math never throw while vendor assets are still loading.
 - `messages.js` owns native message/process-step rendering, safe Markdown and HTML conversion, and KaTeX delimiter handling.
+- `messages.js` supports built-in renderer override and decoration through `get_message_handler`, message action button contributions via `get_message_actions`, process step decoration via `process_step_rendered`, and safe client-side fallback rendering (`drawClientTextFallback`) when custom handlers throw. Unhandled log types continue routing through `drawMessageTool`.
 - `messages.js` routes unhandled log types through `drawMessageTool`, preserving generic tool-step presentation. Before raw-log grouping it resolves unregistered types from cached and incoming records through `getMessageHandler`; types selecting `drawMessageTool` join the process-step set. Explicit custom standalone handlers remain standalone. Keep the legacy `drawMessageDefault` export for plugin compatibility.
 - `messages.js` owns `drawMessageAgent` kvps rendering order: `thoughts`, `tool_name`, `tool_args` keys (spread per-key under actual names, not a sub-table, skipping reserved keys), then `step` at the end. Reserved keys (`thoughts`, `step`, `reasoning`, `tool_name`, `tool_args`, `args`, `headline`) win over any colliding `tool_args` key. The `response` tool check is hoisted to skip arg rendering entirely for response turns.
 - `messages.js` owns `Scroller` smooth-scroll suppression for `GEN` process steps (live agent responses) to prevent streamed-content jumpiness; non-`GEN` steps keep smooth scrolling.
+- Process step DOM ids are type-scoped (`process-step-<type>-<id>`): backend records may share an id across types (a subordinate response intentionally shares its GEN record's id), and one type's update must never overwrite another type's step.
 - `message-collapse.js` owns the layout-safe overflow measurement shared by collapsible user messages and responses.
 - `message-window.js` owns the bounded, tail-first raw-log window used by message rendering.
 - `loading-indicators.js` owns reusable DOM factories for shared loading visuals.
 - `scroller.js` owns bottom-following snapshots and cancellation of pending scroll effects.
+- Root response bodies grow with the chat viewport and must not create an inner `Scroller`; the message batch owns chat-level following. Other standalone message bodies retain their existing scrolling behavior.
 - Other modules own focused UI utilities such as modals, messages, safe markdown, shortcuts, TTS/STT, surfaces, and initialization.
 
 ## Local Contracts
@@ -36,8 +39,12 @@
 - Overflow labels open submenus on hover and toggle them on click; a click-closed submenu stays closed until pointer exit or another click. When neither side has room, use the larger space above/below the first menu and scroll the submenu, keeping its label reachable.
 - Mark a compound visual with `data-overflow-icon` on the trigger or a child (for example, an avatar or percentage ring). Overflow entries mirror its rendered markup and updates without cloning Alpine bindings or interactive buttons; font icons, SVGs, and images are detected by default. Controls without a visual reserve no icon space.
 - Overflow measurements allow half a CSS pixel of rounding tolerance: browser zoom can make summed item rectangles and CSS gaps slightly exceed a shrink-wrapped row even when every control fits. Verify both fitting and genuinely constrained rows at native browser zoom levels.
-- Create dynamic Material Symbols with `document.createElement("x-icon")` and assign `.name`; generated HTML uses an empty `<x-icon name="..."></x-icon>`. Shared helpers that can receive third-party plugin DOM must continue accepting legacy `.material-symbols-outlined` and `.material-icons-outlined` spans.
+- Create dynamic Material Symbols with `document.createElement("x-icon")` and assign `.name`; generated HTML uses an empty `<x-icon name="..."></x-icon>`. Never assign a ligature name as `textContent`: it renders the literal string when the icon font has not resolved it (the `a0_ui_seams` process-group button shipped `content_copy` as text this way). Shared helpers that can receive third-party plugin DOM must continue accepting legacy `.material-symbols-outlined` and `.material-icons-outlined` spans.
 - Route JSON and fetch calls through `api.js` unless a caller has a specific nonstandard transport contract.
+- `components.js::importComponent` must single-flight its fetch by component URL (`inFlightComponents`).
+  The import lock is keyed on the target element, so sibling rows all start their own load; the chat tree
+  renders one row per chat and includes itself recursively, which produced 215 fetches of
+  `chat-tree.html` in a single page load before the URL-keyed dedupe
 - `callJsonApi()` is for JSON request/response flows and must preserve CSRF/auth behavior.
 - `fetchApi()` must continue adding CSRF headers, retrying 403 CSRF refresh paths, and redirecting to `/login` when required.
 - `createStore(name, model)` must continue working before and after Alpine boots by proxying to the raw model first and Alpine store later.
@@ -60,11 +67,12 @@
 - Every `<x-component>` instance must await cached module-load promises before markup is appended so Alpine bindings only run after imported stores exist.
 - Frontend extension hooks such as `confirm_dialog_after_render` and `get_tool_message_handler` must preserve their mutable context contracts.
 - Sanitize or safely render user/model-provided HTML and markdown.
+- Safe markdown parsing requires double tildes for strikethrough, matching GitHub; single tildes render literally so approximate-value prose like `~1-2%` never collapses into del markup. The override lives in `safe-markdown.js` and applies to the shared marked instance every renderer imports.
 - Convert standard TeX delimiters before Markdown parsing without touching inline or fenced code. Keep thought-card math rendering local to the agent-message handler rather than adding math flags to generic process-step or key/value rendering.
 - Do not expose secrets in localStorage, console logs, URLs, or WebSocket payloads.
-- Full message snapshots that start at backend log `no` 0 must replace the current message DOM before rendering; incremental snapshots should keep patching existing messages.
+- Full message snapshots that start at backend log `no` 0 rebuild the message DOM from the current cache in log order; incremental snapshots keep patching existing messages. The first snapshot after context selection merges with any optimistic first send already in that cache.
 - The state request builder advertises collection-delta support. An incremental snapshot may carry `contexts: null` and `tasks: null`; retain the current stores and skip sidebar selection/fallback reconciliation in that case. Extension hooks still receive the cached full collections so existing plugin contracts remain list-shaped.
-- Root responses render with safe Markdown and LaTeX throughout live updates and completion.
+- Root responses render with safe Markdown and LaTeX throughout live updates and completion. GEN process steps render thoughts and tool args as plain text without KaTeX, so `$$`-style sequences in technical prose stay literal.
 - Shared path linking recognizes plain paths, `file:///` URLs, and `/api/download_work_dir_file?path=` text, including inline code, while preserving existing anchors and fenced code blocks.
 - User sends render optimistically with their backend message ID; the matching log update must merge into that existing row rather than duplicate it.
 - Incremental message rendering must update standard action handlers without remounting unchanged button nodes or removing extension-owned actions.
@@ -75,7 +83,7 @@
 - `PROCESS_STEP_TYPES` contains core log types only. `messages.js` dispatches `get_process_step_types` with a fresh `{ processStepTypes: Set }` before merging each batch. Extensions add their types and dispatch identifies generic tool fallbacks; the pure classifier receives the resulting set for grouping and utility lookahead, without knowing its source. Do not add a separate handler cache or persist declarations beyond the extension loader lifecycle.
 - Warnings classified into a full-log process render unit must remain process steps during replay even when the current DOM tail is already complete; use the live DOM tail only when render metadata is unavailable.
 - `set_messages_after_loop` receives offscreen live updates as results with `result.virtualized === true` and `result.element === null`; extensions that only need `args` may still react, while DOM-mutating extensions must guard the element.
-- Context switches, log GUID resets, and full log snapshots must reset both message DOM and message-window cache state.
+- Context switches and log GUID resets clear both message DOM and message-window cache state; later full log snapshots also reset the cache before rebuilding.
 - Awaited message-window layout frames must have a timer fallback so hidden or occluded browser windows cannot block state synchronization on painting.
 - Context switches clear stale history immediately but defer the chat loading splash for 300 ms so fast loads do not flash; slower loads fade it in and dismiss it only after the matching context snapshot finishes rendering. Stale snapshots and timers must not affect a newer switch's splash.
 - Long primary-agent responses start collapsed only during chat replay; long user-message text starts collapsed during both live sends and replay. Both use the shared collapsible-message behavior, but user attachments remain outside its clipped content target.

@@ -1136,7 +1136,7 @@ def _paths_equal(path_a: str, path_b: str) -> bool:
 
 def _get_context(context_id: str = "") -> AgentContext | None:
     if context_id:
-        return AgentContext.get(context_id)
+        return AgentContext.use(context_id)
     return AgentContext.current() or AgentContext.first()
 
 

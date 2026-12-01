@@ -14,6 +14,36 @@ from helpers.localization import Localization
 from helpers.print_style import PrintStyle
 
 
+def _configured_workdir_root(base_dir: Path) -> Path | None:
+    """The agent workdir when it lives outside the install root (bare metal).
+
+    Reads ``settings.workdir_path``; relative values are resolved against the
+    install base. Returns None when unset, missing, or already inside the base.
+    """
+    try:
+        from helpers import settings
+
+        configured = (settings.get_settings() or {}).get("workdir_path") or ""
+    except Exception:
+        return None
+    text = str(configured).strip()
+    if not text:
+        return None
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if not resolved.is_dir():
+        return None
+    base = base_dir.resolve()
+    if resolved == base or resolved.is_relative_to(base):
+        return None
+    return resolved
+
+
 class FileBrowser:
     ALLOWED_EXTENSIONS = {
         'image': {'jpg', 'jpeg', 'png', 'bmp'},
@@ -86,12 +116,37 @@ class FileBrowser:
         # bare metal: browser is rooted at the install directory, /a0/... maps onto it
         self.local_root = runtime.is_local_runtime()
         self.base_dir = Path(files.get_base_dir() if self.local_root else "/")
+        # Bare metal commonly points the agent workdir at a real host directory
+        # outside the install (settings.workdir_path). That root is browsable too,
+        # otherwise the UI's remembered workdir answers "Invalid path".
+        self.workdir_root = _configured_workdir_root(self.base_dir) if self.local_root else None
 
     def _map(self, path: str) -> str:
         """Map docker-style /a0/... paths onto the local install root in bare-metal mode."""
         if self.local_root and isinstance(path, str) and path.startswith("/a0"):
             return path[len("/a0"):].lstrip("/") or "."
         return path
+
+    def _roots(self) -> list[Path]:
+        # Bare metal: the host filesystem is the browser root, permanently.
+        # Docker keeps "/" as the container filesystem, same answer.
+        if self.local_root:
+            return [Path("/")]
+        return [self.base_dir.resolve()]
+
+    def _inside_roots(self, path: Path) -> bool:
+        candidate = path.parent.resolve() / path.name
+        for root in self._roots():
+            try:
+                candidate.relative_to(root)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    def _display_path(self, full_path: Path) -> str:
+        """Paths display as real host paths; /a0 stays accepted as input only."""
+        return str(full_path.resolve())
 
     def save_file_b64(self, current_path: str, filename: str, base64_content: str):
         current_path = self._map(current_path)
@@ -174,8 +229,7 @@ class FileBrowser:
         if requested.name in ("", ".", ".."):
             raise ValueError("Choose a file or folder, not the filesystem root")
         entry = requested.parent.resolve() / requested.name
-        base = self.base_dir.resolve()
-        if entry == base or not entry.is_relative_to(base):
+        if entry in self._roots() or not self._inside_roots(entry):
             raise ValueError("Invalid file path")
         return entry
 
@@ -187,12 +241,7 @@ class FileBrowser:
         The final component is not resolved so a symlink inside the browser root stays
         addressable.
         """
-        candidate = path.parent.resolve() / path.name
-        try:
-            candidate.relative_to(self.base_dir.resolve())
-            return True
-        except ValueError:
-            return False
+        return self._inside_roots(path)
 
     def delete_file(self, file_path: str) -> bool:
         """Delete a file or empty directory"""
@@ -240,9 +289,8 @@ class FileBrowser:
         if not file_paths:
             raise ValueError("No items selected")
 
-        base_dir = self.base_dir.resolve()
         destination = (self.base_dir / self._map(destination_path)).resolve()
-        if not destination.is_relative_to(base_dir):
+        if not self._inside_roots(destination):
             raise ValueError("Invalid destination path")
         if not destination.is_dir():
             raise NotADirectoryError("Destination folder not found")
@@ -252,7 +300,7 @@ class FileBrowser:
         for file_path in dict.fromkeys(file_paths):
             requested = self.base_dir / self._map(file_path)
             source = requested.parent.resolve() / requested.name
-            if not source.is_relative_to(base_dir) or source == base_dir:
+            if not self._inside_roots(source) or source in self._roots():
                 raise ValueError("Invalid source path")
             if not source.exists() and not source.is_symlink():
                 raise FileNotFoundError(f"Item not found: {source.name}")
@@ -430,7 +478,7 @@ class FileBrowser:
             mapped_path = self._map(current_path)
             # Resolve the full path while preventing directory traversal
             full_path = (self.base_dir / mapped_path).resolve()
-            if not self._inside_base(full_path):
+            if not self._inside_roots(full_path):
                 raise ValueError("Invalid path")
             if not full_path.exists():
                 raise FileNotFoundError("Directory not found")
@@ -450,8 +498,8 @@ class FileBrowser:
                     # Get the absolute path of current directory
                     current_abs = (self.base_dir / mapped_path).resolve()
 
-                    # parent_path is empty only if we're already at root
-                    if str(current_abs) != str(self.base_dir):
+                    # parent_path is empty only if we're already at a browser root
+                    if str(current_abs) not in {str(root) for root in self._roots()}:
                         parent_path = str(Path(mapped_path).parent)
 
                 except Exception:
@@ -459,18 +507,10 @@ class FileBrowser:
 
             if self.local_root:
                 # keep the docker-style display the UI expects, derived from the
-                # resolved target so "/a0/..." and absolute host inputs both map
-                try:
-                    rel = full_path.relative_to(Path(self.base_dir).resolve()).as_posix()
-                except ValueError:
-                    rel = ""
-                rel = "" if rel == "." else rel
-                display_path = "/a0" + (f"/{rel}" if rel else "")
-                if not rel:
-                    display_parent = ""
-                else:
-                    parent = PurePosixPath(rel).parent.as_posix()
-                    display_parent = "/a0" + (f"/{parent}" if parent != "." else "")
+                # resolved target so "/a0/...", absolute host inputs and the
+                # external workdir root all render consistently
+                display_path = self._display_path(full_path)
+                display_parent = "" if not parent_path else self._display_path(Path(full_path).parent)
             else:
                 display_path = current_path
                 display_parent = parent_path
@@ -482,7 +522,12 @@ class FileBrowser:
             }
 
         except Exception as e:
-            PrintStyle.error(f"Error reading directory: {e}")
+            # Containment refusals are a normal answer to a stale/forged path, not
+            # a server error; only unexpected failures deserve error level.
+            if isinstance(e, ValueError) and str(e) == "Invalid path":
+                PrintStyle.debug(f"Refused path outside browser roots: {current_path}")
+            else:
+                PrintStyle.error(f"Error reading directory: {e}")
             return {
                 "entries": [],
                 "current_path": current_path,

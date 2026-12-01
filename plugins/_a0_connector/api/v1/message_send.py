@@ -29,7 +29,12 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
                 mimetype="application/json",
             )
 
-        context_id = str(input.get("context_id", "")).strip() or None
+        context_id = (
+            str(
+                input.get("context_id", input.get("context", input.get("ctxid", "")))
+            ).strip()
+            or None
+        )
         current_context_id = (
             str(input.get("current_context", input.get("current_context_id", ""))).strip()
             or None
@@ -91,8 +96,23 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
                 mimetype="application/json",
             )
 
+        incoming_id = input.get("client_message_id") or input.get("message_id")
+        if incoming_id:
+            try:
+                if any(str(getattr(item, "id", "")) == str(incoming_id) for item in context.log.logs):
+                    return {
+                        "context_id": context_id,
+                        "status": "completed",
+                        "response": "Duplicate message ignored.",
+                    }
+            except Exception:
+                pass
+
         attachment_names = [os.path.basename(path) for path in attachment_paths]
-        message_id = str(uuid.uuid4())
+        message_id = str(incoming_id) if incoming_id else str(uuid.uuid4())
+        from helpers import task_runtime
+        task_runtime.resume_wakes(context)
+
         context.log.log(
             type="user",
             heading="",

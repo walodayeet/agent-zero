@@ -21,6 +21,28 @@ def load_dotenv():
 def get_dotenv_file_path():
     return get_abs_path("usr/.env")
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def env_flag(key: str, default: bool = False) -> bool:
+    """Parse a boolean env var.
+
+    Three call sites used `os.environ.get(key, "0") == "1"`, so the obvious
+    spelling `KEY=true` silently behaved as OFF. Accept the usual truthy words.
+    """
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    value = str(raw).strip().lower()
+    if not value:
+        return default
+    if value in _TRUE_VALUES:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 def get_dotenv_value(key: str, default: Any = None):
     # Reads os.environ only; the caller (an entrypoint) must have run load_dotenv().
     return os.getenv(key, default)
@@ -44,6 +66,9 @@ def save_dotenv_value(key: str, value: str, reload_env: bool = True):
         f.seek(0)
         f.writelines(lines)
         f.truncate()
+    # Import here because the secrets manager also reads dotenv configuration.
+    from helpers.secrets import SecretsManager
+    SecretsManager._invalidate_all_caches()
     if reload_env:
         # Set only the saved key so the change is visible immediately without
         # re-clobbering launcher-derived environment variables (see load_dotenv).

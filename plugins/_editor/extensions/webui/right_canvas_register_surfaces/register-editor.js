@@ -1,4 +1,10 @@
-import { store as editorStore } from "/plugins/_editor/webui/editor-store.js";
+// Registration runs before the workspace paints; editor-store is ~64 KB plus
+// ace/file-tree. Load it on first use only.
+let editorStorePromise = null;
+function editorStore() {
+  editorStorePromise ||= import("/plugins/_editor/webui/editor-store.js").then((m) => m.store);
+  return editorStorePromise;
+}
 
 function waitForElement(selector, timeoutMs = 3000) {
   const found = document.querySelector(selector);
@@ -26,18 +32,19 @@ export default async function registerEditorSurface(surfaces) {
     icon: "article",
     order: 30,
     modalPath: "/plugins/_editor/webui/main.html",
-    beginDockHandoff() {
-      editorStore.beginSurfaceHandoff?.();
+    async beginDockHandoff() {
+      (await editorStore()).beginSurfaceHandoff?.();
     },
     async open(payload = {}) {
       const panel = await waitForElement('[data-surface-id="editor"] .editor-panel');
       if (!panel) throw new Error("Editor surface panel did not mount.");
-      await editorStore.onMount?.(panel, { mode: "canvas" });
-      await editorStore.onOpen?.(payload);
+      const store = await editorStore();
+      await store.onMount?.(panel, { mode: "canvas" });
+      await store.onOpen?.(payload);
     },
     async close() {
       const panel = document.querySelector('.editor-canvas-surface .editor-panel');
-      if (panel) await editorStore.cleanup?.(panel);
+      if (panel) (await editorStore()).cleanup?.(panel);
     },
   });
 }
