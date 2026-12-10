@@ -1,5 +1,5 @@
 import asyncio
-from helpers import runtime
+from helpers import runtime, tokens
 from helpers.print_style import PrintStyle
 import models
 
@@ -22,9 +22,15 @@ async def preload():
         # Vector-store initialization remains first-use lazy: its current API does
         # synchronous disk/model work and is not single-flight across event loops.
         await warm_skills()
-        PrintStyle().print("Preload completed.")
     except Exception as e:
         PrintStyle().error(f"Error in preload: {e}")
+
+    try:
+        await asyncio.to_thread(tokens.count_tokens, "test")
+    except Exception as e:
+        PrintStyle().error(f"Error preloading tokenizer: {e}")
+
+    PrintStyle().print("Preload completed.")
 
 
 async def warm_skills():
@@ -55,7 +61,7 @@ async def warmup_llm():
         pass
 
 
-# preload the configured embedding model
+# preload the configured embedding model and token counter
 if __name__ == "__main__":
     PrintStyle().print("Running preload...")
     runtime.initialize()

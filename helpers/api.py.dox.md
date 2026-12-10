@@ -45,7 +45,8 @@
 ## Key Concepts
 
 - Important called helpers/classes observed in the source: `wraps`, `app.add_url_rule`, `watchdog.add_watchdog`, `cls.requires_auth`, `_use_context`, `login.get_credentials_hash`, `files.get_abs_path`, `handler_cls.requires_csrf`, `handler_cls.requires_api_key`, `handler_cls.requires_auth`, `handler_cls.requires_loopback`, `cache.add`, `PrintStyle.debug`, `cache.clear`, `get_settings`, `f`, `is_loopback_address`, `Response`, `redirect`, `files.is_in_dir`.
-- HTTP handlers retain built-in `api/` and explicit plugin API precedence, then fall back to standalone `usr/api/`; built-in and user roots are containment-checked, and every loaded handler keeps its declared authentication, CSRF, API-key, loopback, and method gates.
+- HTTP handlers retain built-in `api/` and explicit plugin API precedence, then fall back to standalone `usr/api/`; all three roots are containment-checked, and every loaded handler keeps its declared authentication, CSRF, API-key, loopback, and method gates.
+- The plugin branch contains `Path(plugin_dir)/"api"/f"{handler_name}.py` with `files.is_in_dir(...)` plus a `".."` component check on `handler_name` *before* `load_classes_from_file`. That import runs top-level code at import time, ahead of any `requires_auth` check, so without containment a handler name of `../../../../tmp/x` is remote code execution from a URL. `helpers/ws.py` carries the same guard on its plugin and `usr/api` branches; `tests/test_dispatch_containment.py` asserts the dispatcher's own 404 (not a routing 404) and that no out-of-tree module is imported.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
 
 ## Work Guidance

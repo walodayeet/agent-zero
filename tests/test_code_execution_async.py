@@ -93,7 +93,7 @@ def _cfg() -> dict:
             "max_exec_timeout": 600,
             "dialog_timeout": 5,
         },
-        "prompt_patterns": [re.compile(r"[$#]\s*$")],
+        "prompt_patterns": [r"[$#]\s*$"],
         "dialog_patterns": [],
     }
 
@@ -124,12 +124,21 @@ def _make_tool(monkeypatch, session: _FakeSession, *, running: bool = False):
     tool.progress = ""
     tool.state = code.State(
         shells={0: code.ShellWrap(id=0, session=session, running=running)},
-        ssh_enabled=False,
     )
     tool.prepare_state = AsyncMock(return_value=tool.state)
     tool.format_command_for_output = lambda command: command[:100]
     tool.fix_full_output = lambda output: output
-    monkeypatch.setattr(code, "_get_config", lambda _agent: _cfg())
+    monkeypatch.setattr(code.plugins, "get_plugin_config", lambda *a, **kw: _cfg())
+
+    from plugins._code_execution.helpers.destinations import ExecutionDestination
+
+    async def _resolve_destination(_agent, requested):
+        return ExecutionDestination(
+            "local", "local", "Agent Zero system",
+            "The operating system running Agent Zero",
+        )
+
+    monkeypatch.setattr(code, "resolve_code_execution_destination", _resolve_destination)
     return tool, agent
 
 

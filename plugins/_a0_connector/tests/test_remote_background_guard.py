@@ -1,4 +1,4 @@
-"""`code_execution_remote` must answer wait/background instead of blocking silently.
+"""Host execution must answer wait/background instead of blocking silently.
 
 The connector returns output in-request (op_id + future); it has no task id to
 poll, so a background request cannot be honoured. Before this guard the flags were
@@ -8,7 +8,7 @@ ignored and the call blocked for the full exec timeout.
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-SOURCE = REPO / "plugins/_a0_connector/tools/code_execution_remote.py"
+SOURCE = REPO / "plugins/_a0_connector/helpers/host_execution.py"
 
 
 def test_background_flags_are_handled_explicitly() -> None:

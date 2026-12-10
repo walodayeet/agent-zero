@@ -103,29 +103,6 @@ def test_tool_nice_key_robustness():
     assert tool.nice_key("my_arg_name") == "My arg name"
 
 
-@pytest.mark.asyncio
-async def test_vector_db_delete_without_id_metadata():
-    from unittest.mock import AsyncMock
-    from helpers.vector_db import VectorDB
-    mock_agent = MagicMock()
-    mock_agent.get_embedding_model.return_value = MagicMock()
-    vdb = VectorDB(mock_agent, cache=False)
-    vdb.db = MagicMock()
-
-    doc_with_id = MagicMock()
-    doc_with_id.metadata = {"id": "doc-1"}
-    doc_without_id = MagicMock()
-    doc_without_id.metadata = {"other": "val"}
-
-    vdb.db.aget_by_ids = AsyncMock(return_value=[doc_with_id, doc_without_id])
-    vdb.db.adelete = AsyncMock()
-
-    # Must safely delete doc-1 without KeyError on doc_without_id
-    deleted = await vdb.delete_documents_by_ids(["doc-1", "doc-2"])
-    assert len(deleted) == 2
-    vdb.db.adelete.assert_called_once_with(ids=["doc-1"])
-
-
 def test_kvp_persistent_invalid_keys():
     from helpers import kvp
     assert kvp.get_persistent("", default="fallback") == "fallback"

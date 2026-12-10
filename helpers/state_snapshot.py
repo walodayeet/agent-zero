@@ -14,6 +14,7 @@ from agent import AgentContext, AgentContextType
 
 from helpers.dotenv import env_flag, get_dotenv_value
 from helpers.localization import Localization
+from helpers.strings import truncate_text_by_ratio
 from helpers.task_scheduler import TaskScheduler
 
 
@@ -311,19 +312,15 @@ def _log_live_items() -> int:
 
 def _log_old_chars() -> int:
     """Character cap applied to the content of older serialized items."""
-    default = 800
+    default = 8000
     return _coerce_non_negative_int(os.environ.get("A0_LOG_OLD_CHARS", default), default=default)
 
 
 def _truncate_serialized_text(text: str, limit: int) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
-    removed = len(text) - limit
-    marker = f"\n\n<< {removed} Characters hidden >>\n\n"
-    budget = max(0, limit - len(marker))
-    head = text[: (budget + 1) // 2]
-    tail = text[len(text) - (budget // 2) :] if budget > 0 else ""
-    return head + marker + tail
+    # Silent truncation: never inject a visible "<< N Characters hidden >>" marker.
+    return truncate_text_by_ratio(text, limit, "", ratio=0.3)
 
 
 def _trim_old_items(
@@ -345,7 +342,9 @@ def _trim_old_items(
             out.append(item)
             continue
         trimmed = dict(item)
-        if isinstance(trimmed.get("content"), str):
+        # Answers are never shortened: an answer inside the visible window must
+        # survive at full length, and a user copying it must get the whole text.
+        if trimmed.get("type") != "response" and isinstance(trimmed.get("content"), str):
             trimmed["content"] = _truncate_serialized_text(trimmed["content"], chars)
         kvps = trimmed.get("kvps")
         if isinstance(kvps, dict):
@@ -355,6 +354,39 @@ def _trim_old_items(
             }
         out.append(trimmed)
     return out
+
+
+def _consume_pending_updates(
+    updates: list[int],
+    start_no: int,
+    total: int,
+    *,
+    raw_window: int,
+    distinct_cap: int,
+) -> tuple[list[int], int]:
+    """Select distinct row ids in first-seen order and advance by RAW updates.
+
+    ``updates`` holds one entry per update event, so repeats of a row occupy
+    separate positions. Advancing the cursor by the number of DISTINCT rows
+    replayed trailing events of the last shipped row (measured: ``[X,A,A,B]``
+    from cursor 1 returned ``A,B`` then ``B`` again). Consumption therefore
+    walks raw positions and stops only before the first position whose row is
+    NOT already selected once ``distinct_cap`` rows are collected: trailing
+    repeats of shipped rows are consumed with them, and the next poll resumes
+    exactly at the next unseen row. Out-of-range positions cannot select a row
+    and are consumed. ``distinct_cap <= 0`` means "no distinct-row cap".
+    """
+    end = start_no
+    selected: list[int] = []
+    seen: set[int] = set()
+    for cursor in updates[start_no : start_no + raw_window]:
+        if 0 <= cursor < total and cursor not in seen:
+            if distinct_cap > 0 and len(selected) >= distinct_cap:
+                break
+            seen.add(cursor)
+            selected.append(cursor)
+        end += 1
+    return selected, end
 
 
 def _windowed_log_output(
@@ -391,43 +423,99 @@ def _windowed_log_output(
             [item.output() for item in items[slice_start:slice_end]]
         )
 
+    def serialize_selected(nos: list[int], cap: int) -> "LogOutput":
+        """Ship the touched rows themselves, newest first-cut under ``cap``.
+
+        `updates` is a SPARSE list of row indices: the rows between two touched
+        rows were never changed by those updates. Serialising the contiguous
+        span `first..last` shipped every row in between -- one update to row 5
+        plus one to row 90 sent 86 rows, 84 of which nobody touched (measured
+        1.5 MB on a 1000-item chat). Ship only the touched rows: smaller, and
+        nothing is lost.
+
+        The cap only matters for a pathological backlog: more than `cap`
+        distinct rows changed between two client polls. The newest rows win. A
+        skipped older row is NOT re-delivered by a later push -- the server
+        cursor has already advanced past its update -- so it is recoverable
+        only through item-space paging via `log_start`.
+        """
+        keep = sorted(nos)
+        if cap > 0 and len(keep) > cap:
+            keep = keep[-cap:]
+        return LogOutput(
+            items=_trim_old_items([items[index].output() for index in keep]),
+            start=keep[0],
+            end=version,
+        )
+
     if limit_no > 0:
         if page_from_no is not None and page_from_no >= 0:
             offset = min(_coerce_non_negative_int(page_from_no, default=0), total)
             end = min(total, offset + limit_no)
             return LogOutput(items=serialize(offset, end), start=offset, end=version)
 
-        selected_nos: list[int] = []
-        seen: set[int] = set()
-        for cursor in updates[start_no : start_no + limit_no]:
-            if 0 <= cursor < total and cursor not in seen:
-                seen.add(cursor)
-                selected_nos.append(cursor)
-        if selected_nos:
-            first, last = selected_nos[0], selected_nos[-1]
-            window = serialize(first, last + 1)
-            start = first
+        # A limited poll must report the cursor it actually consumed. Reporting
+        # `end=version` after scanning only `limit_no` updates dropped every
+        # update in between -- silent row loss for the shipped client, which
+        # sends `log_limit: 6`.
+        if start_no <= 0:
+            # No cursor: the caller is asking for "the current state", so ship the
+            # NEWEST rows. Taking the head shipped the chat's first rows --
+            # `sync-store` then treated the first answer as the server's copy and
+            # forced a full resync on every turn.
+            window = list(updates)
+            consumed = window[-limit_no:] if len(window) > limit_no else window
+            # `end` must agree with the rows shipped AND must not move backwards:
+            # the client compares `payload.log_from <= inFlight.log_from` and
+            # treats a lower value as stale. Shipping the newest rows therefore
+            # means the cursor is current; the skipped middle is reachable only by
+            # explicit `log_page_from` paging, which is the documented contract.
+            next_version = len(updates)
+            selected_nos: list[int] = []
+            seen: set[int] = set()
+            for cursor in consumed:
+                if 0 <= cursor < total and cursor not in seen:
+                    seen.add(cursor)
+                    selected_nos.append(cursor)
         else:
-            window = []
-            start = min(start_no, total)
-        return LogOutput(items=window, start=start, end=version)
+            # A real cursor means "updates I have not seen": consume a raw slice
+            # of `limit_no` update events, dedupe the rows for shipping, and
+            # advance by the RAW positions actually consumed. Advancing by the
+            # distinct count replayed a repeated row's later events.
+            selected_nos, next_version = _consume_pending_updates(
+                updates,
+                start_no,
+                total,
+                raw_window=max(0, min(limit_no, len(updates) - start_no)),
+                distinct_cap=limit_no,
+            )
+        if selected_nos:
+            output = serialize_selected(selected_nos, limit_no)
+            # Same sparse rule as the incremental branch: the caller asked for
+            # `limit_no` updates, not for every row between the first and last.
+            return LogOutput(items=output.items, start=output.start, end=next_version)
+        return LogOutput(items=[], start=min(start_no, total), end=next_version)
 
     if start_no > 0:
-        # Incremental poll: only the updates after the client's cursor.
-        selected_nos = []
-        seen = set()
-        for cursor in updates[start_no:]:
-            if 0 <= cursor < total and cursor not in seen:
-                seen.add(cursor)
-                selected_nos.append(cursor)
+        # Incremental poll: only the rows whose updates landed after the cursor.
+        # Advance the cursor by RAW update positions, not by the number of distinct
+        # shipped rows (see `_consume_pending_updates`).
+        window = _log_window_size()
+        selected_nos, next_version = _consume_pending_updates(
+            updates,
+            start_no,
+            total,
+            raw_window=max(0, len(updates) - start_no),
+            distinct_cap=window,
+        )
         if selected_nos:
-            first, last = selected_nos[0], selected_nos[-1]
+            # Ship OLDEST-FIRST, capped at the window. An incremental caller reads
+            # deltas in order, so the oldest are the ones it must get first.
+            output = serialize_selected(selected_nos, len(selected_nos))
             return LogOutput(
-                items=serialize(first, last + 1),
-                start=first,
-                end=version,
+                items=output.items, start=output.start, end=next_version
             )
-        return LogOutput(items=[], start=min(start_no, total), end=version)
+        return LogOutput(items=[], start=min(start_no, total), end=next_version)
 
     window_size = _log_window_size()
     if window_size > 0 and total > window_size:
@@ -609,7 +697,6 @@ def _notify_timezone_changed(previous_timezone: str, current_timezone: str) -> N
         from helpers import plugins
 
         plugins.call_plugin_hook(
-            "_office",
             "timezone_changed",
             None,
             previous_timezone=previous_timezone,

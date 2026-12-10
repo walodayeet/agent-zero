@@ -1,4 +1,5 @@
 import re
+import os
 import threading
 from io import StringIO
 from dataclasses import dataclass
@@ -237,6 +238,7 @@ class SecretsManager:
         # instance-level list of secrets files
         self._files: Tuple[str, ...] = tuple(files) if files else (DEFAULT_SECRETS_FILE,)
         self._secrets_cache = None
+        self._secrets_signature = None
 
     def read_secrets_raw(self) -> str:
         try:
@@ -278,6 +280,24 @@ class SecretsManager:
             )
         files.write_file(self._files[0], content)
 
+    def _files_signature(self) -> tuple:
+        """Identity of the secrets files, so an edit invalidates the cache.
+
+        Caching by presence alone served stale secrets: `prepare.py` prints
+        before `migration.migrate_dotenv()` moves `./.env` into `usr/.env`, so a
+        once-built cache never saw the migrated credentials and masking silently
+        stopped covering them. `clear_cache()` cannot help when nobody calls it,
+        so the cache validates itself against (path, mtime_ns, size).
+        """
+        signature = []
+        for path in self._files:
+            try:
+                stat = os.stat(files.get_abs_path(path))
+                signature.append((path, stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                signature.append((path, None, None))
+        return tuple(signature)
+
     def load_secrets(self) -> Dict[str, str]:
         """Load secrets from file, return key-value dict"""
         try:
@@ -290,7 +310,11 @@ class SecretsManager:
             if isinstance(exc, _pc.PluginCapabilityDenied):
                 raise
         with self._lock:
-            if self._secrets_cache is not None:
+            signature = self._files_signature()
+            if (
+                self._secrets_cache is not None
+                and self._secrets_signature == signature
+            ):
                 return self._secrets_cache
 
             combined_raw = self.read_secrets_raw()
@@ -299,6 +323,7 @@ class SecretsManager:
             )
 
             self._secrets_cache = merged_secrets
+            self._secrets_signature = signature
             return merged_secrets
 
     def save_secrets(self, secrets_content: str):
@@ -391,9 +416,17 @@ class SecretsManager:
 
     def create_streaming_filter(self) -> "StreamingSecretsFilter":
         """Create a streaming-aware secrets filter snapshotting current secret values."""
-        return StreamingSecretsFilter(
-            {k: v for k, v in self.load_secrets().items() if should_mask(k, v)}
-        )
+        values = {k: v for k, v in self.load_secrets().items() if should_mask(k, v)}
+        # A pasted credential is not in the store, so without this the filter
+        # would stream it token by token even though `mask_values` would catch it
+        # in the final write.
+        try:
+            from helpers.secret_paste import ephemeral_snapshot
+
+            values.update(ephemeral_snapshot())
+        except Exception:
+            pass
+        return StreamingSecretsFilter(values)
 
     def replace_placeholders(self, text: str) -> str:
         """Replace secret placeholders with actual values"""
@@ -441,7 +474,14 @@ class SecretsManager:
 
         secrets = self.load_secrets()
         if not secrets:
-            return _mask_provider_keys(text)
+            result = _mask_provider_keys(text)
+            try:
+                from helpers.secret_paste import mask_ephemeral
+
+                result = mask_ephemeral(result)
+            except Exception:
+                pass
+            return result
 
         result = text
         # Hoist per-line invariants out of the per-secret loop. `should_mask` used
@@ -462,7 +502,17 @@ class SecretsManager:
             ):
                 result = result.replace(value, alias_for_key(key, placeholder))
 
-        return _mask_provider_keys(result)
+        result = _mask_provider_keys(result)
+        # A value pasted into the composer is never written to disk in plaintext,
+        # but the agent can still echo it back (a bare `cat` of its file). Those
+        # values are registered at paste time so they mask like any other.
+        try:
+            from helpers.secret_paste import mask_ephemeral
+
+            result = mask_ephemeral(result)
+        except Exception:
+            pass
+        return result
 
     def get_masked_secrets(self) -> str:
         """Get content with values masked for frontend display (preserves comments and unrecognized lines)"""

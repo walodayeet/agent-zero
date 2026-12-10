@@ -66,22 +66,19 @@ def test_goal_changes_publish_state_revision(context_id: str, monkeypatch):
     from agent import AgentContext
     from helpers import state_monitor_integration
 
-    # `goal.time` is the global time module, so this patch is process-wide: an
-    # exhaustible iterable ran dry on unrelated callers and blew up in fixture
-    # teardown. A monotonic counter keeps every caller valid.
+    # `goal.time` is the GLOBAL time module, so this patch is process-wide: an
+    # exhaustible iterable runs dry on unrelated callers (turn_journal.append
+    # also calls time.time()) and then blows up in fixture teardown, where the
+    # `context_id` fixture's delete_goal() makes one more call. A monotonic
+    # counter keeps every caller valid.
     revisions = itertools.count(1)
     output_data = {}
-    writes: list[float] = []
     dirty = []
-
-    def _set_output_data(key, value):
-        output_data[key] = value
-        if key == "_goal_revision":
-            writes.append(value)
-
-    context = SimpleNamespace(set_output_data=_set_output_data)
+    context = SimpleNamespace(
+        set_output_data=lambda key, value: output_data.__setitem__(key, value)
+    )
     monkeypatch.setattr(AgentContext, "get", lambda _context_id: context)
-    monkeypatch.setattr(goal.time, "time", lambda: float(next(revisions)))
+    monkeypatch.setattr(goal.time, "time", lambda: next(revisions))
     monkeypatch.setattr(
         state_monitor_integration,
         "mark_dirty_for_context",
@@ -92,8 +89,7 @@ def test_goal_changes_publish_state_revision(context_id: str, monkeypatch):
     goal.update_goal(context_id, status="paused")
     goal.delete_goal(context_id)
 
-    assert writes == sorted(writes) and len(set(writes)) == 3
-    assert output_data["_goal_revision"] == writes[-1]
+    assert output_data["_goal_revision"] == 3.0
     assert dirty == [(context_id, "plugins._goal")] * 3
 
 
@@ -123,17 +119,17 @@ def test_goal_webui_uses_state_revisions_instead_of_polling():
 
 def test_goal_composer_menu_prefills_without_sending():
     plugin_root = Path(__file__).resolve().parents[1]
-    injector = (
+    fragment = (
         plugin_root
         / "extensions"
         / "webui"
-        / "initFw_end"
-        / "goal-menu-injector.js"
+        / "chat-input-more-menu"
+        / "goal-menu.html"
     ).read_text()
 
-    assert 'chatInputStore.message = "/goal ";' in injector
-    assert "chatInputStore.focus();" in injector
-    assert "sendMessage" not in injector
+    assert "$store.chatInput.message = '/goal '" in fragment
+    assert "$store.chatInput.focus();" in fragment
+    assert "sendMessage" not in fragment
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node is required")

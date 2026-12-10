@@ -29,7 +29,7 @@ export default async function registerDesktopSurface(surfaces) {
   surfaces.registerSurface({
     id: "desktop",
     title: "Desktop",
-    icon: "desktop_windows",
+    icon: "tuxee",
     order: 20,
     modalPath: "/plugins/_desktop/webui/main.html",
     async beginDockHandoff() {
@@ -41,8 +41,14 @@ export default async function registerDesktopSurface(surfaces) {
     async cancelDockHandoff() {
       (await desktopStore()).cancelDesktopHostHandoff?.();
     },
+    async blurKeyboardTarget() {
+      (await desktopStore()).blurKeyboardTarget?.();
+    },
+    async sendKeyboardInput(input) {
+      return (await desktopStore()).sendKeyboardInput?.(input) || false;
+    },
     async open(payload = {}) {
-      const panel = await waitForElement('[data-surface-id="desktop"] .office-panel');
+      const panel = await waitForElement('[data-surface-id="desktop"] .desktop-panel');
       if (!panel) throw new Error("Desktop surface panel did not mount.");
       const store = await desktopStore();
       await store.onMount?.(panel, { mode: "canvas" });

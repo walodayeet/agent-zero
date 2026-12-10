@@ -4,8 +4,10 @@ from pathlib import Path
 
 import pytest
 
-# pytest prepends test dirs to sys.path, so api/plugins.py shadows the plugins namespace package
-collect_ignore_glob = ["api/*_test.py", "plugins/*/api/test_*.py"]
+# Keep file-discovered API/socket handlers out of pytest collection. pytest
+# prepends test dirs to sys.path, so api/plugins.py shadows the plugins namespace
+# package, and socket handlers named like tests must not be collected either.
+collect_ignore_glob = ["api/*_test.py", "plugins/*/api/test_*.py", "socket/test_*.py", "plugins/*/socket/test_*.py"]
 
 _tests = str(Path(__file__).resolve().parent / "tests")
 if _tests not in sys.path:
@@ -100,12 +102,22 @@ def _restore_playwright_browsers_path():
 
 @pytest.fixture(autouse=True)
 def _isolated_turn_journal(tmp_path_factory, monkeypatch):
-    """Turn journals also live under usr/chats/<id>/; keep tests out of the live tree."""
+    """Turn journals live under usr/chats/<id>/; keep tests out of the live tree.
+
+    The parent directory is created up front: `turn_journal.append` silently
+    no-ops when the chat folder is missing (that guard stops a deleted chat from
+    being resurrected), so a fixture that only patched `_path` would drop every
+    write and leave heal tests asserting against an empty journal.
+    """
     from helpers import turn_journal
 
     root = tmp_path_factory.mktemp("journal-isolation")
     root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(
-        turn_journal, "_path", lambda ctxid: root / ctxid / "turn-journal.jsonl"
-    )
+
+    def _isolated_path(ctxid):
+        folder = root / ctxid
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / "turn-journal.jsonl"
+
+    monkeypatch.setattr(turn_journal, "_path", _isolated_path)
     return root

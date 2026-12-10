@@ -1,3 +1,4 @@
+import json
 import os
 from copy import deepcopy
 
@@ -11,6 +12,7 @@ PRESETS_FILE = "presets.yaml"
 FALLBACK_PRESETS_FILE = "mode_presets_fallback.yaml"
 PROVIDER_METADATA_FILE = "provider_metadata.yaml"
 PRESETS_CACHE_AREA = "model_presets(plugins)"
+CONFIG_SETTINGS_CACHE_AREA = "model_config_settings(plugins)"
 DEFAULT_PRESET_NAME = "Default"
 DEFAULT_VISION_TIMEOUT_SECONDS = 300
 DEFAULT_VISION_MAX_TOKENS = 2000
@@ -51,6 +53,9 @@ IMPLICIT_PRESET_SLOT_DEFAULTS = {
     },
 }
 LOCAL_PROVIDERS = {"ollama", "lm_studio", "llama_cpp", "omlx", "vllm"}
+# Sent instead of a missing key to self-hosted endpoints whose LiteLLM transport
+# refuses keyless requests; servers that do not check keys ignore it.
+KEYLESS_API_KEY_PLACEHOLDER = "sk-no-key-required"
 LOCAL_EMBEDDING = {"huggingface"}
 _PROVIDER_METADATA_CACHE: dict | None = None
 
@@ -82,14 +87,23 @@ def _model_type_for_label(label: str) -> str:
     return "embedding" if label == "Embedding Model" else "chat"
 
 
-def provider_requires_api_key(provider: str, model_type: str = "chat") -> bool:
+def _provider_api_key_mode(provider: str, model_type: str = "chat") -> str:
     provider_id = str(provider or "").strip().lower()
     if not provider_id:
-        return False
+        return ""
     cfg = get_provider_config(model_type, provider_id) or get_provider_config("chat", provider_id) or {}
     meta = get_provider_metadata(model_type, provider_id) or get_provider_metadata("chat", provider_id)
-    mode = str(meta.get("api_key_mode") or cfg.get("api_key_mode") or "required").strip().lower()
-    return mode not in {"none", "optional", "oauth"}
+    return str(meta.get("api_key_mode") or cfg.get("api_key_mode") or "required").strip().lower()
+
+
+def provider_requires_api_key(provider: str, model_type: str = "chat") -> bool:
+    mode = _provider_api_key_mode(provider, model_type)
+    return bool(mode) and mode not in {"none", "optional", "oauth"}
+
+
+def provider_allows_missing_api_key(provider: str, model_type: str = "chat") -> bool:
+    """True for self-hosted providers that may run without any key (not OAuth)."""
+    return _provider_api_key_mode(provider, model_type) in {"none", "optional"}
 
 
 def _get_presets_path(project_name: str | None = None) -> str:
@@ -108,7 +122,53 @@ def _get_fallback_presets_path() -> str:
 
 
 def get_config(agent=None, project_name=None, agent_profile=None):
-    """Get the resolved model config for an agent or selected scope."""
+    """Get the resolved model config for an agent or selected scope.
+
+    Memoised per turn on the agent. A single prompt build asks for this ~28
+    times (`get_effective_preset_name` -> `_role_override` once per role and
+    again per role slot, plus `get_effective_config` -> `get_chat_model_config`),
+    and each miss pays a full `plugins.get_plugin_config`: 4.00 ms measured,
+    of which the asset path search is only 0.06 ms — the cost is the config and
+    defaults file reads, the yaml/json parse and `call_plugin_hook`. 14 such
+    calls per turn therefore cost ~56 ms of identical work.
+
+    Invalidation, all three needed:
+    - ``_turn_started`` bounds the memo to one turn.
+    - ``prompt_cache._EPOCH`` catches a mid-turn ``clear_plugin_cache()`` /
+      ``set_settings()``, exactly as ``prompt_cache.fingerprint`` does.
+    - ``plugins.get_config_write_version()`` catches ``save_plugin_config``,
+      which writes the file WITHOUT purging any cache (deliberately: a
+      config-only change must not drop every plugin module).
+    The scope is resolved to the same values ``get_plugin_config`` would derive,
+    so an explicit ``project_name=""`` cannot collide with an agent-derived one.
+    Callers get a copy, since several mutate the result.
+    """
+    token = getattr(agent, "_turn_started", None) if agent is not None else None
+    memo_key = None
+    if token is not None and agent is not None:
+        from helpers import prompt_cache as _prompt_cache
+
+        resolved_project = project_name
+        if resolved_project is None:
+            from helpers import projects as _projects
+
+            try:
+                resolved_project = _projects.get_context_project_name(agent.context)
+            except Exception:
+                resolved_project = ""
+        resolved_profile = agent_profile
+        if resolved_profile is None:
+            resolved_profile = str(getattr(getattr(agent, "config", None), "profile", "") or "")
+        memo_key = (
+            token,
+            _prompt_cache._EPOCH,
+            plugins.get_config_write_version(),
+            resolved_project or "",
+            resolved_profile,
+        )
+        memo = getattr(agent, "_a0_model_config_memo", None)
+        if isinstance(memo, dict) and memo.get("key") == memo_key:
+            return deepcopy(memo["value"])
     config = plugins.get_plugin_config(
         "_model_config",
         agent=agent,
@@ -117,9 +177,14 @@ def get_config(agent=None, project_name=None, agent_profile=None):
     ) or {}
     # The plugin hook resolves selection-only config. Keep this boundary robust
     # when hooks are disabled by tests or embedding applications.
-    if any(section in config for section in PRESET_SLOT_CONFIG_SECTIONS.values()):
-        return config
-    return resolve_config_settings(config)
+    if not any(section in config for section in PRESET_SLOT_CONFIG_SECTIONS.values()):
+        config = resolve_config_settings(config)
+    if memo_key is not None:
+        try:
+            agent._a0_model_config_memo = {"key": memo_key, "value": deepcopy(config)}
+        except Exception:
+            pass
+    return config
 
 
 def get_configured_preset_name(agent=None, project_name=None, agent_profile=None) -> str:
@@ -169,6 +234,15 @@ def resolve_config_settings(settings: dict | None) -> dict:
     """Resolve selection-only settings to the complete runtime config shape."""
     raw = settings if isinstance(settings, dict) else {}
     selected_name = str(raw.get(MODEL_PRESET_CONFIG_KEY) or DEFAULT_PRESET_NAME).strip()
+    # Rebuilt on every `get_plugin_config` call, which the prompt build makes ~44
+    # times per iteration: each rebuild deep-copies the whole 16 KB preset list
+    # (measured 6.5 ms, 0.24 s of it in `copy.deepcopy`). Key the memo on the
+    # presets file signature so an edit still takes effect, and hand out a copy
+    # so a caller mutating the result cannot poison later requests.
+    memo_key = (selected_name, _presets_signature())
+    cached = cache.get(CONFIG_SETTINGS_CACHE_AREA, memo_key)
+    if cached is not None:
+        return deepcopy(cached)
     default_preset = resolve_preset(DEFAULT_PRESET_NAME) or {"name": DEFAULT_PRESET_NAME}
     selected = resolve_preset(selected_name) or default_preset
     config = preset_to_config(default_preset)
@@ -178,7 +252,8 @@ def resolve_config_settings(settings: dict | None) -> dict:
     # Retained as a read-only compatibility flag for integrations that still
     # inspect it. The switcher is always available in the unified preset model.
     config["allow_chat_override"] = True
-    return config
+    cache.add(CONFIG_SETTINGS_CACHE_AREA, memo_key, config)
+    return deepcopy(config)
 
 
 def has_project_config(project_name: str) -> bool:
@@ -537,6 +612,7 @@ def save_presets(presets: list, project_name: str | None = None) -> None:
     path = _get_presets_path(project_name)
     files.write_file(path, yaml_helper.dumps(cleaned))
     cache.clear(PRESETS_CACHE_AREA)
+    cache.clear(CONFIG_SETTINGS_CACHE_AREA)
 
 
 def update_preset_from_config(name: str, config: dict) -> dict:
@@ -576,6 +652,7 @@ def reset_presets(project_name: str | None = None) -> list:
     if os.path.exists(path):
         os.remove(path)
     cache.clear(PRESETS_CACHE_AREA)
+    cache.clear(CONFIG_SETTINGS_CACHE_AREA)
     return get_presets()
 
 
@@ -816,22 +893,73 @@ def get_effective_config(agent=None) -> dict:
 
 
 def _role_override(agent=None, role: str = "chat", slot: str = "chat") -> dict:
-    """Return an explicitly configured role model, never a legacy default."""
+    """Return an explicitly configured role model, never a legacy default.
+
+    Memoised per turn: `resolve_preset` + `deepcopy` cost ~2.5 ms and the prompt
+    build asks for the chat role several times (`get_chat_model_config`,
+    `get_effective_config`). Pure within a turn; the memo key carries the same
+    three invalidation inputs as `get_config` (turn, epoch, config write version)
+    plus the role/slot, and callers get a copy because several mutate it.
+    """
+    memo_key = None
+    if agent is not None and getattr(agent, "_turn_started", None) is not None:
+        try:
+            from helpers import prompt_cache as _prompt_cache
+            from helpers import projects as _projects
+
+            try:
+                resolved_project = _projects.get_context_project_name(agent.context) or ""
+            except Exception:
+                resolved_project = ""
+            resolved_profile = str(
+                getattr(getattr(agent, "config", None), "profile", "") or ""
+            )
+            memo_key = (
+                agent._turn_started,
+                _prompt_cache._EPOCH,
+                plugins.get_config_write_version(),
+                resolved_project,
+                resolved_profile,
+                role,
+                slot,
+            )
+            # Keyed by (role, slot) holding its own full key: a single slot
+            # thrashed whenever roles interleaved, and keying by the turn token
+            # would accumulate one entry per turn forever. Storing the full key
+            # beside the value means an unchanged key hits and a new turn or an
+            # epoch/config bump simply overwrites -- bounded by the role count.
+            memo = getattr(agent, "_a0_role_memo", None)
+            if isinstance(memo, dict):
+                entry = memo.get((role, slot))
+                if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == memo_key:
+                    return deepcopy(entry[1])
+        except Exception:
+            memo_key = None
+    value: dict = {}
     try:
         preset = resolve_preset(get_effective_preset_name(agent)) or {}
         roles = preset.get("roles")
-        value = roles.get(role) if isinstance(roles, dict) else None
-        if isinstance(value, dict):
-            return deepcopy(value)
-        if isinstance(value, str) and value.strip():
-            named = resolve_preset(value.strip())
+        role_value = roles.get(role) if isinstance(roles, dict) else None
+        if isinstance(role_value, dict):
+            value = role_value
+        elif isinstance(role_value, str) and role_value.strip():
+            named = resolve_preset(role_value.strip())
             if isinstance(named, dict):
                 selected = named.get(slot) or named.get("chat")
                 if isinstance(selected, dict):
-                    return deepcopy(selected)
+                    value = selected
     except Exception:
-        pass
-    return {}
+        value = {}
+    if memo_key is not None:
+        try:
+            memo = getattr(agent, "_a0_role_memo", None)
+            if not isinstance(memo, dict):
+                memo = {}
+                agent._a0_role_memo = memo
+            memo[(role, slot)] = (memo_key, deepcopy(value))
+        except Exception:
+            pass
+    return deepcopy(value)
 
 
 def get_chat_model_config(agent=None) -> dict:
@@ -897,8 +1025,11 @@ def get_utility_model_config(agent=None, purpose: str | None = None) -> dict:
 
 def get_embedding_model_config(agent=None) -> dict:
     """Get embedding model config from the effective preset."""
-    cfg = get_effective_config(agent)
-    model_cfg = deepcopy(cfg.get("embedding_model", {}))
+    return _normalize_embedding_model_config(get_effective_config(agent).get("embedding_model", {}))
+
+
+def _normalize_embedding_model_config(config: dict) -> dict:
+    model_cfg = deepcopy(config)
     provider = str(model_cfg.get("provider") or "").strip().lower()
     name = str(model_cfg.get("name") or "").strip().strip('"').strip("'")
 
@@ -1045,6 +1176,50 @@ def get_embedding_model_config_object(agent=None) -> models.ModelConfig:
     """Get a ModelConfig object for embeddings (needed by memory plugin)."""
     cfg = get_embedding_model_config(agent)
     return build_model_config(cfg, models.ModelType.EMBEDDING)
+
+
+def get_saved_embedding_model_configs() -> list[models.ModelConfig]:
+    """Resolve saved presets and raw chat overrides without restoring agents."""
+    from helpers import projects, settings
+
+    configs = [get_embedding_model_config_object()]
+    for preset in get_presets():
+        config = resolve_config_settings({MODEL_PRESET_CONFIG_KEY: preset["name"]})
+        configs.append(build_model_config(
+            _normalize_embedding_model_config(config.get("embedding_model", {})),
+            models.ModelType.EMBEDDING,
+        ))
+    for path in files.find_existing_paths_by_pattern(
+        files.get_abs_path("usr", "chats", "*", "chat.json")
+    ):
+        try:
+            chat = json.loads(files.read_file(path))
+        except (OSError, ValueError):
+            # Chat restoration reports unreadable files; leave them untouched.
+            continue
+        data = chat.get("data") if isinstance(chat, dict) else None
+        override = data.get("chat_model_override") if isinstance(data, dict) else None
+        if not isinstance(override, dict) or "preset_name" in override:
+            continue
+        profile = str(chat.get("agent_profile") or settings.get_settings()["agent_profile"] or "")
+        profiles = {profile}
+        agents = chat.get("agents")
+        for agent in agents if isinstance(agents, list) else []:
+            if isinstance(agent, dict):
+                profiles.add(str(agent.get("agent_profile") or profile).strip())
+        for profile in profiles:
+            config = build_config_from_preset(
+                override,
+                get_config(project_name=data.get(projects.CONTEXT_DATA_KEY_PROJECT),
+                           agent_profile=profile),
+                strip_api_key=False,
+                slots=("embedding",),
+            )
+            configs.append(build_model_config(
+                _normalize_embedding_model_config(config.get("embedding_model", {})),
+                models.ModelType.EMBEDDING,
+            ))
+    return configs
 
 
 def get_chat_providers():

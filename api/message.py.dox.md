@@ -11,6 +11,10 @@
 - `message.py` owns the runtime implementation.
 - `message.py.dox.md` owns durable notes about responsibilities, contracts, side effects, and verification for that implementation.
 - Classes:
+- `EmptyMessage` (`Exception`)
+  - Empty text with no attachments; `process` answers 400 `Empty message`.
+- `ModelNotConfigured` (`Exception`)
+  - No usable chat model; `process` delegates to `respond(None, ctx)` so `MessageAsync` returns the setup-gate payload.
 - `Message` (`ApiHandler`)
   - `async process(self, input: dict, request: Request) -> dict | Response`
   - `async respond(self, task: DeferredTask, context: AgentContext)`
@@ -21,14 +25,17 @@
 - HTTP handlers must derive from `helpers.api.ApiHandler`; WebSocket handlers must derive from `helpers.ws.WsHandler`.
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `Message` is an `ApiHandler`.
-- `Message` defines `process(...)`.
-- The `user_message_ui` extension point runs before logging and dispatch; when extension data carries `model_not_configured`, `communicate` returns no task and the response payload reports `"model_not_configured": true` with the context id instead of logging or dispatching the message.
+- `Message` defines `process(...)`. Internal socket adapters may pass `request=None` to use the supplied JSON `input`; HTTP still parses JSON or multipart from its real request. Both paths retain extension, logging, dispatch and response behavior. Socket adapters require an existing explicit context before invoking this operation.
+- The `user_message_ui` extension point runs before logging and dispatch; when extension data carries `model_not_configured`, `communicate` raises `ModelNotConfigured` (it used to return no task, which `process` could not distinguish from a duplicate-id retry).
+- A duplicate send is idempotent ONLY when an existing row has the same `message_id`, `type == "user"`, AND the same stripped content; `process` then answers `"Duplicate message ignored."` without a second turn. An id that collides with a response row, or with different text, still dispatches.
+- `secret_paste.stash_pasted_secrets` runs before the extension point: a pasted credential is moved to a 0600 file outside every served directory and the transcript keeps the path plus a `cat` hint.
+- Empty text with no attachments raises `EmptyMessage` -> 400 instead of starting a turn with an empty user message.
 - Observed side-effect areas: filesystem reads, filesystem writes, settings/state persistence, scheduler state.
 - Imported dependency areas include: `agent`, `helpers`, `helpers.api`, `helpers.defer`, `helpers.security`, `os`.
 
 ## Key Concepts
 
-- Important called helpers/classes observed in the source: `request.content_type.startswith`, `self.use_context`, `mq.log_user_message`, `self.communicate`, `self.respond`, `task.result`, `request.files.getlist`, `files.get_abs_path`, `request.get_json`, `extension.call_extensions_async`, `context.communicate`, `os.makedirs`, `UserMessage`, `safe_filename`, `attachment.save`, `context.get_agent`, `os.path.join`.
+- Important called helpers/classes observed in the source: `request.content_type.startswith`, `secret_paste.stash_pasted_secrets`, `context.log.logs`, `self.use_context`, `mq.log_user_message`, `self.communicate`, `self.respond`, `task.result`, `request.files.getlist`, `files.get_abs_path`, `request.get_json`, `extension.call_extensions_async`, `context.communicate`, `os.makedirs`, `UserMessage`, `safe_filename`, `attachment.save`, `context.get_agent`, `os.path.join`.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
 
 ## Work Guidance

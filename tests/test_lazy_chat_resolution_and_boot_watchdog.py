@@ -82,7 +82,7 @@ def test_scheduler_resume_resolves_a_saved_chat():
     import asyncio
 
     from agent import AgentContext
-    from plugins._scheduler.tools import scheduler as scheduler_tool
+    from plugins._scheduler.helpers import scheduler_handler as scheduler_tool
 
     hydrated = MagicMock(name="hydrated")
     hydrated.id = "saved-chat"

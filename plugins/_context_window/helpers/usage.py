@@ -15,6 +15,7 @@ USAGE_KEYS = (
     "skills",
     "mcp_tools",
     "system_prompt",
+    "protocol",
     "extras",
 )
 MEASURED_KEYS = tuple(key for key in USAGE_KEYS if key != "system_prompt")
@@ -72,7 +73,13 @@ def capture_context(agent: Any, loop_data: Any) -> None:
         extras_values,
         include_empty=True,
     )
-    parts["extras"] = _output_tokens(agent, "extras", protocol + extras)
+    # The protocol block carries the current datetime, so both blocks change on
+    # every turn; estimating on change avoids re-encoding ~32 KB (~50 ms) per
+    # prompt build for a number the UI displays. Exact when unchanged.
+    parts["protocol"] = _cached_tokens_estimated(
+        agent, "protocol", _render(protocol)
+    )
+    parts["extras"] = _cached_tokens_estimated(agent, "extras", _render(extras))
 
 
 def finalize(agent: Any) -> None:
@@ -210,17 +217,101 @@ def _count_output_tokens(output: list[history.OutputMessage]) -> int:
     return tokens.approximate_prompt_tokens(text)
 
 
+def _render(output: list[history.OutputMessage]) -> str:
+    return history.output_text(output, ai_label="assistant", human_label="user")
+
+
 def _cached_tokens(agent: Any, key: str, text: str) -> int:
+    """Token count of `text`, reusing the previous count for this key.
+
+    The history body is append-only between turns, and this is the only caller that
+    passes a large text: re-encoding it cost **149 KB / ~107 ms on every turn that
+    added a message** (profiled; it was `finalize -> _output_tokens ->
+    _cached_tokens`). Hashing a 149 KB prefix is ~0.3 ms, so a pure append now costs
+    a hash plus the new delta, and a changed prefix still falls back to a full count.
+
+    The cache lives in `agent.data` under an `_`-prefixed key, so it is per-process
+    and never persisted.
+    """
     cache = _cache(agent)
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     cached = cache.get(key) if cache is not None else None
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == digest:
-        return _non_negative_int(cached[1])
+    length = len(text)
+
+    if isinstance(cached, dict):
+        if cached.get("len") == length and cached.get("digest") == _text_digest(text):
+            return _non_negative_int(cached.get("count"))
+        prev_len = cached.get("len")
+        if isinstance(prev_len, int) and 0 < prev_len < length:
+            if _text_digest(text[:prev_len]) == cached.get("digest"):
+                delta = tokens.approximate_prompt_tokens(text[prev_len:])
+                count = _non_negative_int(cached.get("count")) + delta
+                cache[key] = {"len": length, "digest": _text_digest(text), "count": count}
+                return count
 
     count = tokens.approximate_prompt_tokens(text)
     if cache is not None:
-        cache[key] = (digest, count)
+        cache[key] = {"len": length, "digest": _text_digest(text), "count": count}
     return count
+
+
+def _cached_tokens_estimated(agent: Any, key: str, text: str) -> int:
+    """Token count for text that changes every turn, without a full encode.
+
+    The protocol and extras blocks carry the current datetime, so their text
+    differs on every turn. `_cached_tokens` only avoids work when the new text
+    STARTS WITH the whole previous text, which a changed datetime breaks -- it
+    then re-encodes the block: measured 50.0 ms for a 32 KB payload (regex
+    sanitise + tiktoken encode) on every prompt build, for a number the UI
+    displays.
+
+    Exact when the text is unchanged. Otherwise scale the last EXACT count for
+    this key by the length ratio (0.006 ms). The ratio is anchored to the last
+    exact measurement, never to a previous estimate, so repeated estimates
+    cannot drift; the consumers compare the total against the provider's own
+    count and rescale, so a small estimate error does not accumulate.
+    """
+    cache = _cache(agent)
+    cached = cache.get(key) if cache is not None else None
+    length = len(text)
+    if isinstance(cached, dict) and cached.get("len") == length:
+        digest = cached.get("digest")
+        if digest and digest == _text_digest(text):
+            return _non_negative_int(cached.get("count"))
+
+    anchor_len = None
+    anchor_count = None
+    if isinstance(cached, dict):
+        # `anchor_*` survive estimation; `len`/`count` describe the live text.
+        anchor_len = cached.get("anchor_len", cached.get("len"))
+        anchor_count = cached.get("anchor_count", cached.get("count"))
+    if isinstance(anchor_len, int) and anchor_len > 0:
+        anchor_count = _non_negative_int(anchor_count)
+        if anchor_count > 0:
+            estimate = max(1, int(anchor_count * (length / anchor_len)))
+            if cache is not None:
+                cache[key] = {
+                    "len": length,
+                    "digest": "",
+                    "count": estimate,
+                    "anchor_len": anchor_len,
+                    "anchor_count": anchor_count,
+                }
+            return estimate
+
+    count = tokens.approximate_prompt_tokens(text)
+    if cache is not None:
+        cache[key] = {
+            "len": length,
+            "digest": _text_digest(text),
+            "count": count,
+            "anchor_len": length,
+            "anchor_count": count,
+        }
+    return count
+
+
+def _text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _cache(agent: Any) -> dict[str, tuple[str, int]] | None:

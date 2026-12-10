@@ -63,11 +63,3 @@ def test_skills_tool_parallel_only_for_read_actions():
     assert tool.concurrency_safe_for(action="search", query="agents") is True
     assert tool.concurrency_safe_for(action="read_file", file_path="SKILL.md") is False
     assert tool.concurrency_safe_for(action="load", skill_name="agents") is False
-
-
-def test_search_engine_stays_serialized():
-    from plugins._search_engine.tools.search_engine import SearchEngine
-
-    tool = object.__new__(SearchEngine)
-    tool.name = "search_engine"
-    assert tool_runtime.can_run_concurrently(tool, query="independent") is False

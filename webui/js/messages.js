@@ -31,6 +31,11 @@ import { addBlankTargetsToLinks } from "/js/html-links.js";
 import { sanitizeHtml } from "/js/safe-markdown.js";
 import { createThreeBubbleLoader } from "/js/loading-indicators.js";
 import { measureMessageCollapseOverflow } from "./message-collapse.js";
+import {
+  getCurrentStep,
+  isAtLiveTail,
+  isGroupComplete,
+} from "/components/messages/process-group/process-group-dom.js";
 
 // Delay before collapsing previous steps when a new step is added
 const STEP_COLLAPSE_DELAY = {
@@ -51,6 +56,12 @@ const _pluginGroupCompletion = new WeakMap();
 let _processStepTypes = PROCESS_STEP_TYPES;
 const _processGroupStepLimits = new Map();
 let _renderedProcessGroupPages = new Map();
+// Frame that re-arms native scroll anchoring after a window swap. Canceled by
+// the next swap so a stale frame cannot re-enable it mid-rebuild.
+let _messageWindowAnchorGuardFrame = 0;
+// Monotonic swap id; a re-arm frame only restores anchoring while it still owns
+// the guard, so an older rebuild cannot re-enable it during a newer swap.
+let _messageWindowAnchorGuardToken = 0;
 
 function getMessageRenderUnitKeys(messages) {
   _messageProcessGroups = new WeakMap();
@@ -323,6 +334,35 @@ export async function mergeOlderMessages(messages) {
  * elements were painted under the old preference. `renderMessageWindow` already
  * forces a mass render, so this is a full, scroll-preserving repaint.
  */
+/**
+ * Remove reasoning rows left over from a finished turn.
+ *
+ * `drawMessageAgent` promotes `kvps.reasoning` into a visible row only while
+ * `data-turn-active` is set. On the turn-end transition nothing re-renders, so
+ * the row used to stay in the transcript (measured 2,106 chars). Deleting the
+ * tagged rows is O(rows-1) instead of a full window rebuild: `rerenderVisible-
+ * Messages()` sets `forceMassRender`, which bypasses the reuse cache and
+ * re-parses every visible answer (890 KB of markdown on a large chat).
+ *
+ * A later rebuild still gets it right because `turnLive` is in the render
+ * signature (message-render-cache.js).
+ */
+export function dropLiveReasoningRows() {
+  const history = getChatHistoryEl();
+  if (!history) return 0;
+  let removed = 0;
+  // `row.dataset.liveReasoning` serialises to the attribute `data-live-reasoning`.
+  history.querySelectorAll(".kvps-row[data-live-reasoning]")
+    .forEach((row) => {
+      const table = row.closest("table.msg-kvps");
+      row.remove();
+      removed += 1;
+      // An empty table leaves a stray gap; drop it too.
+      if (table && !table.querySelector(".kvps-row")) table.remove();
+    });
+  return removed;
+}
+
 export function rerenderVisibleMessages() {
   // Must be QUEUED like every other mutating entry point (`setMessages`,
   // `loadAdjacentMessageWindow`, `showMoreProcessGroupSteps`). `renderMessageWindow`
@@ -397,6 +437,11 @@ async function renderMessageWindow({
     const history = getChatHistoryEl();
     if (!history) return null;
     const stagingHistory = createMessageWindowStagingHistory(history);
+    // Identifies the swap that owns the current inline guard. A queued rebuild
+    // cannot start before this render resolves, but it can swap before this
+    // render's re-arm frame fires; the token keeps the older frame from
+    // re-enabling native anchoring in the middle of the newer swap.
+    let anchorGuardToken = 0;
 
     _messageWindowSuppressScrollEvents = true;
     cancelPendingScroll(history);
@@ -417,11 +462,10 @@ async function renderMessageWindow({
       // height that page added; reusing the raw offset shows a page earlier (the
       // "scroll teleports somewhere random" report).
       const preservedScrollHeight = preserveScroll ? history.scrollHeight : 0;
-      const expansionState = captureMessageExpansionState(history);
-      _chatHistory = stagingHistory;
-
       const windowMessages = _messageWindow.visibleMessages();
       const renderMessages = getProcessGroupRenderMessages(windowMessages);
+      const expansionState = captureMessageExpansionState(history, renderMessages);
+      _chatHistory = stagingHistory;
       const context = await renderMessageBatch(renderMessages, {
         forceHistoryEmpty: true,
         forceMassRender: true,
@@ -455,6 +499,17 @@ async function renderMessageWindow({
       stagingHistory.remove();
       _chatHistory = history;
 
+      // Native anchoring cannot survive a swap that replaces every node: the
+      // browser's anchor is inside the removed subtree, and letting it also run
+      // fought the explicit anchor-key / pixel restore below (the view jumped
+      // both ways). Disable it for the swap, restore the offset ourselves, and
+      // re-arm it one frame after the offsets are final.
+      anchorGuardToken = ++_messageWindowAnchorGuardToken;
+      history.style.overflowAnchor = "none";
+      if (_messageWindowAnchorGuardFrame) {
+        cancelAnimationFrame(_messageWindowAnchorGuardFrame);
+        _messageWindowAnchorGuardFrame = 0;
+      }
       history.replaceChildren(...stagedChildren);
       copyMessageWindowDataset(history, stagedWindowState);
 
@@ -486,6 +541,7 @@ async function renderMessageWindow({
 
       await nextAnimationFrame();
       refreshCollapsibleMessageOverflow(history);
+      resumeCurrentDetailCollapse(history);
       // ALWAYS re-apply once layout settles, not only when the first attempt
       // failed. The rebuild inserts nodes into a detached staging element, so at
       // first paint the window is still collapsed (`scrollHeight === clientHeight`);
@@ -493,7 +549,7 @@ async function renderMessageWindow({
       // transient geometry and left the view at the wrong offset once the real
       // content height appeared (measured: scrollTop 0 with scrollHeight 563,
       // growing to 2144).
-      anchorRestored = restoreScroll();
+      anchorRestored = restoreScroll() || anchorRestored;
       if (!anchorRestored && preserveScroll) {
         applyPixelOffset();
       }
@@ -510,8 +566,13 @@ async function renderMessageWindow({
       _chatHistory = history;
       _lastMessageWindowScrollTop = history.scrollTop;
       _messageWindowSuppressScrollEvents = false;
-      // Re-arm native anchoring only after the restored offsets are in place.
-      requestAnimationFrame(() => {
+      // Re-arm native anchoring only after the restored offsets are in place. A
+      // second compensation pass here would fight the anchor restore above, and a
+      // newer swap (already holding the guard) must not lose it to this frame.
+      _messageWindowAnchorGuardFrame = requestAnimationFrame(() => {
+        _messageWindowAnchorGuardFrame = 0;
+        if (anchorGuardToken !== _messageWindowAnchorGuardToken) return;
+        history.style.overflowAnchor = "";
       });
     }
   })();
@@ -590,13 +651,53 @@ function applyExpansionState(element, state) {
   if (body && typeof state.body === "boolean") body.classList.toggle("expanded", state.body);
 }
 
+/**
+ * True for an answer row whose text is final (`finished` never `false`).
+ * Step rows carry no `finished` key, and their expansion state is untouched by
+ * this gate because it is keyed on `type === "response"`.
+ */
+function isCompletedAnswerRow(message) {
+  if (!message || message.type !== "response") return false;
+  return message.kvps?.finished !== false;
+}
+
+/**
+ * Should a re-render restore the pre-render expansion state for this row?
+ *
+ * A live answer streams expanded (`finished: false`). The finished push
+ * re-renders the same row: `setupCollapsible(..., false)` collapses it and syncs
+ * the button, then `applyExpansionState` re-applied the captured mid-stream
+ * `expanded: true` with a raw `classList.toggle` that never syncs the button.
+ * The answer ended open with the button reading "Show more" while CSS kept it
+ * hidden — "Show more" only appeared after a reload.
+ *
+ * A finished answer therefore keeps the fresh collapsed end state UNLESS the
+ * user expanded it by hand while it streamed (a click sets `data-user-expanded`).
+ * Steps and user rows are unaffected.
+ */
+function shouldRestoreExpansion(message, previousElement) {
+  if (!isCompletedAnswerRow(message)) return true;
+  const previousMessage = previousElement?.querySelector?.(":scope > .message")
+    || previousElement;
+  return previousMessage?.dataset?.userExpanded === "true";
+}
+
 /** Signature for one log item, given the render inputs it does not carry. */
 function currentRenderSignature(message) {
   return messageRenderSignature(message, {
     groupKey: _messageProcessGroups.get(message)?.key || "",
     isStep: _messageIsProcessStep.has(message),
     showToolArgs: Boolean(preferencesStore.showToolArgs),
+    // `drawMessageAgent` shows a promoted "Reasoning" row only while the turn is
+    // live. Without this in the signature, `shouldReuse` kept the rendered step
+    // after the turn ended and a multi-thousand-character reasoning block stayed
+    // in the finished transcript (measured: 2,106 chars after turn end).
+    turnLive: isTurnLive(),
   });
+}
+
+function isTurnLive() {
+  return document.getElementById("chat-history")?.dataset?.turnActive === "1";
 }
 
 async function renderMessageBatch(messages, options = {}) {
@@ -694,13 +795,34 @@ async function renderMessageBatch(messages, options = {}) {
       const previousElement = messageKey
         ? context.history?.querySelector(`[data-message-key="${CSS.escape(messageKey)}"]`)
         : null;
-      const expansion = captureExpansionState(previousElement);
+      const finishedAnswer = isCompletedAnswerRow(message);
+      // A finished answer keeps the collapsed state setupCollapsible just set,
+      // unless the user expanded it by hand while it streamed.
+      const expansion = shouldRestoreExpansion(message, previousElement)
+        ? captureExpansionState(previousElement)
+        : null;
       const entry = await setMessage(message);
       if (generation !== _messageRenderGeneration) {
         context.history?.replaceChildren();
         break;
       }
-      if (expansion) applyExpansionState(entry?.result?.element || entry?.element, expansion);
+      if (expansion) {
+        const target = entry?.result?.element || entry?.element;
+        const answerEl = target?.querySelector?.(".message-agent-response");
+        // A deliberate manual expand on an answer row is restored through
+        // `__setExpanded` so the button label follows the restored state;
+        // `applyExpansionState`'s raw toggle would leave "Show more" on an
+        // expanded bubble.
+        if (finishedAnswer && typeof answerEl?.__setExpanded === "function") {
+          answerEl.__setExpanded(Boolean(expansion.body));
+          // The restored element is a fresh node: without re-stamping the
+          // intent, the NEXT rebuild of this row collapses it again. Manual
+          // intent has to survive more than one rebuild.
+          answerEl.dataset.userExpanded = String(Boolean(expansion.body));
+        } else {
+          applyExpansionState(target, expansion);
+        }
+      }
       if (messageKey) {
         _renderCache.remember(messageKey, currentRenderSignature(message));
       }
@@ -730,11 +852,17 @@ async function renderMessageBatch(messages, options = {}) {
     !options.suppressScroll &&
     (context.historyEmpty || !lastResult?.dontScroll);
 
-  if (shouldScroll && !_messageWindowPinnedUp) context.mainScroller?.reApplyScroll();
+  // Real position, not the flag: a reader who scrolled up with a wheel has the
+  // flag set, but a programmatic offset or a browser restore only moves
+  // scrollTop. Both must suppress the follow-tail snap, or the view jumps to the
+  // bottom on the next push while the reader is mid-transcript.
+  const readerAtTail = () => !isMessageWindowPinnedUp();
+
+  if (shouldScroll && readerAtTail()) context.mainScroller?.reApplyScroll();
 
   if (_scrollOnNextProcessGroup === "scroll") {
     requestAnimationFrame(() => {
-      if (_messageWindowPinnedUp) {
+      if (!readerAtTail()) {
         _scrollOnNextProcessGroup = null;
         return;
       }
@@ -900,10 +1028,16 @@ export async function setMessage({
 
   // Message action buttons contribution slot
   if (handlerResult?.element && hasJsExtensions("get_message_actions")) {
+    // SCOPED. An unscoped `.step-action-buttons` matched the copy bar that
+    // `adjustMarkdownRender` puts inside a code block / table, so plugin actions
+    // (and the seam test button) were appended into the FIRST code block's bar
+    // instead of the message's own. Measured: block AAAA owned 4 buttons
+    // (copy-code + expand + speak + seam), and the seam button copied
+    // `response:<lcm-id>` rather than the block text.
     const actionContainer =
-      handlerResult.element.querySelector(".step-detail-actions") ||
-      handlerResult.element.querySelector(".step-action-buttons") ||
-      handlerResult.element.querySelector(".message-actions") ||
+      handlerResult.element.querySelector(":scope > .step-detail-actions") ||
+      handlerResult.element.querySelector(":scope > .step-action-buttons") ||
+      handlerResult.element.querySelector(":scope > .message-actions") ||
       (handlerResult.element.classList?.contains("step-action-buttons") ? handlerResult.element : null);
     if (actionContainer) {
       const originalSnapshot = Array.isArray(handlerResult.actionButtons)
@@ -1078,16 +1212,31 @@ function hasCappedProcessGroupUpdate(messages, windowMessages, addedMessageKeys)
 }
 
 function updateProcessGroupPagingControls(history) {
-  const historyEl = history;
+  const groupsByKey = new Map();
   history
-    ?.querySelectorAll(".process-group-show-more")
-    .forEach((element) => element.remove());
+    ?.querySelectorAll(".process-group[data-render-group-key]")
+    .forEach((group) => groupsByKey.set(group.dataset.renderGroupKey, group));
+
+  // Drop page buttons for groups that are no longer capped or no longer mounted.
+  history?.querySelectorAll(".process-group-show-more").forEach((element) => {
+    const key = element.closest(".process-group")?.dataset?.renderGroupKey;
+    const state = key ? _renderedProcessGroupPages.get(key) : null;
+    if (!state || state.hidden <= 0 || !groupsByKey.get(key)) element.remove();
+  });
 
   for (const [key, state] of _renderedProcessGroupPages) {
-    const group = Array.from(
-      history?.querySelectorAll(".process-group[data-render-group-key]") || [],
-    ).find((candidate) => candidate.dataset.renderGroupKey === key);
+    const group = groupsByKey.get(key);
     if (!group) continue;
+
+    // This runs on every streamed push of a long turn. Rebuilding the header,
+    // removing steps and recreating the button when the visible slice has not
+    // changed is what made long sequences feel janky; the visible keys are the
+    // only thing the refresh actually renders.
+    const visibleSteps = state.steps.slice(state.hidden);
+    const signature = visibleSteps
+      .map((message) => getMessageCacheKey(message) || "")
+      .join("|");
+    if (group.dataset.pagingSignature === signature) continue;
 
     const allSteps = state.steps;
     const firstTimestamp = allSteps[0]?.timestamp;
@@ -1121,44 +1270,52 @@ function updateProcessGroupPagingControls(history) {
     }
     updateProcessGroupHeader(group);
 
+    if (state.hidden <= 0) {
+      group.dataset.pagingSignature = signature;
+      continue;
+    }
+
     // The paging filter only decides what to RENDER, so a step that falls behind
     // the cap after being drawn stays in the DOM unless it is removed here. The
     // old full-window rebuild dropped it implicitly; the incremental batch path
     // does not, which left a capped group showing every step while still
     // offering "Show more".
-    if (state.hidden > 0) {
-      const hiddenKeys = new Set(
-        state.steps
-          .slice(0, state.hidden)
-          .map((message) => getMessageCacheKey(message))
-          .filter(Boolean),
-      );
-      if (hiddenKeys.size) {
-        // `#chat-history` uses native scroll anchoring, so the browser adjusts the
-        // offset for removed height above the reader. Subtracting the removed
-        // height here as well moved the view a second time, the opposite way.
-        group
-          .querySelectorAll(".process-step[data-message-key]")
-          .forEach((element) => {
-            if (!hiddenKeys.has(element.dataset.messageKey)) return;
-            element.remove();
-          });
-      }
+    const hiddenKeys = new Set(
+      state.steps
+        .slice(0, state.hidden)
+        .map((message) => getMessageCacheKey(message))
+        .filter(Boolean),
+    );
+    if (hiddenKeys.size) {
+      // `#chat-history` uses native scroll anchoring, so the browser adjusts the
+      // offset for removed height above the reader. Subtracting the removed
+      // height here as well moved the view a second time, the opposite way.
+      group
+        .querySelectorAll(".process-step[data-message-key]")
+        .forEach((element) => {
+          if (!hiddenKeys.has(element.dataset.messageKey)) return;
+          element.remove();
+        });
     }
 
-    if (state.hidden <= 0) continue;
     const stepsContainer = group.querySelector(":scope .process-steps");
     if (!stepsContainer) continue;
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "process-group-show-more";
+    let button = stepsContainer.querySelector(
+      ":scope > .process-group-show-more",
+    );
+    if (!button) {
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "process-group-show-more";
+      button.addEventListener("click", () => {
+        void showMoreProcessGroupSteps(key);
+      });
+      stepsContainer.insertBefore(button, stepsContainer.firstChild);
+    }
     button.textContent = "Show more";
     const nextCount = Math.min(PROCESS_GROUP_STEP_PAGE_SIZE, state.hidden);
     button.setAttribute("aria-label", `Show ${nextCount} earlier steps`);
-    button.addEventListener("click", () => {
-      void showMoreProcessGroupSteps(key);
-    });
-    stepsContainer.insertBefore(button, stepsContainer.firstChild);
+    group.dataset.pagingSignature = signature;
   }
 }
 
@@ -1182,7 +1339,17 @@ function showMoreProcessGroupSteps(groupKey) {
 function shouldFollowMessageTail() {
   if (_messageWindow.size === 0) return true;
   if (_messageWindowPinnedUp) return false;
-  return _messageWindowFollowTail && _messageWindow.isAtTail();
+  if (!_messageWindowFollowTail) return false;
+  // `_messageWindow.isAtTail()` is RECORD BOUNDS, not pixels: with every row
+  // loaded it stays true however far up the reader scrolled, so a push treated a
+  // reader parked mid-transcript as "following" and re-pinned them to the bottom
+  // (the reported jump right after sending). Pixels decide what to follow.
+  const history = getChatHistoryEl();
+  if (history) {
+    const gap = history.scrollHeight - history.scrollTop - history.clientHeight;
+    if (gap > MESSAGE_WINDOW_TAIL_TOLERANCE_PX) return false;
+  }
+  return _messageWindow.isAtTail();
 }
 
 async function renderDeferredMessageDetail(message) {
@@ -1481,6 +1648,31 @@ export function getMessageWindowState() {
   return getMessageWindowContext();
 }
 
+/**
+ * True when the reader has deliberately scrolled away from the tail and the view
+ * is therefore NOT following new messages.
+ *
+ * Sending used to force-jump to the bottom unconditionally, which yanks a reader
+ * who was still reading earlier output down to the newest row the instant they
+ * pressed Enter -- measured as a 420 -> 3618 jump 414 ms after the optimistic
+ * user row rendered. Callers that want "go to bottom only if the reader is
+ * already at the tail" check this first.
+ */
+export function isMessageWindowPinnedUp() {
+  // `_messageWindow.isAtTail()` is RECORD BOUNDS only (`visibleEnd >=
+  // _records.length`), not pixels -- with every row loaded it stays true no
+  // matter how far up the reader scrolled. A programmatic offset or a browser
+  // restoring a position also never runs the wheel/touch handlers, so the
+  // `_messageWindowPinnedUp` flag is only part of the answer. Measure the real
+  // element: the offset is the only thing that describes what the reader sees.
+  const history = getChatHistoryEl();
+  if (history) {
+    const gap = history.scrollHeight - history.scrollTop - history.clientHeight;
+    if (gap > MESSAGE_WINDOW_TAIL_TOLERANCE_PX) return true;
+  }
+  return _messageWindowPinnedUp;
+}
+
 function updateMessageWindowIndicators(history) {
   if (!history) return;
   history
@@ -1648,8 +1840,13 @@ function restoreMessageWindowAnchor(history, anchor) {
   return true;
 }
 
-function captureMessageExpansionState(history) {
+function captureMessageExpansionState(history, renderMessages = []) {
   const state = new Map();
+  const byKey = new Map();
+  renderMessages.forEach((message) => {
+    const key = getMessageCacheKey(message);
+    if (key) byKey.set(key, message);
+  });
   history
     .querySelectorAll(".process-group[id], .process-step[id]")
     .forEach((element) => {
@@ -1660,14 +1857,21 @@ function captureMessageExpansionState(history) {
         `${kind}:${element.id}`,
         element.classList.contains("expanded"),
       );
+      if (kind === "step" && element.dataset.clicked === "true") {
+        state.set(`clicked:${element.id}`, true);
+      }
+      if (kind === "step" && element.dataset.collapseDeadline) {
+        state.set(`deadline:${element.id}`, element.dataset.collapseDeadline);
+      }
     });
   history
     .querySelectorAll("[data-message-key] > .message")
     .forEach((element) => {
-      state.set(
-        `message:${element.parentElement.dataset.messageKey}`,
-        element.classList.contains("expanded"),
-      );
+      const messageKey = element.parentElement.dataset.messageKey;
+      // Same manual-intent rule as the incremental path: a finished answer that
+      // nobody opened by hand must rebuild collapsed.
+      if (!shouldRestoreExpansion(byKey.get(messageKey), element)) return;
+      state.set(`message:${messageKey}`, element.classList.contains("expanded"));
     });
   return state;
 }
@@ -1676,6 +1880,7 @@ async function restoreMessageExpansionState(history, state) {
   const pending = [];
   for (const [key, expanded] of state) {
     let element = null;
+    if (key.startsWith("clicked:") || key.startsWith("deadline:")) continue;
     if (key.startsWith("group:") || key.startsWith("step:")) {
       const separator = key.indexOf(":");
       const kind = key.slice(0, separator);
@@ -1692,6 +1897,9 @@ async function restoreMessageExpansionState(history, state) {
       element = container?.querySelector(":scope > .message") || null;
     }
     if (!element || !history.contains(element)) continue;
+    if (state.get(`clicked:${element.id}`)) element.dataset.clicked = "true";
+    const deadline = state.get(`deadline:${element.id}`);
+    if (deadline) element.dataset.collapseDeadline = deadline;
     if (typeof element.__setExpanded === "function") {
       pending.push(Promise.resolve(element.__setExpanded(expanded)));
     } else {
@@ -1699,6 +1907,34 @@ async function restoreMessageExpansionState(history, state) {
     }
   }
   await Promise.allSettled(pending);
+}
+
+function liveProcessGroup(history) {
+  const groups = history?.querySelectorAll(".process-group") || [];
+  return groups[groups.length - 1] || null;
+}
+
+function resumeCurrentDetailCollapse(history) {
+  if (!history || preferencesStore.detailMode !== "current") return;
+  if (!isAtLiveTail(history)) return;
+  const group = liveProcessGroup(history);
+  if (!group) return;
+  const complete = isGroupComplete(group);
+  const currentStep = getCurrentStep(history);
+  history.querySelectorAll(".process-step.expanded").forEach((step) => {
+    if (step === currentStep || step.dataset.clicked === "true") return;
+    if (complete && !step.dataset.collapseDeadline) return;
+    const delay =
+      STEP_COLLAPSE_DELAY[step.getAttribute("data-log-type")] ||
+      STEP_COLLAPSE_DELAY.other;
+    const deadline = Number(step.dataset.collapseDeadline);
+    scheduleStepCollapse(
+      step,
+      Number.isFinite(deadline)
+        ? Math.max(0, deadline - Date.now())
+        : delay,
+    );
+  });
 }
 
 function nextAnimationFrame() {
@@ -1765,8 +2001,15 @@ function getOrCreateProcessGroup(
   // group: the answer bubble can be written before a trailing status step, and
   // replayed/trimmed history re-adds steps once their DOM nodes are gone.
   // Opening a fresh container here left the steps below their own answer.
-  // A user message starts a new message-group, so the check below only reuses
-  // the group when the newest entry in the transcript is that AI block.
+  //
+  // Cross-turn safety comes from the message-group boundary, not from the log
+  // number: both a trailing step and a new turn's first step are NEWER than the
+  // group's children, but `drawMessageUser` always forces a new message-group,
+  // so once a user message is rendered `getLastProcessGroup()` cannot see the
+  // previous turn's group at all. A wake turn with no user row is
+  // indistinguishable here and is guarded on the answer path instead
+  // (`drawMessageResponse` never joins a group that already holds another
+  // answer).
   const lastGroup = getLastProcessGroup();
   if (
     lastGroup &&
@@ -2103,8 +2346,9 @@ function renderProcessStepDetail({
 
 /**
  * True when removing this step's detail would move text the reader is looking at:
- * the step sits above the viewport and `#chat-history` has `overflow-anchor: none`,
- * so the browser will not compensate.
+ * the step sits above the viewport. Native anchoring compensates the height
+ * change (see `preserveScrollAcrossCollapse`), but the content itself is still
+ * discarded while the reader is one scroll away from it, so the guard stays.
  */
 function stepIsAboveViewport(step) {
   const history = getChatHistoryEl();
@@ -2239,7 +2483,18 @@ function drawStandaloneMessage({
   });
 
   // Collapsible with action buttons
-  setupCollapsible(messageDiv, ".step-action-buttons", false, actionButtons);
+  // `:scope >` matters. An unscoped `.step-action-buttons` matched the actions
+  // div that `adjustMarkdownRender` creates INSIDE `.markdown-block-wrap`, so the
+  // message-level buttons (copy response, speak, expand) were appended into the
+  // first code block's action bar. Measured: block AAAA had 1 action div holding
+  // 4 buttons — three of them copying the whole response or a message id. The
+  // sibling paths at :2887 and :3046 already used the scoped form.
+  setupCollapsible(
+    messageDiv,
+    ":scope > .step-action-buttons",
+    false,
+    actionButtons,
+  );
 
   return container;
 }
@@ -2573,6 +2828,20 @@ export function drawMessageAgent({
   // `finished` is render bookkeeping (streaming vs done), never content.
   const reservedKeys = new Set(["thoughts", "step", "reasoning", "tool_name", "tool_args", "args", "headline", "finished"]);
   let displayKvps = {};
+  // Reasoning is collected on every native turn and was previously dropped here,
+  // so a 13.6 s think showed an empty answer bubble and then a burst -- the
+  // "answer appears out of nowhere" report. Show it like `thoughts`: labelled,
+  // and only while the step is still running so finished steps do not carry a
+  // multi-thousand-character block. `finished` arrives on the same row.
+  // Reasoning is collected on every native turn and was previously dropped here, so
+  // a 13.6 s think showed an empty bubble then a burst -- the "answer appears out
+  // of nowhere" report. Show it like `thoughts`, but only while the turn is live:
+  // the agent step carries no terminal flag of its own, and a finished step must
+  // not keep a multi-thousand-character block on screen.
+  const reasoningText = String(kvps?.reasoning ?? "").trim();
+  if (reasoningText && isTurnLive() && !kvps?.thoughts) {
+    displayKvps["icon://psychology[Reasoning]"] = reasoningText;
+  }
   if (kvps?.thoughts) displayKvps["icon://lightbulb[Thoughts]"] = kvps.thoughts;
   const isResponse = kvps?.tool_name === "response";
   if (preferencesStore.showToolArgs && !isResponse) {
@@ -2658,10 +2927,11 @@ export function drawMessageResponse({
     });
   }
 
-  // response of agent 0, render as response to user
-  // get last process group or create new container (if first message)
-
-  let group = getLastProcessGroup();
+  // A standalone setup card at the DOM tail must not detach the response from its GEN group.
+  const renderInfo = arguments[0][PROCESS_GROUP_RENDER_INFO];
+  let group = renderInfo
+    ? getOrCreateProcessGroup(id, true, renderInfo)
+    : getLastProcessGroup();
   if (group?.classList.contains("utility-only")) {
     group.setAttribute("data-group-complete", "true");
     updateProcessGroupHeader(group);
@@ -2669,43 +2939,77 @@ export function drawMessageResponse({
   }
   let container = getChatHistoryElementById(`message-${id}`); // first check for already existing message
 
-  // if no container found, add to previous process group if exists
-  if (!container) {
-    if (group) {
-      // new response, collapse all previous steps once
-      if (!group.querySelector(".process-group-response")) {
-        if (preferencesStore.detailMode == "current")
-          group.querySelectorAll(".process-step").forEach((step) => {
-            scheduleStepCollapse(step);
-          });
+  if (!container && group) {
+    const existingResponse = group.querySelector(":scope > .process-group-response");
+    const groupComplete = group.getAttribute("data-group-complete") === "true";
+    // Reuse ONLY the bubble that already belongs to this answer, and only while
+    // its group is still open. A completed group reached through the
+    // "last process group" fallback belongs to an earlier turn: reusing its
+    // bubble and renaming it to this id moved the new answer onto the old one
+    // and left nothing below (the reported answer takeover).
+    const reuseExisting =
+      existingResponse && existingResponse.id === `message-${id}` && !groupComplete;
+    if (!reuseExisting && existingResponse) {
+      // The group already holds another item's answer, so it is not ours.
+      // Resolve WITHOUT render info: the render unit still names that group and
+      // the by-id lookup returns it before completion is consulted, which would
+      // append this answer inside the previous turn's completed group.
+      // Do not route through getOrCreateProcessGroup: while a turn is active its
+      // last-group fallback may return this same group. Force a fresh left-side
+      // process group so a different response id cannot join an older answer.
+      const groupIdentity = renderInfo?.id || id;
+      group = createProcessGroup(groupIdentity);
+      if (renderInfo?.key) group.dataset.renderGroupKey = renderInfo.key;
+      group.classList.add("embedded");
+      if (_scrollOnNextProcessGroup === "wait") {
+        _scrollOnNextProcessGroup = "scroll";
       }
+      const messageContainer = document.createElement("div");
+      messageContainer.classList.add("message-container", "ai-container", "has-process-group");
+      messageContainer.appendChild(group);
+      appendToMessageGroup(messageContainer, "left", true);
+    } else if (!reuseExisting && groupComplete) {
+      // Completed but still unanswered: this may be the late answer of that very
+      // turn, so its render-group identity is still the best match.
+      group = getOrCreateProcessGroup(id, false, renderInfo);
+    }
+  }
 
-      // One answer surface per group: reuse whatever response container exists,
-      // otherwise a second response item (different id) stacks a new bubble and
-      // the group can never complete.
-      const existingResponse = group.querySelector(":scope > .process-group-response");
-      container =
-        existingResponse ||
-        ensureChild(
-          group,
-          `#message-${id}.process-group-response`,
-          "div",
-          "process-group-response",
-        );
+  // if no container found, add to previous process group if exists
+  if (!container && group) {
+    const existingResponse = group.querySelector(":scope > .process-group-response");
+    // new response, collapse all previous steps once
+    if (!existingResponse) {
+      if (preferencesStore.detailMode == "current")
+        group.querySelectorAll(".process-step").forEach((step) => {
+          scheduleStepCollapse(step);
+        });
+    }
+
+    // One answer surface per group: reuse the container that already belongs to
+    // this message, otherwise add a fresh one. Renaming another item's bubble is
+    // exactly what let a new answer replace the previous one above it.
+    container = existingResponse?.id === `message-${id}` ? existingResponse : null;
+    if (!container) {
+      container = document.createElement("div");
+      container.classList.add("process-group-response");
       container.id = `message-${id}`;
+      group.appendChild(container);
     }
   }
 
   // no container or valid process group, create new container
   if (!container) container = getOrCreateMessageContainer(id, "left");
 
+  // Hoisted: the collapse decision below needs the same flag.
+  const responseStreaming = kvps?.finished === false;
   const messageDiv = _drawMessage({
     messageContainer: container,
     heading: undefined,
     content,
     // `finished: false` marks a live stream; pass it as a flag instead of kvps so
     // the kvps table never renders bookkeeping ('finished true') in the answer.
-    streaming: kvps?.finished === false,
+    streaming: responseStreaming,
     kvps: undefined,
     messageClasses: [],
     contentClasses: [],
@@ -2723,10 +3027,17 @@ export function drawMessageResponse({
         createActionButton("speak", "", () => ttsService.speak(responseText)),
       ].filter(Boolean)
     : [];
+  // Expand ONLY while the answer is still streaming.
+  //
+  // `!isMassRender()` alone made a live answer start expanded (massRender is
+  // false during a turn) and a replayed one start collapsed (massRender is true
+  // on replay) -- so "Show more" only appeared after a reload. Tying it to
+  // `streaming` gives the same end state in both paths: open while text is
+  // arriving, collapsed the moment the finished push lands.
   setupCollapsible(
     messageDiv,
     ":scope > .step-action-buttons",
-    !isMassRender(),
+    responseStreaming && !isMassRender(),
     responseActionButtons,
   );
 
@@ -2936,6 +3247,7 @@ export async function drawMessageTool({
 
 /**
  * @param {MessageHandlerArgs & Record<string, any>} param0
+ * @param {string} [displayContent]
  * @returns {MessageHandlerResult}
  */
 export function drawMessageToolSimple({
@@ -2949,7 +3261,7 @@ export function drawMessageToolSimple({
   code,
   displayKvps,
   ...additional
-}) {
+}, displayContent = content) {
   const title = cleanStepTitle(heading);
   displayKvps = displayKvps || { ...kvps };
   const headerLabels = [
@@ -2974,7 +3286,7 @@ export function drawMessageToolSimple({
     code: code || "USE",
     classes: undefined,
     kvps: displayKvps,
-    content,
+    content: displayContent,
     // contentClasses: [],
     actionButtons,
     log: arguments[0],
@@ -2995,13 +3307,20 @@ export function drawMessageMcp({
   agentno = 0,
   ...additional
 }) {
-  const title = cleanStepTitle(heading);
-  let displayKvps = { ...kvps };
-  const headerLabels = [
-    kvps?.tool_name && { label: kvps.tool_name, class: "tool-name-badge" },
-  ].filter(Boolean);
+  const { tool_name, ...fields } = kvps || {};
   const contentText = String(content ?? "");
-  const actionButtons = contentText.trim()
+  const text = contentText.trim();
+  const missingTool = tool_name && /^Tool [^\r\n]+ not found\. Available tools:/.test(text);
+  const title = missingTool ? `Tool not found - '${tool_name}'` : cleanStepTitle(heading);
+  const firstLines = text.split("\n", 4).join("\n");
+  const excerpt = truncateText(
+    firstLines.length < text.length ? firstLines.trimEnd() + "\n…" : firstLines,
+    320,
+  );
+  const headerLabels = [
+    tool_name && { label: tool_name, class: "tool-name-badge" },
+  ].filter(Boolean);
+  const actionButtons = text
     ? [
         createActionButton("detail", "", () =>
           stepDetailStore.showStepDetail(
@@ -3018,8 +3337,8 @@ export function drawMessageMcp({
     title,
     code: "MCP",
     classes: undefined,
-    kvps: displayKvps,
-    content,
+    kvps: tool_name && title.includes(`'${tool_name}'`) ? fields : kvps,
+    content: missingTool ? "" : excerpt,
     // contentClasses: [],
     actionButtons,
     log: arguments[0],
@@ -3299,7 +3618,11 @@ function drawKvpsIncremental(container, kvps) {
 
     // Get all current rows for comparison
     let existingRows = table.querySelectorAll(".kvps-row");
-    // Filter out reasoning
+    // Always drop the raw `reasoning` key here. drawMessageAgent already promotes
+    // it into a labelled "Reasoning" displayKvp while the turn is live, and that
+    // promoted entry is what should render. (An earlier filter referenced an
+    // out-of-scope `value`, which threw ReferenceError in this ES module and broke
+    // every kvps render.)
     const kvpEntries = Object.entries(kvps).filter(
       ([key]) => key !== "reasoning",
     );
@@ -3314,8 +3637,13 @@ function drawKvpsIncremental(container, kvps) {
         row.classList.add("kvps-row");
       }
 
-      // Update row classes
+      // Update row classes. The reasoning row is tagged so the turn-end cleanup
+      // can remove exactly it instead of rebuilding the whole window (a full
+      // rebuild on a 895-row chat re-parses ~890 KB of markdown).
       row.className = "kvps-row";
+      const isReasoningRow = String(key).startsWith("icon://psychology[");
+      if (isReasoningRow) row.dataset.liveReasoning = "1";
+      else delete row.dataset.liveReasoning;
 
       // Handle key cell
       let th = row.querySelector(".kvps-key");
@@ -3561,8 +3889,14 @@ function adjustMarkdownRender(element) {
   // find all tables in the element
   const tables = element.querySelectorAll("table");
   tables.forEach((el) => {
-    const wrapper = wrapElement(el, "message-markdown-table-wrap");
-    const outerWrapper = wrapElement(wrapper, "markdown-block-wrap");
+    // Same reuse rule as code blocks: never wrap an already-wrapped table.
+    const existingWrap = el.closest(".markdown-block-wrap");
+    const outerWrapper =
+      existingWrap ||
+      wrapElement(wrapElement(el, "message-markdown-table-wrap"), "markdown-block-wrap");
+    outerWrapper
+      .querySelectorAll(":scope > .step-action-buttons")
+      .forEach((node) => node.remove());
     const actionsDiv = document.createElement("div");
     actionsDiv.className = "step-action-buttons";
     actionsDiv.appendChild(
@@ -3577,8 +3911,20 @@ function adjustMarkdownRender(element) {
   const codeElements = element.querySelectorAll("pre > code");
   codeElements.forEach((code) => {
     const pre = code.parentNode;
-    const wrapper = wrapElement(pre, "code-block-wrapper");
-    const outerWrapper = wrapElement(wrapper, "markdown-block-wrap");
+    // REUSE an existing wrap. `applyMarkdown` runs on every streaming update, and
+    // `wrapElement` always creates a NEW div: wrapping again re-parented the <pre>
+    // out of its old wrap and left the old `.markdown-block-wrap` (with its button)
+    // orphaned in the tree. That orphan is what intercepts clicks, so the copy
+    // button under a block belonged to earlier content. Measured before the fix:
+    // block0 buttons=4 (three copying the whole response or a message id),
+    // block1 buttons=1, and `pre` count 3 for 2 blocks.
+    const existingWrap = pre.closest(".markdown-block-wrap");
+    const outerWrapper =
+      existingWrap ||
+      wrapElement(wrapElement(pre, "code-block-wrapper"), "markdown-block-wrap");
+    outerWrapper
+      .querySelectorAll(":scope > .step-action-buttons")
+      .forEach((node) => node.remove());
     const actionsDiv = document.createElement("div");
     actionsDiv.className = "step-action-buttons";
     actionsDiv.appendChild(
@@ -3716,15 +4062,17 @@ function scheduleStepCollapse(
   // skip already collapsed steps
   if (!stepElement.classList.contains("expanded")) return;
 
-  // Never collapse while the reader has scrolled up into the transcript: the step
-  // is very likely above the viewport, and removing its height under `overflow-anchor:
-  // none` moves the text they are reading. Resume on the next schedule instead.
+  // Never collapse a step the reader has scrolled up into: it is very likely
+  // above the viewport, and its detail is discarded (not just hidden), so native
+  // anchoring can compensate the shift but not the content the reader lost.
+  // Resume on the next schedule instead.
   if (_messageWindowPinnedUp) return;
   if (stepIsAboveViewport(stepElement)) return;
 
   // Schedule the collapse
   const timeoutId = setTimeout(() => {
     stepElement.removeAttribute("data-collapse-timeout-id");
+    delete stepElement.dataset.collapseDeadline;
 
     if (stepElement.dataset.clicked === "true") {
       console.log(`Skip clicked collapse: ${stepElement.id}`);
@@ -3741,8 +4089,8 @@ function scheduleStepCollapse(
     toggleStepCollapse(stepElement, false);
   }, delayMs);
 
-  // Store the timeout ID
   stepElement.setAttribute("data-collapse-timeout-id", String(timeoutId));
+  stepElement.dataset.collapseDeadline = String(Date.now() + delayMs);
 }
 
 function setupProcessStepHandlers(stepElement, stepHeader) {
@@ -3779,6 +4127,7 @@ function cancelStepCollapse(stepElement) {
   const timeoutId = Number(timeoutIdStr);
   if (!Number.isNaN(timeoutId)) clearTimeout(timeoutId);
   stepElement.removeAttribute("data-collapse-timeout-id");
+  delete stepElement.dataset.collapseDeadline;
 }
 
 /**
@@ -3890,10 +4239,18 @@ function updateProcessGroupHeader(group) {
     }
   }
 
+  // Replace the header badge only when it actually changes: this runs on every
+  // streamed step, and `outerHTML` re-parses and swaps the node even when the
+  // code is identical.
+  const setBadge = (code) => {
+    const html = `<span class="step-badge ${code}">${code}</span>`;
+    if (badgeEl && badgeEl.outerHTML !== html) badgeEl.outerHTML = html;
+  };
+
   // If completed, set badge to END
   if (isCompleted) {
     // set end badge
-    badgeEl.outerHTML = `<span class="step-badge END">END</span>`;
+    setBadge("END");
     // remove shine from any steps
     group.querySelectorAll(".step-title.shiny-text").forEach((el) => {
       el.classList.remove("shiny-text");
@@ -3902,8 +4259,7 @@ function updateProcessGroupHeader(group) {
     // if not complete, clone the last step badge
     if (badgeEl && steps.length > 0) {
       const lastStep = steps[steps.length - 1];
-      const code = lastStep.getAttribute("data-step-code");
-      badgeEl.outerHTML = `<span class="step-badge ${code}">${code}</span>`;
+      setBadge(lastStep.getAttribute("data-step-code"));
     }
   }
 
@@ -4025,6 +4381,7 @@ function isProcessGroupComplete(group) {
   // arriving for another 13 s.
   const historyEl = document.getElementById("chat-history");
   if (historyEl?.dataset?.turnActive === "1") return false;
+  // naturally completed group
   const response = group.querySelector(".process-group-response");
   if (!response) return false;
   // A response bubble that is still streaming must not close the group: the
@@ -4041,6 +4398,52 @@ function isProcessGroupComplete(group) {
  * `updateProcessGroupHeader` only runs when a step is drawn. The turn-end
  * transition therefore arrives with no step to trigger the repaint, so the header
  * kept the last step's badge and never showed its final END + duration.
+ */
+/**
+ * Re-render answer rows still flagged as streaming after their turn ended.
+ *
+ * A response row's `finished: true` is delivered as a SAME-`no` update push. When
+ * that push is lost (dropped socket frame, a poll the browser skipped, a tab
+ * returned to after the turn) the row keeps `data-streaming='1'` and the answer
+ * shows raw `pre-wrap` text until a reload. Called ONLY on the turn-end
+ * transition, so a live turn keeps streaming text and never flickers into
+ * markdown and back.
+ */
+export function healStaleStreamingRows() {
+  const history = getChatHistoryEl();
+  if (!history) return;
+  const rows = history.querySelectorAll(".msg-content[data-streaming='1']");
+  if (!rows.length) return;
+  for (const node of rows) {
+    const container = node.closest(".process-group-response");
+    const text = node.textContent || "";
+    // Only a non-empty answer is worth re-rendering: an empty one is a step
+    // placeholder, and swap-rendering it would just flash a blank bubble.
+    if (!text.trim()) continue;
+    container?.removeAttribute("data-response-pending");
+    const body = node.parentElement;
+    if (body) {
+      renderStandaloneMessageContent({
+        bodyDiv: body,
+        content: text,
+        kvps: null,
+        contentClasses: [],
+        markdown: true,
+        latex: true,
+        smoothStream: false,
+        streaming: false,
+      });
+    }
+  }
+}
+
+/**
+ * Repaint the transcript header for the current turn state.
+ *
+ * `isProcessGroupComplete` refuses to render END while a turn is live, but the
+ * header only updates when a step is drawn. The turn-end transition arrives with
+ * no step to trigger the repaint, so the group kept the last step's badge and
+ * never showed its final END + duration.
  */
 export function refreshProcessGroupCompletion() {
   const group = getLastProcessGroup();
@@ -4152,8 +4555,14 @@ function setupCollapsible(
   };
   messageDiv.__setExpanded = setExpanded;
   setExpanded(initialState);
-  btn.onclick = () =>
-    setExpanded(!messageDiv.classList.contains("expanded"));
+  // Only a real click records user intent. `setExpanded` also runs for the
+  // initial and push-driven states, and treating those as intent would pin an
+  // answer open across the finished push.
+  btn.onclick = () => {
+    const next = !messageDiv.classList.contains("expanded");
+    messageDiv.dataset.userExpanded = String(next);
+    setExpanded(next);
+  };
 
   syncActionButtons(container, actionButtons);
 

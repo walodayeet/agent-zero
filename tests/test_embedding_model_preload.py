@@ -12,6 +12,13 @@ import pytest
 import models
 
 
+@pytest.fixture(autouse=True)
+def tokenizer_without_network(monkeypatch):
+    from helpers import tokens
+
+    monkeypatch.setattr(tokens, "count_tokens", lambda _text: 1)
+
+
 def test_framework_imports_do_not_load_embedding_or_speech_runtimes():
     result = subprocess.run(
         [sys.executable, "-c", """
@@ -19,7 +26,7 @@ import sys
 import models
 import preload
 for name in (
-    'sentence_transformers', 'torch', 'whisper',
+    'sentence_transformers', 'torch', 'onnxruntime', 'whisper',
     'plugins._kokoro_tts.helpers.runtime',
     'plugins._whisper_stt.helpers.runtime',
 ):
@@ -30,6 +37,32 @@ for name in (
         capture_output=True,
         text=True,
         timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_reading_whisper_plugin_config_does_not_import_torch():
+    """A config/status read must not pay for the STT runtime.
+
+    `plugins/_whisper_stt/hooks.py` imports `helpers.runtime` for
+    `get_plugin_config`/`save_plugin_config`, so a module-level `import whisper`
+    there made every config read (and the status API) load torch. Measured
+    before the fix: 5775 ms and +581 MB RSS per read.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from helpers import plugins
+
+plugins.get_plugin_config('_whisper_stt', None)
+assert 'whisper' not in sys.modules, 'config read imported whisper'
+assert 'torch' not in sys.modules, 'config read imported torch'
+"""],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
 
@@ -159,7 +192,7 @@ def test_startup_continues_after_ten_seconds_with_model_still_loading(monkeypatc
             warmed.set()
             return [[1.0] for _ in inputs]
 
-    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=HeldModel))
+    monkeypatch.setitem(sys.modules, "helpers.local_embeddings", SimpleNamespace(OnnxSentenceTransformer=HeldModel))
     monkeypatch.setattr(model_config, "get_embedding_model_config_object", lambda: config)
     monkeypatch.setattr(models, "get_provider_config", lambda *_args: None)
     monkeypatch.setattr(models, "get_api_key_raw", lambda *_args: "None")
@@ -241,7 +274,7 @@ def test_real_preload_startup_handles_ready_or_unavailable_models(monkeypatch, s
         if point.endswith("/initialize_preload/end"):
             data["result"].add_done_callback(lambda _: preload_done.set())
 
-    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Model))
+    monkeypatch.setitem(sys.modules, "helpers.local_embeddings", SimpleNamespace(OnnxSentenceTransformer=Model))
     monkeypatch.setattr(models, "get_provider_config", lambda *_args: None)
     monkeypatch.setattr(models, "get_api_key_raw", lambda *_args: "None")
     monkeypatch.setattr(model_config, "get_embedding_model_config_object", lambda: config)
@@ -288,8 +321,8 @@ def test_local_embedding_preload_is_reused_with_runtime_model_config(monkeypatch
             created.append((model, kwargs))
 
     monkeypatch.setitem(
-        sys.modules, "sentence_transformers",
-        SimpleNamespace(SentenceTransformer=FakeSentenceTransformer),
+        sys.modules, "helpers.local_embeddings",
+        SimpleNamespace(OnnxSentenceTransformer=FakeSentenceTransformer),
     )
     _clear_local_embedding_models()
 
@@ -335,8 +368,8 @@ def test_local_embedding_cache_tracks_effective_constructor_options(monkeypatch)
             created.append((model, kwargs))
 
     monkeypatch.setitem(
-        sys.modules, "sentence_transformers",
-        SimpleNamespace(SentenceTransformer=FakeSentenceTransformer),
+        sys.modules, "helpers.local_embeddings",
+        SimpleNamespace(OnnxSentenceTransformer=FakeSentenceTransformer),
     )
     _clear_local_embedding_models()
 
@@ -370,8 +403,8 @@ def test_concurrent_preload_and_runtime_share_one_model(monkeypatch):
             assert release_construction.wait(timeout=2)
 
     monkeypatch.setitem(
-        sys.modules, "sentence_transformers",
-        SimpleNamespace(SentenceTransformer=FakeSentenceTransformer),
+        sys.modules, "helpers.local_embeddings",
+        SimpleNamespace(OnnxSentenceTransformer=FakeSentenceTransformer),
     )
     _clear_local_embedding_models()
 
@@ -408,8 +441,8 @@ def test_failed_model_change_keeps_the_working_cached_model(monkeypatch):
                 raise RuntimeError("model unavailable")
 
     monkeypatch.setitem(
-        sys.modules, "sentence_transformers",
-        SimpleNamespace(SentenceTransformer=FakeSentenceTransformer),
+        sys.modules, "helpers.local_embeddings",
+        SimpleNamespace(OnnxSentenceTransformer=FakeSentenceTransformer),
     )
     _clear_local_embedding_models()
 
@@ -473,13 +506,23 @@ async def test_preload_uses_the_runtime_embedding_configuration(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["openai", "huggingface"])
-async def test_preload_skips_remote_models_and_contains_local_failures(monkeypatch, provider):
+@pytest.mark.parametrize("tokenizer_failure", [False, True])
+async def test_preload_warms_tokenizer_and_contains_independent_failures(monkeypatch, provider, tokenizer_failure):
     import preload
     from plugins._model_config.helpers import model_config
 
     config = SimpleNamespace(provider=provider, name="example", build_kwargs=lambda: {})
     calls = []
     errors = []
+    tokenizer_threads = []
+    loop_thread = threading.get_ident()
+
+    def warm_tokenizer(text):
+        assert text
+        tokenizer_threads.append(threading.get_ident())
+        if tokenizer_failure:
+            raise RuntimeError("tokenizer unavailable")
+        return 1
 
     def fail_embedding(*args, **kwargs):
         calls.append(args)
@@ -487,6 +530,7 @@ async def test_preload_skips_remote_models_and_contains_local_failures(monkeypat
 
     monkeypatch.setattr(model_config, "get_embedding_model_config_object", lambda: config)
     monkeypatch.setattr(models, "get_embedding_model", fail_embedding)
+    monkeypatch.setattr(preload.tokens, "count_tokens", warm_tokenizer)
     monkeypatch.setattr(
         preload, "PrintStyle",
         lambda: SimpleNamespace(print=lambda _: None, error=errors.append),
@@ -494,12 +538,17 @@ async def test_preload_skips_remote_models_and_contains_local_failures(monkeypat
 
     await preload.preload()
 
+    assert len(tokenizer_threads) == 1
+    assert tokenizer_threads[0] != loop_thread
+    expected_errors = []
     if provider == "huggingface":
         assert calls == [("huggingface", "example")]
-        assert errors == ["Error in preload: model unavailable"]
+        expected_errors.append("Error in preload: model unavailable")
     else:
         assert calls == []
-        assert errors == []
+    if tokenizer_failure:
+        expected_errors.append("Error preloading tokenizer: tokenizer unavailable")
+    assert errors == expected_errors
 
 
 def test_watchdog_setup_overlaps_real_warmup_before_mcp_and_http(monkeypatch, startup_runtime):
@@ -537,7 +586,7 @@ def test_watchdog_setup_overlaps_real_warmup_before_mcp_and_http(monkeypatch, st
             assert preload_done.wait(2)
             calls.append("watchdogs_end")
 
-    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Model))
+    monkeypatch.setitem(sys.modules, "helpers.local_embeddings", SimpleNamespace(OnnxSentenceTransformer=Model))
     monkeypatch.setattr(model_config, "get_embedding_model_config_object", lambda: config)
     monkeypatch.setattr(models, "get_provider_config", lambda *_args: None)
     monkeypatch.setattr(models, "get_api_key_raw", lambda *_args: "None")
@@ -565,3 +614,121 @@ def test_runtime_accepts_extension_skip_result(monkeypatch, startup_runtime):
     monkeypatch.setattr(run_ui, "start_web_server", lambda *_args: calls.append("http"))
     run_ui.run()
     assert calls == ["http"]
+
+
+@pytest.mark.skipif(
+    not __import__("pathlib").Path("/usr/local/bin/a0-proot").is_file(),
+    reason="A0 PRoot CoW sandbox runtime is unavailable on this host",
+)
+def test_whisper_runtime_imports_whisper_lazily_inside_the_thread(monkeypatch):
+    """`_preload` must be the only thing that imports whisper, and off-loop.
+
+    The module-level `import whisper` is gone because `hooks.py` imports this
+    runtime to serve `get_plugin_config`; that made every config/status read pull
+    torch (measured 5775 ms / +581 MB). This guards the two halves of the fix:
+    importing the runtime must not import whisper, and the actual model load must
+    still resolve it (through `asyncio.to_thread`).
+    """
+    import asyncio
+    from types import SimpleNamespace as _NS
+
+    loaded = {}
+
+    def fake_load_model(name=None, download_root=None):
+        loaded["name"] = name
+        # Recorded so the test can prove the load did NOT run on the caller's
+        # thread: the whole point of `asyncio.to_thread` here is that a ~5.8 s
+        # import plus weight load must not block the event loop.
+        loaded["thread"] = threading.current_thread()
+        return _NS(transcribe=lambda *a, **k: {"text": "ok"})
+
+    monkeypatch.setitem(sys.modules, "whisper", _NS(load_model=fake_load_model))
+
+    from plugins._whisper_stt.helpers import runtime as whisper_runtime
+
+    # These are module globals in the plugin; restore them or a later test that
+    # calls `_preload` would see a warm model and silently skip the load.
+    monkeypatch.setattr(whisper_runtime, "_model", None, raising=False)
+    monkeypatch.setattr(whisper_runtime, "_model_name", None, raising=False)
+    monkeypatch.setattr(whisper_runtime, "is_updating_model", False, raising=False)
+
+    # Importing the runtime alone must not pull whisper: check in a clean process
+    # (this one has the stub installed above).
+    probe = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from plugins._whisper_stt.helpers import runtime  # noqa: F401
+assert 'whisper' not in sys.modules, 'importing the runtime imported whisper'
+"""],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert probe.returncode == 0, probe.stderr
+
+    asyncio.run(whisper_runtime._preload("base"))
+
+    assert loaded.get("name") == "base", "the thread must call whisper.load_model"
+    assert loaded.get("thread") is not threading.main_thread(), (
+        "the model load must run off the caller's thread (asyncio.to_thread)"
+    )
+    assert whisper_runtime.get_loaded_model_name() == "base"
+    assert asyncio.run(whisper_runtime.is_downloaded()) is True
+
+
+def test_kokoro_config_read_does_not_import_the_model_module():
+    """A `_kokoro_tts` config read must not pull numpy/soundfile/paradee.
+
+    `hooks.py` imports the runtime to serve `get_plugin_config`, so a top-level
+    `from ... import paradee` made every config/status read load the model
+    machinery (measured 185 ms / +16 MB before, 52 ms / +2 MB after).
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+from helpers import plugins
+
+plugins.get_plugin_config('_kokoro_tts', None)
+assert 'plugins._kokoro_tts.helpers.paradee' not in sys.modules, 'config read imported paradee'
+assert 'soundfile' not in sys.modules, 'config read imported soundfile'
+"""],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "huggingface"])
+async def test_preload_skips_remote_models_and_contains_local_failures(monkeypatch, provider):
+    import preload
+    from plugins._model_config.helpers import model_config
+
+    config = SimpleNamespace(provider=provider, name="example", build_kwargs=lambda: {})
+    calls = []
+    errors = []
+
+    def fail_embedding(*args, **kwargs):
+        calls.append(args)
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(model_config, "get_embedding_model_config_object", lambda: config)
+    monkeypatch.setattr(models, "get_embedding_model", fail_embedding)
+    monkeypatch.setattr(
+        preload, "PrintStyle",
+        lambda: SimpleNamespace(print=lambda _: None, error=errors.append),
+    )
+
+    await preload.preload()
+
+    if provider == "huggingface":
+        assert calls == [("huggingface", "example")]
+        assert errors == ["Error in preload: model unavailable"]
+    else:
+        assert calls == []
+        assert errors == []

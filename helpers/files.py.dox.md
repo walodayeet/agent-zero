@@ -55,7 +55,9 @@
 - `read_prompt_file` reuses the raw file body from `_PROMPT_TEXT_CACHE` keyed by (path, mtime_ns, size, encoding); conditions, placeholders and includes are still evaluated per call, so rendered output never comes from cache.
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
-- `fix_dev_path` remaps `/a0/...` display paths onto the local base dir, but a path already inside the checkout (a dev instance nested under `/a0`) is used as-is.
+- `fix_dev_path` remaps `/a0` and `/a0/...` display paths onto the local base dir, but a path already inside the checkout (a dev instance nested under `/a0`) is used as-is. Apply this only at local filesystem boundaries; provider paths retain their own roots.
+- `is_in_dir` is a containment check, not a string prefix test: the lexical `commonpath` result is kept, then `_resolves_outside` realpaths both sides as a VETO only. A symlink planted inside a served directory pointing out is rejected, including a link whose target does not exist yet; a nonexistent logical `/a0/...` path keeps its prefix. Any unexpected resolution error fails CLOSED.
+- `normalize_a0_path` also maps a path resolved through a `usr` junction/symlink back to `/a0/usr/...` via `_real_usr_dir` (cached realpath), because such a path no longer sits under the base dir.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion, subprocess/runtime control, plugin state, settings/state persistence, secret handling.
 - Imported dependency areas include: `abc`, `base64`, `fnmatch`, `glob`, `helpers`, `helpers.strings`, `json`, `mimetypes`, `os`, `re`, `shutil`, `simpleeval`, `tempfile`, `typing`, `zipfile`.
 

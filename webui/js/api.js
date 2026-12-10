@@ -14,13 +14,14 @@ function _apiErrorMessage(rawBody, status, statusText) {
   const looksHtml = /^<!doctype|^<html|<\s*body[\s>]|<title>/i.test(text.slice(0, 400));
   if (!text || looksHtml) {
     const label = statusText || (status ? `HTTP ${status}` : "Request failed");
-    // 502/503/504 come from an intermediary, not from Agent Zero itself.
     const upstream = status === 502 || status === 503 || status === 504;
     return upstream
-      ? `${label}: the server is unreachable right now (an upstream proxy returned ${status}). It will retry automatically.`
+      // Deliberately no "will retry automatically": this helper is also used by
+      // mutating POSTs (send message, chat create), where a blind retry could
+      // duplicate a turn. Say what the user can do instead of promising it.
+      ? `${label}: the server is unreachable right now (an upstream proxy returned ${status}). Retry in a moment, or reload the page.`
       : `${label}: the server returned an empty or unreadable response.`;
   }
-  // Keep JSON/text bodies, but never more than a toast can show.
   const single = text.replace(/\s+/g, " ");
   return single.length > 300 ? `${single.slice(0, 300)}…` : single;
 }
@@ -30,9 +31,10 @@ function _apiErrorMessage(rawBody, status, statusText) {
  * Data is automatically serialized
  * @param {string} endpoint - The API endpoint to call
  * @param {any} data - The data to send to the API
+ * @param {(response: Response) => void} [onResponse] Called when successful response headers arrive.
  * @returns {Promise<any>} The JSON response from the API
  */
-export async function callJsonApi(endpoint, data) {
+export async function callJsonApi(endpoint, data, onResponse) {
   const apiUrl = _normalizeApiUrl(endpoint);
 
   /** @type {{ endpoint: string, data: any, response: Response | null, result: any, error: Error | null }} */
@@ -75,6 +77,7 @@ export async function callJsonApi(endpoint, data) {
     return ctx.result;
   }
 
+  onResponse?.(response);
   ctx.result = await response.json();
 
   if (await _shouldCallApiExtensions(apiUrl)) {

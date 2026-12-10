@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import re
 import time
 from typing import Any
 
-from helpers import files, plugins, subagents
+from helpers import files, plugins, skill_tools, subagents
 from helpers.errors import RepairableException
 from helpers.tool_actions import (
     BUNDLED_ACTIONS, MEMORY_ACTIONS, MEMORY_TOOL_ID, ToolActions,
@@ -36,6 +37,7 @@ class ToolPolicyDecision:
     source: str
     mode: str
     reason: str = ""
+    skill_definition: tuple[str, dict] | None = None
 
 
 def normalize_policy(config: Any) -> dict[str, Any]:
@@ -128,6 +130,8 @@ def get_policy(agent: Any) -> dict[str, Any]:
 
 
 def get_tool_catalog(agent: Any) -> list[dict[str, Any]]:
+    from helpers import skills
+
     tool_paths = _local_tool_paths(agent)
     descriptions = _tool_descriptions(agent, set(tool_paths))
     catalog: list[dict[str, Any]] = []
@@ -140,6 +144,8 @@ def get_tool_catalog(agent: Any) -> list[dict[str, Any]]:
         if tool_id in seen:
             continue
         seen.add(tool_id)
+        if _plugin_tool_access(tool_id) is not None:
+            continue
         actions = _actions_for_path(tool_id, tool_path)
         if actions:
             action_ids.update(action_policy_id(tool_id, action) for action in actions.actions)
@@ -154,6 +160,25 @@ def get_tool_catalog(agent: Any) -> list[dict[str, Any]]:
                 **({"actions": list(actions.actions)} if actions else {}),
             }
         )
+
+    for name, binding in skill_tools.registered(agent).items():
+        if name in tool_paths or name in NON_CONFIGURABLE_TOOLS:
+            continue
+        tool_id = binding.policy_id(name)
+        seen.add(tool_id)
+        if _plugin_tool_access(tool_id) is not None:
+            continue
+        skill = skills.find_skill(binding.skill_name, agent=agent, include_hidden=True)
+        actions = BUNDLED_ACTIONS.get(tool_id)
+        if actions:
+            action_ids.update(action_policy_id(tool_id, action) for action in actions.actions)
+        catalog.append({
+            "id": tool_id, "name": name, "label": name.replace("_", " ").title(),
+            "origin": f"Plugin · {binding.plugin}",
+            "description": skill.description if skill else "",
+            "available": True,
+            **({"actions": list(actions.actions)} if actions else {}),
+        })
 
     try:
         from helpers.mcp_handler import MCPConfig
@@ -226,6 +251,15 @@ def canonical_mcp_id(tool_name: str) -> str:
     return f"mcp:{server}:{name}" if separator and server and name else ""
 
 
+def _plugin_tool_access(tool_id: str, agent: Any = None) -> bool | None:
+    parts = tool_id.split(":", 2)
+    if len(parts) == 3 and parts[0] == "plugin":
+        return plugins.call_plugin_hook(
+            parts[1], "tool_access", tool_name=parts[2], agent=agent
+        )
+    return None
+
+
 def _canonical_tool_id(agent: Any, tool_name: str) -> str:
     return _tool_identity(agent, tool_name)[0]
 
@@ -284,7 +318,10 @@ def _cached_identity(agent: Any, tool_name: str) -> tuple[str, str] | None:
 def _tool_identity(agent: Any, tool_name: str) -> tuple[str, str]:
     cached = _cached_identity(agent, tool_name)
     if cached is not None:
-        return cached
+        # A tool-directory override can be deleted without changing the
+        # directory list; a stale path must never outlive the file.
+        if not cached[1] or files.exists(cached[1]):
+            return cached
 
     if mcp_id := canonical_mcp_id(tool_name):
         try:
@@ -344,9 +381,17 @@ def _actions_for_path(tool_id: str, path: str) -> ToolActions | None:
     return None
 
 
-def get_tool_actions(agent: Any, tool_name: str) -> ToolActions | None:
+def _tool_action_identity(agent: Any, tool_name: str) -> tuple[str, ToolActions | None]:
     tool_id, path = _tool_identity(agent, tool_name)
-    return _actions_for_path(tool_id, path)
+    if not path and not tool_id.startswith("mcp:"):
+        if binding := skill_tools.registered(agent).get(tool_name):
+            tool_id = binding.policy_id(tool_name)
+            return tool_id, BUNDLED_ACTIONS.get(tool_id)
+    return tool_id, _actions_for_path(tool_id, path)
+
+
+def get_tool_actions(agent: Any, tool_name: str) -> ToolActions | None:
+    return _tool_action_identity(agent, tool_name)[1]
 
 
 def _decision_memo(agent: Any) -> dict | None:
@@ -381,18 +426,24 @@ def resolve_tool(
     tool_name: str,
     *,
     canonical_id: str = "",
+    tool_path: str = "",
     action: str | None = None,
     tool_args: dict[str, Any] | None = None,
+    skill_tool: skill_tools.SkillTool | None = None,
     _policy: dict[str, Any] | None = None,
 ) -> ToolPolicyDecision:
+    if skill_tool:
+        canonical_id = skill_tool.policy_id(_tool_name_from_id(tool_name))
     memo = _decision_memo(agent)
     if memo is None or tool_args is not None:
         return _resolve_tool_uncached(
             agent,
             tool_name,
             canonical_id=canonical_id,
+            tool_path=tool_path,
             action=action,
             tool_args=tool_args,
+            skill_tool=skill_tool,
             _policy=_policy,
         )
     if _policy is not None:
@@ -406,7 +457,7 @@ def resolve_tool(
             memo["agent_policy"] = policy
     policies = memo["policies"]
     policies.setdefault(id(policy), policy)  # keep the object alive so ids stay unique
-    key = (tool_name, canonical_id, action, id(policy))
+    key = (tool_name, canonical_id, tool_path, action, id(policy))
     cached = memo["entries"].get(key)
     if cached is not None:
         return cached
@@ -414,8 +465,10 @@ def resolve_tool(
         agent,
         tool_name,
         canonical_id=canonical_id,
+        tool_path=tool_path,
         action=action,
         tool_args=None,
+        skill_tool=skill_tool,
         _policy=policy,
     )
     memo["entries"][key] = decision
@@ -427,38 +480,70 @@ def _resolve_tool_uncached(
     tool_name: str,
     *,
     canonical_id: str = "",
+    tool_path: str = "",
     action: str | None = None,
     tool_args: dict[str, Any] | None = None,
+    skill_tool: skill_tools.SkillTool | None = None,
     _policy: dict[str, Any] | None = None,
 ) -> ToolPolicyDecision:
     if canonical_id:
         tool_id = canonical_id
         spec = BUNDLED_ACTIONS.get(tool_id)
     else:
-        tool_id, path = _tool_identity(agent, tool_name)
-        spec = _actions_for_path(tool_id, path)
+        if tool_path:
+            tool_id, _ = _canonical_from_path(tool_path, tool_name)
+        else:
+            tool_id, tool_path = _tool_identity(agent, tool_name)
+        spec = _actions_for_path(tool_id, tool_path)
     requested = str(tool_name or "").strip()
     name = _tool_name_from_id(tool_id) if requested == tool_id else requested
     if name in NON_CONFIGURABLE_TOOLS:
         source = "framework-required" if name == "response" else "runtime-config"
         return ToolPolicyDecision(True, tool_id, source, "invariant")
+    definition = None
+    explicit_skill_tool = skill_tool is not None
+    explicit_surface = bool(canonical_id or tool_path)
+    if skill_tool or not (tool_path or tool_id.startswith("mcp:")):
+        binding = skill_tools.registered(agent).get(name)
+        if skill_tool is None and binding and (not canonical_id or canonical_id == binding.policy_id(name)):
+            skill_tool = binding
+        if skill_tool:
+            definition = binding.definition(agent, name) if binding == skill_tool else None
+            if not definition and (explicit_skill_tool or not explicit_surface):
+                # A caller naming the skill surface, or a name with no concrete
+                # tool file, refuses when the declaration is not loaded.
+                return ToolPolicyDecision(False, skill_tool.policy_id(name), "skill", "managed")
+            if definition:
+                tool_id = skill_tool.policy_id(name)
+                spec = BUNDLED_ACTIONS.get(tool_id)
+    # Plugin tool-access hooks are action-less (they answer for the whole tool).
+    # An action-scoped question must be answered per action by policy, or a
+    # single blocked action would hide every action from callers that ask
+    # about a specific one (the browser prompt-context guard).
+    if action is None and (allowed := _plugin_tool_access(tool_id, agent)) is not None:
+        return ToolPolicyDecision(allowed, tool_id, "plugin", "managed", skill_definition=definition if allowed else None)
 
     policy = _policy if _policy is not None else get_policy(agent)
     if policy["mode"] != "custom":
-        return ToolPolicyDecision(True, tool_id, "inherited", "inherit")
+        return ToolPolicyDecision(True, tool_id, "inherited", "inherit", skill_definition=definition)
 
-    if tool_id == "plugin:_a0_connector:input_remote":
+    if tool_id in {"plugin:_a0_connector:input_remote", "plugin:_code_execution:input"}:
+        local_input = tool_id == "plugin:_code_execution:input"
+        execution_name = "code_execution_tool" if local_input else "code_execution_remote"
+        execution_id = "plugin:_code_execution:code_execution_tool" if local_input else "plugin:_a0_connector:code_execution_remote"
         execution = resolve_tool(
-            agent, "code_execution_remote",
-            canonical_id="plugin:_a0_connector:code_execution_remote",
+            agent, execution_name,
+            canonical_id=execution_id,
             action="terminal", _policy=policy,
         )
         if not execution.allowed:
             return ToolPolicyDecision(
-                False, tool_id, execution.source, execution.mode, "requires code_execution_remote:terminal"
+                False, tool_id, execution.source, execution.mode, f"requires {execution_name}:terminal"
             )
 
     policy_ids = {tool_id, *LEGACY_TOOL_IDS.get(tool_id, ())}
+    if skill_tool:
+        policy_ids.update(set(skill_tool.legacy_denials).intersection(policy["blocked"]))
     if tool_id == "plugin:_behavior_adjustment:behaviour_adjustment":
         policy_ids.update(LEGACY_TOOL_IDS["plugin:_behavior_adjustment:behavior_adjustment"])
         policy_ids.add("plugin:_behavior_adjustment:behavior_adjustment")
@@ -471,13 +556,16 @@ def _resolve_tool_uncached(
             _resolve_policy_ids(policy, tool_id, policy_ids | {action_policy_id(tool_id, value)})
             for value in actions
         ]
-        if discovery:
-            return next((decision for decision in decisions if decision.allowed), decisions[0])
-        return next((decision for decision in decisions if not decision.allowed), decisions[0])
-    if tool_id in {action_policy_id(MEMORY_TOOL_ID, value) for value in MEMORY_ACTIONS}:
-        policy_ids.add(MEMORY_TOOL_ID)
-
-    return _resolve_policy_ids(policy, tool_id, policy_ids)
+        decision = next((decision for decision in decisions if decision.allowed == discovery), decisions[0])
+    else:
+        if tool_id in {action_policy_id(MEMORY_TOOL_ID, value) for value in MEMORY_ACTIONS}:
+            policy_ids.add(MEMORY_TOOL_ID)
+        if action:
+            # Skill-backed tools have no bundled action spec; an action-scoped
+            # question still names its own durable permission id.
+            policy_ids.add(action_policy_id(tool_id, str(action).strip().lower().replace("-", "_")))
+        decision = _resolve_policy_ids(policy, tool_id, policy_ids)
+    return replace(decision, skill_definition=definition) if definition and decision.allowed else decision
 
 
 def _resolve_policy_ids(policy: dict[str, Any], tool_id: str, policy_ids: set[str]) -> ToolPolicyDecision:
@@ -505,16 +593,32 @@ def ensure_tool_allowed(
     tool_name: str,
     *,
     canonical_id: str = "",
+    tool_path: str = "",
     action: str | None = None,
     tool_args: dict[str, Any] | None = None,
+    skill_tool: skill_tools.SkillTool | None = None,
 ) -> ToolPolicyDecision:
-    decision = resolve_tool(agent, tool_name, canonical_id=canonical_id, action=action, tool_args=tool_args)
+    decision = resolve_tool(
+        agent, tool_name, canonical_id=canonical_id, tool_path=tool_path,
+        action=action, tool_args=tool_args, skill_tool=skill_tool,
+    )
     if decision.allowed:
         return decision
     profile = str(getattr(getattr(agent, "config", None), "profile", "") or "default")
     raise RepairableException(
         f'Tool "{tool_name}" is blocked for agent profile "{profile}".'
     )
+
+
+def ensure_retired_host_tool_allowed(agent: Any, name: str, *, action=None, tool_args=None) -> None:
+    """Preserve explicit denials from profiles created before destinations were unified."""
+    policy = get_policy(agent)
+    decision = resolve_tool(
+        agent, name, canonical_id=f"plugin:_a0_connector:{name}",
+        action=action, tool_args=tool_args, _policy={**policy, "default": "allow"},
+    )
+    if not decision.allowed:
+        raise RepairableException(f'The profile blocks {name} on the connected host.')
 
 
 def allowed_memory_actions(
@@ -526,8 +630,7 @@ def allowed_memory_actions(
 def allowed_tool_actions(
     agent: Any, tool_name: str, *, _policy: dict[str, Any] | None = None,
 ) -> list[str] | None:
-    tool_id, path = _tool_identity(agent, tool_name)
-    spec = _actions_for_path(tool_id, path)
+    tool_id, spec = _tool_action_identity(agent, tool_name)
     if not spec:
         return None
     policy = _policy if _policy is not None else get_policy(agent)
@@ -544,14 +647,69 @@ def filter_tool_prompt(agent: Any, prompt_file: str, prompt: str) -> str:
     return filter_tool_prompts(agent, [(prompt_file, prompt)])[0]
 
 
+# `filter_tool_prompts` runs once per prompt build over ~71 static tool docs and
+# costs 19-36 ms. Its output is a pure function of the resolved policy and the
+# doc texts, so it was being recomputed identically on every turn.
+_FILTER_CACHE: dict[tuple, tuple[str, ...]] = {}
+_FILTER_CACHE_LIMIT = 16
+
+
+def _filter_cache_key(agent: Any, policy: dict[str, Any], prompts: list[tuple[str, str]]):
+    """Identity of one filter result.
+
+    Scoped to the agent (context id + number) so two agents in one process never
+    share a filter, and digested over the policy and every doc text so a policy
+    edit or a changed doc is a miss.
+    """
+    context = getattr(agent, "context", None)
+    scope = (
+        str(getattr(context, "id", "") or ""),
+        int(getattr(agent, "number", 0) or 0),
+        str(getattr(getattr(agent, "config", None), "profile", "") or ""),
+        str((getattr(context, "data", None) or {}).get("project", "") if context is not None else ""),
+    )
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(repr(sorted(policy.items())).encode())
+    for prompt_file, prompt in prompts:
+        digest.update(prompt_file.encode())
+        digest.update(b"\x00")
+        digest.update(prompt.encode())
+        digest.update(b"\x00")
+    return (scope, digest.hexdigest())
+
+
 def filter_tool_prompts(
     agent: Any, prompts: list[tuple[str, str]],
     *, _policy: dict[str, Any] | None = None,
+    action_enums: dict[str, list[str]] | None = None,
 ) -> list[str]:
     policy = _policy if _policy is not None else get_policy(agent)
     if policy["mode"] != "custom":
         return [prompt for _prompt_file, prompt in prompts]
 
+    # A cache hit only returns the prompt list; it cannot replay the
+    # `action_enums` side effect, so that caller always recomputes.
+    if action_enums is None:
+        # A caller may mutate the returned list, so hand back a fresh one.
+        cache_key = _filter_cache_key(agent, policy, prompts)
+        cached = _FILTER_CACHE.get(cache_key)
+        if cached is not None:
+            return list(cached)
+    result = _filter_tool_prompts_uncached(
+        agent, prompts, policy, action_enums=action_enums
+    )
+    if action_enums is not None:
+        return result
+    if len(_FILTER_CACHE) >= _FILTER_CACHE_LIMIT:
+        _FILTER_CACHE.clear()
+    _FILTER_CACHE[cache_key] = tuple(result)
+    return result
+
+
+def _filter_tool_prompts_uncached(
+    agent: Any, prompts: list[tuple[str, str]], policy: dict[str, Any],
+    *, action_enums: dict[str, list[str]] | None = None,
+) -> list[str]:
     known_names = _policy_tool_names(agent, policy)
     names_by_prompt = {
         prompt_file: _prompt_tool_names(prompt_file, prompt, known_names)
@@ -559,8 +717,7 @@ def filter_tool_prompts(
     }
     prompt_names = {name for names in names_by_prompt.values() for name in names}
     allowed_names = {
-        name
-        for name in known_names | prompt_names
+        name for name in known_names | prompt_names
         if resolve_tool(agent, name, _policy=policy).allowed
     }
     filtered = [
@@ -573,6 +730,8 @@ def filter_tool_prompts(
     for name in sorted(prompt_names & allowed_names):
         spec = get_tool_actions(agent, name)
         actions = allowed_tool_actions(agent, name, _policy=policy) if spec else None
+        if action_enums is not None and actions is not None:
+            action_enums[name] = actions
         if spec and actions is not None and len(actions) < len(spec.actions):
             for index, (prompt_file, _prompt) in enumerate(prompts):
                 if filtered[index] and name in names_by_prompt.get(prompt_file, ()):
@@ -608,6 +767,13 @@ def _filter_tool_prompt(
         )
         for name in sorted(blocked_names, key=len, reverse=True)
     ]
+    # Nothing to strip when no blocked name appears anywhere: both passes below
+    # are pure functions of the text, and every one of them is a `pattern.search`,
+    # so the whole output would equal the input. Measured on this install: 71
+    # docs, 1 blocked name, 25.4 ms of per-line scanning where this returns
+    # immediately for every doc that mentions no blocked tool at all.
+    if not any(pattern.search(prompt) for pattern in patterns):
+        return prompt
     prompt = re.sub(
         r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*json\b[^\r\n]*\r?\n"
         r".*?^[ \t]*(?P=fence)[ \t]*(?:\r?\n|$)",

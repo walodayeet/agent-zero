@@ -1,10 +1,11 @@
 import os
+import tempfile
 from pathlib import Path, PurePosixPath
 import shutil
 import base64
 import io
 import stat
-from helpers.file_transfers import write_stream_atomic, FileLimitExceeded
+from helpers.file_transfers import write_stream_atomic, FileLimitExceeded, rename_no_replace
 from typing import Dict, List, Tuple, Any
 from helpers.security import safe_filename
 from datetime import datetime
@@ -42,6 +43,17 @@ def _configured_workdir_root(base_dir: Path) -> Path | None:
     if resolved == base or resolved.is_relative_to(base):
         return None
     return resolved
+
+
+def copy_regular(source, destination):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(source, flags)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Only regular files, directories and symbolic links can be copied.")
+        with open(destination, "xb") as output:
+            shutil.copyfileobj(stream, output)
+    shutil.copystat(source, destination, follow_symlinks=False)
 
 
 class FileBrowser:
@@ -222,6 +234,71 @@ class FileBrowser:
             PrintStyle.error(f"Error in save_files: {e}")
             return successful, failed
 
+    def upload_tree(self, uploads, directory, names, folders):
+        """Stage a device drop privately, then publish complete top-level items."""
+        from helpers.file_transfers import copy_stream
+        from helpers import file_connections
+
+        if file_connections.is_remote(directory):
+            raise ValueError("This connection supports individual file uploads.")
+        if not isinstance(names, list) or not isinstance(folders, list) or len(names) != len(uploads):
+            raise ValueError("Invalid upload manifest")
+        if not names and not folders:
+            raise ValueError("No items to upload")
+        target = (self.base_dir / self._map(directory)).resolve()
+        if not target.is_dir() or not self._inside_roots(target):
+            raise ValueError("Choose a valid destination directory")
+
+        original_prefixes = {}
+
+        def validate(relative):
+            if not isinstance(relative, str):
+                raise ValueError("Invalid upload path")
+            parts = relative.split("/")
+            if any(not part or part in (".", "..") or "\\" in part or "\x00" in part for part in parts):
+                raise ValueError("Invalid upload path")
+            clean = [safe_filename(part) for part in parts]
+            if any(not part for part in clean):
+                raise ValueError("Invalid upload name")
+            for depth in range(1, len(parts) + 1):
+                prefix = tuple(clean[:depth])
+                original = tuple(parts[:depth])
+                if original_prefixes.setdefault(prefix, original) != original:
+                    raise ValueError("Duplicate upload name after cleaning")
+            return Path(*clean)
+
+        file_paths = [validate(name) for name in names]
+        folder_paths = [validate(name) for name in folders]
+        if len(set(file_paths + folder_paths)) != len(file_paths) + len(folder_paths):
+            raise ValueError("Duplicate upload name")
+        published, failed = [], []
+        with tempfile.TemporaryDirectory(prefix=".a0-upload-", dir=target) as tmp:
+            stage = Path(tmp)
+            for path in folder_paths:
+                (stage / path).mkdir(parents=True, exist_ok=True)
+            for upload, path in zip(uploads, file_paths):
+                destination = stage / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with destination.open("xb") as output:
+                    copy_stream(upload.stream, output, self.max_file_bytes())
+            for item in sorted(stage.iterdir()):
+                suffix = "" if item.is_dir() else item.suffix
+                stem = item.name.removesuffix(suffix)
+                name = item.name
+                counter = 1
+                while True:
+                    try:
+                        rename_no_replace(item, target / name)
+                        published.append(name)
+                        break
+                    except FileExistsError:
+                        name = f"{stem} ({counter}){suffix}"
+                        counter += 1
+                    except OSError as error:
+                        failed.append({"name": item.name, "error": str(error)})
+                        break
+        return published, failed
+
     def _entry_path(self, file_path: str) -> Path:
         if not file_path or not str(file_path).strip():
             raise ValueError("File path is required")
@@ -279,13 +356,16 @@ class FileBrowser:
             if new_path.exists() or new_path.is_symlink():
                 raise FileExistsError("Target already exists")
 
-            os.rename(full_path, new_path)
+            rename_no_replace(full_path, new_path)
             return True
         except Exception as e:
             PrintStyle.error(f"Error renaming {file_path}: {e}")
             raise
 
     def move_items(self, file_paths: List[str], destination_path: str) -> List[str]:
+        return self.transfer_items(file_paths, destination_path, copy=False)
+
+    def transfer_items(self, file_paths: List[str], destination_path: str, *, copy: bool) -> List[str]:
         if not file_paths:
             raise ValueError("No items selected")
 
@@ -298,10 +378,7 @@ class FileBrowser:
         moves: List[Tuple[Path, Path]] = []
         targets: set[Path] = set()
         for file_path in dict.fromkeys(file_paths):
-            requested = self.base_dir / self._map(file_path)
-            source = requested.parent.resolve() / requested.name
-            if not self._inside_roots(source) or source in self._roots():
-                raise ValueError("Invalid source path")
+            source = self._entry_path(file_path)
             if not source.exists() and not source.is_symlink():
                 raise FileNotFoundError(f"Item not found: {source.name}")
             if source == destination:
@@ -314,6 +391,14 @@ class FileBrowser:
                 raise ValueError("A folder cannot be moved into itself")
 
             target = destination / source.name
+            if copy and target == source:
+                suffix = "" if source.is_dir() and not source.is_symlink() else source.suffix
+                stem = source.name.removesuffix(suffix)
+                number = 1
+                while target in targets or os.path.lexists(target):
+                    label = "copy" if number == 1 else f"copy {number}"
+                    target = destination / f"{stem} ({label}){suffix}"
+                    number += 1
             if target == source:
                 raise ValueError(f"{source.name} is already in this folder")
             if target.exists() or target.is_symlink():
@@ -325,15 +410,33 @@ class FileBrowser:
             targets.add(target)
             moves.append((source, target))
 
+        if copy:
+            # Stage the whole selection before publishing any item. Symlinks stay links.
+            with tempfile.TemporaryDirectory(prefix=".a0-copy-", dir=destination) as tmp:
+                staged = Path(tmp)
+                for index, (source, _) in enumerate(moves):
+                    path = staged / str(index)
+                    if source.is_symlink():
+                        path.symlink_to(os.readlink(source))
+                    elif source.is_dir():
+                        shutil.copytree(source, path, symlinks=True, copy_function=copy_regular)
+                    else:
+                        copy_regular(source, path)
+                moves = [(staged / str(index), target) for index, (_, target) in enumerate(moves)]
+                return self._publish_transfers(moves)
+        return self._publish_transfers(moves)
+
+    @staticmethod
+    def _publish_transfers(moves: List[Tuple[Path, Path]]) -> List[str]:
         moved: List[Tuple[Path, Path]] = []
         try:
             for source, target in moves:
-                os.rename(source, target)
+                rename_no_replace(source, target)
                 moved.append((source, target))
         except Exception:
             for source, target in reversed(moved):
                 try:
-                    os.rename(target, source)
+                    rename_no_replace(target, source)
                 except Exception as rollback_error:
                     PrintStyle.error(f"Error restoring {source}: {rollback_error}")
             raise

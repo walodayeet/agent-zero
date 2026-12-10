@@ -65,6 +65,31 @@ class BackupService:
 {agent_root}/usr/**
 !{agent_root}/usr/.time_travel/**
 !{agent_root}/usr/plugins/_orchestrator/data/**
+!{agent_root}/usr/tmp/secrets/**
+# The real secret stores. `usr/secrets.env` holds project credentials (e.g. a
+# VPS user/IP/password) and each project keeps its own `.a0proj/secrets.env`.
+# Backups are copied and shared, so they must not carry them. `usr/.env` is
+# deliberately NOT excluded: it carries the login/allow-list a restore needs.
+!{agent_root}/usr/secrets.env
+!{agent_root}/usr/**/.a0proj/secrets.env
+# The API key's only entropy. Shipping it inside a backup lets anyone holding
+# the archive authenticate.
+!{agent_root}/usr/.a0_api_key_secret
+# Other live credentials that live under usr/**. Verified against the real
+# matcher: the SSH private key and the Vault token were both being archived.
+!{agent_root}/usr/**/id_rsa
+!{agent_root}/usr/**/id_ed25519
+!{agent_root}/usr/**/id_ecdsa
+!{agent_root}/usr/plugins/a0_vault/data/**
+# Nested env files hold live credentials (a project env, an imported MCP env).
+# Scoped to the directories that actually hold them, NOT `usr/**/.env` -- that
+# glob also matches the top-level `usr/.env`, which must stay portable: it carries
+# the login and ALLOWED_ORIGINS a restore needs on a new host.
+# `*.env` as well as `.env`: `hermes-jev.env` names two live API keys.
+!{agent_root}/usr/projects/**/.env
+!{agent_root}/usr/projects/**/*.env
+!{agent_root}/usr/workdir/**/.env
+!{agent_root}/usr/workdir/**/*.env
 """
 
     def _get_agent_zero_version(self) -> str:
@@ -282,7 +307,10 @@ class BackupService:
                 if not os.path.exists(base_real_path):
                     continue
 
+                usr_only = include_patterns == [os.path.join(base_pattern_path, "usr", "**")]
                 for root, dirs, files_list in os.walk(base_real_path):
+                    if usr_only and root == base_real_path:
+                        dirs[:] = [name for name in dirs if name == "usr"]
                     # Filter hidden directories if not included, BUT allow explicit ones
                     if not include_hidden:
                         dirs_to_keep = []
@@ -370,7 +398,7 @@ class BackupService:
         zip_path = os.path.join(temp_dir, f"{backup_name}.zip")
 
         try:
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, strict_timestamps=False) as zipf:
                 # Add comprehensive metadata
                 metadata = {
                     # Basic backup information

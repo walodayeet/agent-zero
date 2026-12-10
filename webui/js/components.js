@@ -12,6 +12,8 @@ const componentDocCache = {};
 const importLocks = new Map();
 // One in-flight fetch per component URL so sibling rows share a single request.
 const inFlightComponents = new Map();
+// Last component path imported into each target element (reload bookkeeping).
+const loadedComponents = new WeakMap();
 
 export async function importComponent(path, targetElement) {
   // Create a unique key for this import based on the target element
@@ -206,6 +208,9 @@ export async function importComponent(path, targetElement) {
     // // Load any nested components
     // await loadComponents([targetElement]);
 
+    // Automatic discovery must not reload retained components when their parent moves.
+    loadedComponents.set(targetElement, path);
+
     // Return parsed document
     return doc;
   } catch (error) {
@@ -237,7 +242,7 @@ export async function loadComponents(roots = [document.documentElement]) {
           console.error("x-component missing path attribute:", component);
           return;
         }
-        await importComponent(path, component);
+        if (loadedComponents.get(component) !== path) await importComponent(path, component);
       })
     );
   } catch (error) {
@@ -285,7 +290,8 @@ const observer = new MutationObserver((mutations) => {
         // ELEMENT_NODE
         // Check if this node or its descendants contain x-component(s)
         if (node.matches?.("x-component")) {
-          importComponent(node.getAttribute("path"), node);
+          const path = node.getAttribute("path");
+          if (loadedComponents.get(node) !== path) importComponent(path, node);
         } else if (node.querySelectorAll) {
           loadComponents([node]);
         }

@@ -236,8 +236,13 @@ async def test_upload_endpoints_return_400_on_missing_files():
     from api.upload_work_dir_files import UploadWorkDirFiles
 
     h_up = UploadFile(MagicMock(), threading.Lock())
+    class _EmptyFiles(dict):
+        def getlist(self, key):
+            return []
+
     req_empty = MagicMock()
-    req_empty.files = {}
+    req_empty.files = _EmptyFiles()
+    req_empty.form = {}
     res_up = await h_up.process({}, req_empty)
     assert getattr(res_up, "status_code", None) == 400
 

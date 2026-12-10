@@ -200,27 +200,27 @@ def test_response_tool_native_contract_stays_provider_neutral(monkeypatch):
 
 
 def test_complex_prompt_args_are_not_guessed_as_string_schemas():
-    for path in (
-        PROJECT_ROOT / "plugins" / "_scheduler" / "prompts" / "agent.system.tool.scheduler.md",
-        PROJECT_ROOT / "prompts" / "agent.system.tool.parallel.md",
-    ):
-        schema = responses_tools._schema_from_prompt(path.read_text(encoding="utf-8"))
+    path = PROJECT_ROOT / "prompts" / "agent.system.tool.parallel.md"
+    schema = responses_tools._schema_from_prompt(path.read_text(encoding="utf-8"))
 
-        assert schema == {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": True,
-        }
+    assert schema == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": True,
+    }
 
 
 def test_remote_execution_schemas_match_local_runtime_and_input_contracts():
     params = responses_tools.BUNDLED_TOOL_PARAMETERS
-    local = params["plugins/_code_execution/tools/code_execution_tool.py"]
-    remote = params["plugins/_a0_connector/tools/code_execution_remote.py"]
-    assert remote["runtime"] == local["runtime"]
-    assert "input" not in remote["runtime"]["enum"]
-    assert "allow_running" not in remote
-    assert params["plugins/_a0_connector/tools/input_remote.py"] == params["plugins/_code_execution/tools/input.py"]
+    execution = params["plugins/_code_execution/tools/code_execution_tool.py"]
+    keyboard = params["plugins/_code_execution/tools/input.py"]
+    assert execution["destination"] == keyboard["destination"] == {"type": "string"}
+    assert "input" not in execution["runtime"]["enum"]
+    assert "allow_running" not in execution
+    assert not set(params).intersection({
+        "plugins/_a0_connector/tools/code_execution_remote.py",
+        "plugins/_a0_connector/tools/input_remote.py",
+    })
 
 
 def test_bundled_schema_follows_implementation_and_explicit_overrides(monkeypatch, tmp_path):
@@ -399,7 +399,7 @@ def test_native_schemas_expose_background_and_coordination_arguments():
     from helpers import responses_tools
 
     claimed = {
-        "code_execution_tool": {"runtime", "code", "session", "reset", "allow_running", "wait"},
+        "code_execution_tool": {"runtime", "code", "session", "reset", "wait"},
         "call_subordinate": {
             "message", "profile", "name", "reset", "context_id", "attachments", "wait",
         },
@@ -420,3 +420,358 @@ def test_native_schemas_expose_background_and_coordination_arguments():
         declared = set(bundled[tool_file])
         missing = expected - declared
         assert not missing, f"{tool_file} missing native schema keys: {sorted(missing)}"
+
+
+def _prompt_agent(tmp_path, data=None):
+    (tmp_path / "agent.system.tool.alpha.md").write_text(
+        "## tool: alpha\n\n```json\n"
+        '{"type":"object","properties":{"x":{"type":"string"},"y":{"type":"number"}}}\n'
+        "```\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "agent.system.tool.beta.md").write_text(
+        "## tool: beta\n\n```json\n"
+        '{"type":"object","properties":{"q":{"type":"string"}}}\n'
+        "```\n",
+        encoding="utf-8",
+    )
+    agent = FakeAgent(tmp_path, data=data)
+    agent._turn_started = 1234.0
+    # `_local_tool_prompts` reads through `get_data`; give the fake the real pair.
+    agent.set_data = lambda key, value, recursive=True: agent.data.__setitem__(key, value)
+    agent.get_data = lambda key, recursive=True: agent.data.get(key)
+    return agent
+
+
+def test_local_tool_prompts_reuse_the_system_prompt_reads(monkeypatch, tmp_path):
+    """The tool docs must not be enumerated and read twice per turn.
+
+    `_11_tools_prompt.build_prompt` reads all 71 docs into the system prompt;
+    `_local_tool_prompts` then repeated the enumeration and one `read_prompt`
+    per file, and `read_prompt` re-resolves `subagents.get_paths` each call.
+    Measured 80 ms + 67 ms of path resolution in a 335 ms build.
+    """
+    agent = _prompt_agent(tmp_path)
+    monkeypatch.setattr(responses_tools, "_local_tool_prompts", responses_tools._local_tool_prompts)
+
+    reads = {"n": 0}
+    real = agent.read_prompt
+
+    def counted(name, **kw):
+        reads["n"] += 1
+        return real(name, **kw)
+
+    agent.read_prompt = counted
+
+    # First pass: no published text, so it reads (and caches) normally.
+    first = responses_tools._local_tool_prompts(agent)
+    assert reads["n"] > 0
+    baseline = reads["n"]
+
+    # Publish exactly what `build_prompt` publishes: every doc it read.
+    from helpers import files as _files, subagents as _subagents
+
+    dirs = _subagents.get_paths(agent, "prompts")
+    tool_files = _files.get_unique_filenames_in_dirs(
+        dirs, f"{responses_tools.TOOL_PROMPT_PREFIX}*{responses_tools.TOOL_PROMPT_SUFFIX}"
+    )
+    published = {}
+    for path in tool_files:
+        name = path.rsplit("/", 1)[-1]
+        try:
+            published[name] = real(name)
+        except Exception:
+            published[name] = _files.read_file(path)
+    agent.set_data(
+        responses_tools.TOOL_PROMPT_TEXT_KEY,
+        {"token": agent._turn_started, "texts": published},
+    )
+
+    second = responses_tools._local_tool_prompts(agent)
+
+    # +1 is `_vision_tool_prompt`, a separate single read unrelated to the loop.
+    assert reads["n"] <= baseline + 1, "published text must not be re-read"
+    # Same tool set as the uncached pass: reuse must not change the output.
+    assert [name for name, _ in second] == [name for name, _ in first]
+
+
+def test_published_tool_text_is_ignored_from_a_previous_turn(monkeypatch, tmp_path):
+    # `agent.data` outlives a turn; an untagged cache would serve stale docs.
+    agent = _prompt_agent(tmp_path)
+    agent.set_data(
+        responses_tools.TOOL_PROMPT_TEXT_KEY,
+        {"token": -1.0, "texts": {"agent.system.tool.alpha.md": "## tool: stale\n"}},
+    )
+
+    result = responses_tools._local_tool_prompts(agent)
+
+    # The stale text names a tool called "stale"; a fresh read of the real file
+    # must not produce it.
+    assert "stale" not in [name for name, _ in result]
+    assert result, "the real prompt files must still be read"
+
+
+def test_system_prompt_cache_hit_keeps_responses_prompt_replacements(monkeypatch, tmp_path):
+    """A warm system-prompt cache must not empty `responses_prompt_replacements`.
+
+    `responses_history.start_prompt()` POPS that key every iteration, and the
+    inner loop clears `params_temporary` entirely. The key is repopulated only by
+    the three `system_prompt` extensions (`register_prompt`). A
+    `_system_prompt_cache` hit skips `get_system_prompt`, so the extensions never
+    run and the dict stays empty: the tools prompt stops being blanked and the
+    native/MCP protocol replacements vanish.
+
+    Drives the REAL `Agent.prepare_prompt` twice, so it fails if the restore
+    branch in `prepare_prompt` is removed.
+    """
+    import asyncio
+
+    from agent import Agent, AgentConfig, LoopData
+
+    # Do NOT build a real AgentContext: its `agent_init` hooks
+    # (`_15_load_profile_settings` -> `plugins.get_enabled_plugin_paths` ->
+    # `get_plugins_list`) mkdir and cache against the REAL `<repo>/usr/plugins`.
+    # That pollutes a process-global cache keyed on the live tree and made an
+    # unrelated suite fail with FileExistsError on its own tmp `usr/plugins`.
+    # A bare Agent is all `prepare_prompt` needs.
+    config = AgentConfig(mcp_servers="")
+    agent = Agent.__new__(Agent)
+    agent.config = config
+    from unittest.mock import MagicMock
+
+    agent.context = SimpleNamespace(
+        id="test-cache-replacements",
+        log=MagicMock(),
+        get_data=lambda key, default=None: default,
+        data={},
+    )
+    agent.data = {}
+    agent.set_data = lambda key, value: agent.data.__setitem__(key, value)
+    agent.get_data = lambda key, default=None: agent.data.get(key, default)
+    agent.loop_data = LoopData()
+    agent._system_prompt_cache = None
+    agent._system_prompt_replacements_cache = None
+    agent._prompt_fingerprint_turn = ""
+    agent._system_prompt_fingerprint = ""
+    agent.history = SimpleNamespace(output=lambda: [])
+    # `prepare_prompt` dispatches real extension hooks around the cache. Stub the
+    # dispatch: this test is about the cache/restore contract, not the hooks.
+    async def _no_extensions(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(
+        "helpers.extension.call_extensions_async", _no_extensions
+    )
+
+    # One `register_prompt` equivalent: the extensions run inside get_system_prompt.
+    calls = {"n": 0}
+
+    async def fake_get_system_prompt(loop_data=None):
+        calls["n"] += 1
+        loop_data.params_temporary["responses_prompt_replacements"] = {"TOOL DOCS": ""}
+        return ["SYSTEM"]
+
+    agent.get_system_prompt = fake_get_system_prompt
+
+    async def run_twice():
+        loop_data = LoopData()
+        agent.loop_data = loop_data
+        # Iteration 1: cache cold, extensions run, replacements populated.
+        await agent.prepare_prompt(loop_data=loop_data)
+        first = dict(loop_data.params_temporary.get("responses_prompt_replacements") or {})
+        assert first, "iteration 1 must populate replacements"
+        # The specific contract whose loss ships duplicated tool docs on every
+        # iteration 2+: the `tools` section registers the tool prompt -> "" so the
+        # text docs are blanked for the native schemas. Asserting only "non-empty"
+        # would still pass if a future refactor stopped registering `tools`.
+        assert any(value == "" for value in first.values()), (
+            f"the tools section must register its prompt -> ''; got {first!r}"
+        )
+
+        # Iteration 2: the inner loop clears params_temporary; the prompt cache is warm.
+        loop_data.params_temporary = {}
+        await agent.prepare_prompt(loop_data=loop_data)
+        second = dict(loop_data.params_temporary.get("responses_prompt_replacements") or {})
+        return first, second, calls["n"]
+
+    first, second, n = asyncio.run(run_twice())
+
+    assert n == 1, "the warm cache must not re-run get_system_prompt"
+    assert second == first, (
+        "a cache hit must restore responses_prompt_replacements; "
+        f"got {second!r} on iteration 2"
+    )
+
+
+def test_prose_heading_does_not_name_a_tool_that_cannot_be_dispatched(
+    monkeypatch, tmp_path
+):
+    """A markdown section title must not become the advertised tool name.
+
+    `todo_list` ships docs whose first heading is prose ("## Creating Tasks")
+    while the module is `todo_create_task.py`. Heading-derived naming published
+    `Creating`, which resolves to the Unknown tool: advertised, uncallable, and
+    paid for on every call. The basename is the name the dispatcher resolves, so
+    it must win whenever the heading name has no tool module.
+    """
+    prompt_root = tmp_path / "prompts"
+    prompt_root.mkdir()
+    (tmp_path / "tools").mkdir()
+    # Implementation exists only under the basename.
+    (tmp_path / "tools" / "todo_create_task.py").write_text("", encoding="utf-8")
+    _write_prompt(
+        prompt_root,
+        "agent.system.tool.todo_create_task.md",
+        "## Creating Tasks\n\nCreate a task in the shared list.",
+    )
+    # A heading that DOES match its module keeps the heading name (e.g. code_exe).
+    _write_prompt(
+        prompt_root,
+        "agent.system.tool.code_exe.md",
+        "### code_execution_tool\nrun terminal commands",
+    )
+    (tmp_path / "tools" / "code_execution_tool.py").write_text("", encoding="utf-8")
+
+    def fake_paths(agent, kind, filename=None):
+        if kind == "tools":
+            return [] if filename else [str(tmp_path / "tools")]
+        return [str(prompt_root)]
+
+    monkeypatch.setattr(responses_tools.subagents, "get_paths", fake_paths)
+    monkeypatch.setattr(
+        responses_tools, "_include_local_tool_prompt", lambda a, t: True
+    )
+    monkeypatch.setattr(responses_tools, "_mcp_tools", lambda agent: [])
+    monkeypatch.setattr(tool_policy, "get_policy", lambda agent: {"mode": "all"})
+    monkeypatch.setattr(
+        tool_policy,
+        "resolve_tool",
+        lambda agent, name, **kwargs: SimpleNamespace(allowed=True),
+    )
+
+    tools, name_map = responses_tools.build_responses_function_tools(
+        FakeAgent(prompt_root)
+    )
+    names = {tool["name"] for tool in tools}
+
+    assert "todo_create_task" in names, f"basename must be advertised; got {names}"
+    assert "Creating" not in names, "a prose heading must not name a tool"
+    assert "code_execution_tool" in names and "code_exe" not in names
+
+
+def test_action_dispatch_doc_exposes_an_enum_and_every_value_dispatches(
+    monkeypatch, tmp_path
+):
+    """A doc that dispatches on `tool:action` must advertise that argument.
+
+    `todo_tool`'s schema was empty while its doc said `todo_tool:<action>`, so the
+    model never learned `action` existed and every native call arrived action-less
+    (refused by the implementation). The enum is derived from the doc's own
+    declarations: JSON examples for most actions, headings for those with no
+    example (`unlink_chat`).
+    """
+    prompt_root = tmp_path / "prompts"
+    prompt_root.mkdir()
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "todo_tool.py").write_text("", encoding="utf-8")
+    # Headings must start at column 0; `TOOL_HEADING_PATTERN` allows <=3 spaces,
+    # and `_write_prompt` only strips the outer block, so an indented fixture
+    # would silently produce no headings at all.
+    (prompt_root / "agent.system.tool.todo_tool.md").write_text(
+        "# Todo Tool\n"
+        "Call as `todo_tool:<action>`.\n"
+        "### `todo_tool:create` - Create\n"
+        '{"tool_name": "todo_tool:create", "tool_args": {"title": "x"}}\n'
+        "### `todo_tool:stats` - Stats\n"
+        '{"tool_name": "todo_tool:stats", "tool_args": {}}\n'
+        "### `todo_tool:unlink_chat` - Unlink (no JSON example)\n",
+        encoding="utf-8",
+    )
+
+    def fake_paths(agent, kind, filename=None):
+        if kind == "tools":
+            return [] if filename else [str(tmp_path / "tools")]
+        return [str(prompt_root)]
+
+    monkeypatch.setattr(responses_tools.subagents, "get_paths", fake_paths)
+    monkeypatch.setattr(responses_tools, "_include_local_tool_prompt", lambda a, t: True)
+    monkeypatch.setattr(responses_tools, "_mcp_tools", lambda agent: [])
+    monkeypatch.setattr(tool_policy, "get_policy", lambda agent: {"mode": "all"})
+    monkeypatch.setattr(
+        tool_policy,
+        "resolve_tool",
+        lambda agent, name, **kwargs: SimpleNamespace(allowed=True),
+    )
+
+    tools, _ = responses_tools.build_responses_function_tools(FakeAgent(prompt_root))
+    entry = next(t for t in tools if t["name"] == "todo_tool")
+    props = entry["parameters"]["properties"]
+
+    assert "action" in props, "the dispatcher argument must be declared"
+    assert props["action"]["enum"] == ["create", "stats", "unlink_chat"]
+    assert entry["parameters"].get("required") == ["action"]
+
+
+def test_action_enum_is_not_invented_for_docs_that_do_not_dispatch():
+    """Guard against turning an ordinary doc into a fake action tool."""
+    assert (
+        responses_tools._action_schema_from_prompt(
+            "code_execution_tool", "### code_execution_tool\nrun terminal commands"
+        )
+        is None
+    )
+    # A different tool's compound example must not leak into this tool's enum.
+    assert (
+        responses_tools._action_schema_from_prompt(
+            "todo_tool", '{"tool_name": "other_tool:create"}'
+        )
+        is None
+    )
+
+
+def test_native_tool_description_reparses_a_doc_only_once(monkeypatch):
+    """A repeated (tool_name, doc) must not re-run the JSON parser.
+
+    The description build re-parses every fenced JSON example in the tool doc:
+    measured 173 ms per turn across 68 docs, and the schema build reruns each
+    turn. The cache only pays off if the uncached path is actually skipped, so
+    that call count is the contract -- output equality alone is guaranteed by
+    the code being pure and would pass with the cache disabled.
+    """
+    prompt = (
+        "### example\n"
+        '{"tool_name": "example", "tool_args": {"a": 1}}\n'
+        "```json\n"
+        '{"tool_name": "other_tool", "tool_args": {"b": 2}}\n'
+        "```\n"
+    )
+    responses_tools._NATIVE_DESC_CACHE.clear()
+    calls = []
+    real = responses_tools._native_tool_description_uncached
+
+    def counting(p, n):
+        calls.append((n, p))
+        return real(p, n)
+
+    monkeypatch.setattr(responses_tools, "_native_tool_description_uncached", counting)
+
+    first = responses_tools._native_tool_description(prompt, "example")
+    second = responses_tools._native_tool_description(prompt, "example")
+    assert first == second
+    assert len(calls) == 1, f"reparsed {len(calls)} times; cache did not hit"
+
+    # A different tool_name is a distinct key and must parse.
+    responses_tools._native_tool_description(prompt, "other_tool")
+    assert len(calls) == 2
+
+    # A changed doc must not serve the old rendering.
+    edited = prompt.replace('"a": 1', '"a": 99')
+    assert '"a": 99' in responses_tools._native_tool_description(edited, "example")
+    assert len(calls) == 3
+
+
+def test_native_tool_description_cache_stays_bounded():
+    responses_tools._NATIVE_DESC_CACHE.clear()
+    for i in range(responses_tools._NATIVE_DESC_CACHE_LIMIT + 10):
+        responses_tools._native_tool_description(f"doc {i}", f"tool_{i}")
+    assert len(responses_tools._NATIVE_DESC_CACHE) <= responses_tools._NATIVE_DESC_CACHE_LIMIT

@@ -25,11 +25,15 @@
   - `get_secrets_for_prompt(self) -> str`
   - `create_streaming_filter(self) -> 'StreamingSecretsFilter'`
 - Top-level functions:
+- `should_mask(key, value, *, nomask=None, username=None) -> bool`
+- `_mask_provider_keys(text) -> str`
+- `_nomask_keys() -> set[str]`
+- `_current_username() -> str`
 - `alias_for_key(key: str, placeholder: str=...) -> str`
 - `get_secrets_manager(context: 'AgentContext|None'=...) -> SecretsManager`
 - `get_project_secrets_manager(project_name: str, merge_with_global: bool=...) -> SecretsManager`
 - `get_default_secrets_manager() -> SecretsManager`
-- Notable constants/configuration names: `ALIAS_PATTERN`, `DEFAULT_SECRETS_FILE`, `_RUNTIME_CREDENTIAL_KEYS`.
+- Notable constants/configuration names: `ALIAS_PATTERN`, `DEFAULT_SECRETS_FILE`, `_RUNTIME_CREDENTIAL_KEYS`, `_PROVIDER_KEY`.
 
 ## Runtime Contracts
 
@@ -41,6 +45,9 @@
 - The masked editor masks each populated line, including values shadowed by later empty entries. Effective last-definition precedence remains unchanged.
 - Streaming holds potential secret prefixes from the first character across chunks. `min_trigger` controls only final masking of incomplete prefixes; shorter unfinished tails remain ordinary text.
 - Text and streaming masks protect both full provider key lists and each non-empty, trimmed member, matching provider selection. Loading and placeholder substitution retain the original full value. Commas in other secrets do not create separate masking values; text masking retains its minimum-length threshold.
+- Masking is not store-only: `_PROVIDER_KEY` redacts provider-shaped keys (sk-/ghp_/github_pat_/xox./AKIA/AIza/hvs.) that live in plugin configs, env vars, or prompts. Text masking applies it on every path, including the empty-store early return.
+- `should_mask` skips values the store should not hide: keys listed in `A0_SECRETS_NOMASK` (comma separated) and a value equal to the OS username, because masking the username rewrites every path and shell prompt. Callers masking a line hoist `_nomask_keys()`/`_current_username()` once (`mask_values` does); repeating them per secret per line cost ~1.1 ms at 40 secrets.
+- Ephemeral pasted secrets participate: `create_streaming_filter` merges `secret_paste.ephemeral_snapshot()` so a pasted value never reaches the browser token by token, and both `mask_values` branches apply `secret_paste.mask_ephemeral`.
 - Successful `helpers.dotenv.save_dotenv_value` writes invalidate registered managers, including when environment reloading is disabled.
 - Secret serialization escapes backslashes, double quotes, and carriage returns in double-quoted values so global and project saves preserve their parsed values across disk reads and masked edits. Literal line feeds remain multiline; empty values, comments, and deletion semantics are unchanged.
 - Masked secret merging matches keys using the same uppercase convention as parsing and masking, preserving values from lowercase or mixed-case entries. Explicit empty values still clear a secret, and omitted keys are deleted.
@@ -62,7 +69,7 @@
 ## Verification
 
 - Run targeted tests for changed helper behavior; run security regressions for auth, filesystem, WebSocket, tunnel, upload, or secret-handling helpers.
-- `tests/test_secrets.py` covers empty aliases, overrides, prompt rendering, dotenv comments, malformed lines, failed reads and recovery, current-value merges, duplicate masking, provider key pools, chunk boundaries, and dotenv cache invalidation. `tests/test_settings_api_keys.py` checks unrelated settings access during read failures, safe saves across recovery, and editor error handling.
+- `tests/test_secret_paste.py` covers stash/redaction/retention; `tests/test_secrets.py` covers provider-key shapes, the nomask/username skip, hoisting and empty aliases, overrides, prompt rendering, dotenv comments, malformed lines, failed reads and recovery, current-value merges, duplicate masking, provider key pools, chunk boundaries, and dotenv cache invalidation. `tests/test_settings_api_keys.py` checks unrelated settings access during read failures, safe saves across recovery, and editor error handling.
 - Related tests observed by source search:
   - `tests/test_secrets.py`
   - `tests/test_plugin_scan_prompt.py`

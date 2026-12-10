@@ -6,12 +6,13 @@ import hashlib
 import json
 import os
 import re
-import subprocess
+import secrets
 from typing import Any, Literal, TypedDict, cast, TypeVar
 
 import models
 import pytz  # type: ignore
 from helpers import runtime, defer, git, subagents
+from helpers.runtime import set_root_password
 from . import files, dotenv
 from helpers.print_style import PrintStyle
 from helpers.providers import get_providers, FieldOption as ProvidersFO
@@ -68,6 +69,7 @@ class Settings(TypedDict):
     turn_journal_resume: str
     timezone: str
     time_format: str
+    turn_journal_resume: str
     ui_control_visibility: dict[str, dict[str, bool]]
 
     workdir_path: str
@@ -444,6 +446,8 @@ def version_cache_scope(version: str | None = None):
 
 
 def set_settings(settings: Settings, apply: bool = True, browser_timezone: str | None = None):
+    # Model/profile/prompt-affecting settings are part of the prompt fingerprint,
+    # and the fingerprint memo lives on the agent, so invalidate it explicitly.
     try:
         from helpers import prompt_cache
 
@@ -638,9 +642,9 @@ def _build_default_settings(version: str | None = None) -> Settings:
         agent_turn_timeout_seconds=get_default_value("agent_turn_timeout_seconds", 0),
         agent_parallel_tools=get_default_value("agent_parallel_tools", True),
         agent_max_parallel_tools=get_default_value("agent_max_parallel_tools", 0),
-        turn_journal_resume=get_default_value("turn_journal_resume", "report"),
         timezone=_normalize_timezone_setting(get_default_value("timezone", TIMEZONE_AUTO)),
         time_format=_normalize_time_format(get_default_value("time_format", TIME_FORMAT_12H)),
+        turn_journal_resume=get_default_value("turn_journal_resume", "report"),
         ui_control_visibility=_normalize_ui_control_visibility(
             get_default_value("ui_control_visibility", UI_CONTROL_VISIBILITY_DEFAULTS)
         ),
@@ -702,22 +706,6 @@ def _apply_timezone_setting(previous: Settings | None, browser_timezone: str | N
         return
 
     localization.set_timezone(target_timezone)
-    current_timezone = localization.get_timezone()
-    if current_timezone == previous_timezone:
-        return
-
-    try:
-        from helpers import plugins
-
-        plugins.call_plugin_hook(
-            "_office",
-            "timezone_changed",
-            None,
-            previous_timezone=previous_timezone,
-            timezone=current_timezone,
-        )
-    except Exception:
-        return
 
 
 def _apply_settings(previous: Settings | None, browser_timezone: str | None = None):
@@ -878,30 +866,72 @@ def _dict_to_env(data_dict):
     return "\n".join(lines)
 
 
-def set_root_password(password: str):
-    if not runtime.is_dockerized():
-        raise Exception("root password can only be set in dockerized environments")
-    _result = subprocess.run(
-        ["chpasswd"],
-        input=f"root:{password}".encode(),
-        capture_output=True,
-        check=True,
-    )
-    dotenv.save_dotenv_value(dotenv.KEY_ROOT_PASSWORD, password)
-
-
 def get_runtime_config(set: Settings):
-    # SSH config is now managed by the code_execution plugin.
     # This function is kept for backward compatibility but returns an empty dict.
     return {}
 
 
+API_KEY_SECRET_ENV = "A0_API_KEY_SECRET"
+API_KEY_SECRET_FILE = "usr/.a0_api_key_secret"
+_API_KEY_SECRET_FALLBACK = ""
+
+
+def _tighten_secret_permissions(path: str) -> None:
+    """Owner-only, always. Best effort, never raises."""
+    try:
+        if os.path.exists(path):
+            mode = os.stat(path).st_mode & 0o777
+            if mode != 0o600:
+                os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def _api_key_secret() -> str:
+    """Per-instance random secret for the API key.
+
+    The token used to be `sha256(runtime_id + login + password)`, and
+    `runtime_id` is served to an UNAUTHENTICATED caller by `/api/csrf_token`.
+    On a default install (no login/password) that made the API key derivable
+    from one public request -- which, combined with the plugin-handler
+    traversal, gave remote code execution. A persisted random secret removes
+    that derivation entirely.
+    """
+    global _API_KEY_SECRET_FALLBACK
+    value = (dotenv.get_dotenv_value(API_KEY_SECRET_ENV) or "").strip()
+    if value:
+        return value
+    path = files.get_abs_path(API_KEY_SECRET_FILE)
+    try:
+        existing = files.read_file(API_KEY_SECRET_FILE).strip()
+    except Exception:
+        existing = ""
+    if existing:
+        _tighten_secret_permissions(path)
+        return existing
+    # Process-level cache: if the file cannot be written we must still return the
+    # SAME value on every call, or `create_auth_token()` becomes a different token
+    # per call and every API client breaks.
+    if _API_KEY_SECRET_FALLBACK:
+        _tighten_secret_permissions(path)
+        return _API_KEY_SECRET_FALLBACK
+    value = secrets.token_hex(32)
+    _API_KEY_SECRET_FALLBACK = value
+    try:
+        files.write_file(API_KEY_SECRET_FILE, value, encoding="utf-8")
+    except Exception:
+        pass
+    # Unconditional: an existing file written before this chmod existed was
+    # group/world readable, and it is the API key's only entropy.
+    _tighten_secret_permissions(path)
+    return value
+
+
 def create_auth_token() -> str:
-    runtime_id = runtime.get_persistent_id()
+    secret = _api_key_secret()
     username = dotenv.get_dotenv_value(dotenv.KEY_AUTH_LOGIN) or ""
-    password = dotenv.get_dotenv_value(dotenv.KEY_AUTH_PASSWORD) or ""
     # use base64 encoding for a more compact token with alphanumeric chars
-    hash_bytes = hashlib.sha256(f"{runtime_id}:{username}:{password}".encode()).digest()
+    hash_bytes = hashlib.sha256(f"{secret}:{username}".encode()).digest()
     # encode as base64 and remove any non-alphanumeric chars (like +, /, =)
     b64_token = base64.urlsafe_b64encode(hash_bytes).decode().replace("=", "")
     return b64_token[:16]

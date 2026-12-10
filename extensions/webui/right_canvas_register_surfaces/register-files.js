@@ -45,7 +45,11 @@ export default async function registerFilesSurface(surfaces) {
       const panel = await waitForElement('[data-surface-id="files"] .file-browser-root');
       if (!panel) throw new Error("Files surface panel did not mount.");
       const store = await fileBrowserStore();
-      await store.openSurface(payload.path || payload.filePath || payload.directory || "");
+      await store.openSurface(payload.path || payload.filePath || payload.directory || "", payload.options);
+    },
+    async canClose() {
+      const store = await fileBrowserStore();
+      return !store.isBulkBusy && !store.isRenaming;
     },
   });
 }

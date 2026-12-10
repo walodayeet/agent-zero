@@ -56,8 +56,17 @@
                  this.source = r.source;
                  this.open = true;
                  if (r.error) {
+                   // Carry the provider's own error text: "check the settings" alone
+                   // leaves the user guessing which setting is wrong.
                    const detail = String(r.error || '').slice(0, 400);
-                   globalThis.toastFrontendError?.(`Could not load models from the provider. Check its connection and endpoint settings.\n${detail}`, 'Model search');
+                   $store.notificationStore?.frontendNotification({
+                     type: 'error',
+                     message: 'Could not load models from the provider. Check its connection and endpoint settings.'
+                       + (detail ? `\n${detail}` : ''),
+                     title: 'Model search',
+                     displayTime: 8,
+                     copyable: false
+                   });
                  }
                }).finally(() => this.searching = false);
              },
@@ -192,12 +201,16 @@
     </template>
 
     <!-- Advanced Settings (collapsed by default) -->
-    <div class="advanced-section" x-data="{ advOpen: false }">
+    <!-- The Vision sidecar sits in the Main card, so its section stays hidden
+         until a Vision provider is chosen; otherwise Main's endpoint could be
+         typed into an empty slot that saving discards. -->
+    <div class="advanced-section" x-data="{ advOpen: false }"
+         x-show="modelType !== 'vision' || model.provider">
       <div class="advanced-toggle" @click="advOpen = !advOpen">
         <x-icon class="advanced-toggle-icon"
               :style="advOpen ? 'transform:rotate(90deg)' : ''" name="chevron_right"
               ></x-icon>
-        <span>Advanced Settings</span>
+        <span x-text="modelType === 'vision' ? 'Vision Advanced Settings' : 'Advanced Settings'">Advanced Settings</span>
       </div>
 
       <div class="advanced-body" x-show="advOpen" x-transition.opacity>
@@ -332,7 +345,7 @@
             </div>
           </div>
           <div class="field-control">
-            <textarea x-model="model._kwargs_text"
+            <textarea class="resizable-textarea" x-model="model._kwargs_text"
                       @change="$store.modelConfig.updateModelKwargs(model)"></textarea>
           </div>
         </div>

@@ -1,3 +1,4 @@
+import os
 import re
 import sys
 from pathlib import Path
@@ -47,87 +48,15 @@ def _iter_prompt_files():
         yield from prompts_dir.rglob("*.md")
 
 
-@pytest.fixture(autouse=True)
-def _bundled_skill_roots_only(monkeypatch):
-    """Keep prompt-budget assertions hermetic: local `usr/skills` are user data.
-
-    The namespace purge is *scoped to this module*: `sys.modules` entries for
-    `usr.plugins` are snapshotted and restored afterwards. Without the restore,
-    every later test module kept pre-purge references while the runtime imported
-    fresh copies, which made the a0_lcm suite fail only in full runs.
-    """
-    import sys
-
-    saved_usr_plugins = {
-        name: module
-        for name, module in list(sys.modules.items())
-        if name.startswith("usr.plugins")
-    }
-    from helpers import cache, modules, skills as skills_helper
-
-    cache.clear("*(extensions)*")
-    cache.clear("*(plugins)*")
-    modules.purge_namespace("usr.plugins")
-    original = skills_helper.get_skill_roots
-    usr_root = str(PROJECT_ROOT / "usr")
-
-    def roots(agent=None):
-        return [
-            root
-            for root in original(agent)
-            if not str(root).startswith(usr_root)
-        ]
-
-    monkeypatch.setattr(skills_helper, "get_skill_roots", roots, raising=True)
-
-    # Same for prompt/tool paths: `usr/` is user data, so a local override
-    # (e.g. the a0_subagents / a0_delegate prompts) must not change what the
-    # default prompt contract asserts. Drop every usr root from the search.
-    from helpers import subagents as subagents_helper
-
-    original_paths = subagents_helper.get_paths
-
-    def paths_without_usr(agent=None, *subpaths, **kwargs):
-        return [
-            path
-            for path in original_paths(agent, *subpaths, **kwargs)
-            if not str(path).startswith(usr_root)
-        ]
-
-    monkeypatch.setattr(subagents_helper, "get_paths", paths_without_usr, raising=True)
-
-    # The local tool-access policy in usr/ also blocks tools; the prompt contract
-    # must not depend on it. Tests that need a policy set their own.
-    original_policy = tool_policy.get_policy
-
-    def unfiltered_policy(agent):
-        policy = original_policy(agent)
-        if policy.get("mode") != "custom":
-            return policy
-        # A custom policy here comes from usr/plugins/_tool_access/config.json,
-        # i.e. local user data; treat it as allow-all for prompt contracts.
-        return {
-            "mode": "all",
-            "default": "allow",
-            "mcp_default": "allow",
-            "allowed": [],
-            "blocked": [],
-        }
-
-    monkeypatch.setattr(tool_policy, "get_policy", unfiltered_policy, raising=True)
-
-    try:
-        yield
-    finally:
-        for name in [n for n in list(sys.modules) if n.startswith("usr.plugins")]:
-            sys.modules.pop(name, None)
-        sys.modules.update(saved_usr_plugins)
-
-
-async def _build_system_text(profile: str = "agent0", rendered: bool = False) -> str:
+async def _build_system_text(
+    profile: str = "agent0", rendered: bool = False, skills_at: str | None = None
+) -> str:
     old_args = dict(runtime.args)
     runtime.args.clear()
     runtime.args["dockerized"] = "true"
+    old_compact_at = os.environ.get("A0_COMPACT_SKILLS_AT")
+    if skills_at is not None:
+        os.environ["A0_COMPACT_SKILLS_AT"] = skills_at
 
     ctx = AgentContext(
         config=AgentConfig(
@@ -148,6 +77,11 @@ async def _build_system_text(profile: str = "agent0", rendered: bool = False) ->
         AgentContext.remove(ctx.id)
         runtime.args.clear()
         runtime.args.update(old_args)
+        if skills_at is not None:
+            if old_compact_at is None:
+                os.environ.pop("A0_COMPACT_SKILLS_AT", None)
+            else:
+                os.environ["A0_COMPACT_SKILLS_AT"] = old_compact_at
 
 
 @pytest.mark.asyncio
@@ -161,8 +95,6 @@ async def test_default_agent0_prompt_contracts():
     assert "`tool_name` must be one listed tool name" in system_text
     assert "- tool_args: key value pairs tool arguments" in system_text
     assert '"*.promptinclude.md" files in workdir auto-injected' in system_text
-    # Default (tracked) prompts still advertise `call_subordinate`; the local
-    # usr/ override that swaps in `subagent` is asserted separately.
     assert '"tool_name": "call_subordinate"' in system_text
     assert "your current profile: agent0" in system_text
     assert "do work matching your profile yourself" in system_text
@@ -182,7 +114,16 @@ async def test_default_agent0_prompt_contracts():
         assert name not in system_text
         assert name not in rendered_system_text
     assert "- host-" not in system_text
-    assert "- setup-a0-cli:" in system_text
+    # The catalog is larger than the compact threshold, so by default entries are
+    # rendered without descriptions; force the non-compact contract explicitly.
+    contract_text = await _build_system_text(skills_at="1000")
+    assert "- a0-development:" in contract_text
+    assert "- browser-automation:" in contract_text
+    assert "- a0-development" in system_text
+    assert "- a0-development:" not in system_text
+    assert "- browser-automation:" not in system_text
+    for former_skill in ("a0-create-agent", "setup-a0-cli", "browser-extension-control", "browser-form-workflows"):
+        assert f"- {former_skill}:" not in system_text
     assert "Computer Use enablement is scoped to the current CLI session" not in system_text
 
 

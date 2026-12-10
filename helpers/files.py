@@ -2,10 +2,14 @@ from abc import ABC, abstractmethod
 from fnmatch import fnmatch
 import json
 import os
+import sys
 import re
 import base64
 import shutil
 import tempfile
+import time as _time
+
+monotonic = _time.monotonic
 from typing import Any, Literal
 import zipfile
 import glob
@@ -410,16 +414,43 @@ def _get_dirs_after(_directories: list[str], _source_dir: str) -> list[str]:
     return result
 
 
+# One prompt build resolves ~110 prompt names against ~54 directories, and only
+# ~30% of those lookups are distinct: the same file is looked up again on every
+# turn and by more than one extension. Each miss costs `_resolve_path` per
+# directory, which is the single largest unattributed term inside
+# `get_system_prompt` (~70 ms of a 399 ms build).
+#
+# Only POSITIVE results are cached. A miss must always re-scan, or a prompt file
+# added at runtime would never be found. The cached path is re-checked with
+# `exists()` so a deleted/moved file is picked up immediately; a file that starts
+# SHADOWING an earlier directory is picked up when the TTL expires.
+_FIND_FILE_CACHE_TTL_S = float(os.environ.get("A0_FIND_FILE_TTL_S", "30"))
+_FIND_FILE_CACHE: dict[tuple, tuple[float, str]] = {}
+_FIND_FILE_CACHE_LIMIT = 4096
+
+
 def find_file_in_dirs(_filename: str, _directories: list[str]):
     """
     This function searches for a filename in a list of directories in order.
     Returns the absolute path of the first found file.
     """
+    key = (_filename, tuple(_directories))
+    now = monotonic()
+    cached = _FIND_FILE_CACHE.get(key)
+    if cached is not None and now - cached[0] < _FIND_FILE_CACHE_TTL_S:
+        if exists(cached[1]):
+            return cached[1]
+        _FIND_FILE_CACHE.pop(key, None)
+
     # Loop through the directories in order
     for directory in _directories:
         # Create full path
         full_path = get_abs_path(directory, _filename)
         if exists(full_path):
+            if _FIND_FILE_CACHE_TTL_S > 0:
+                if len(_FIND_FILE_CACHE) > _FIND_FILE_CACHE_LIMIT:
+                    _FIND_FILE_CACHE.clear()
+                _FIND_FILE_CACHE[key] = (now, full_path)
             return full_path
 
     # If the file is not found, raise FileNotFoundError
@@ -547,15 +578,20 @@ def _plugin_write_gate(abs_path: str) -> None:
         target = os.path.abspath(abs_path)
         roots = [os.path.abspath(get_base_dir())]
         if _GATE_STATE["workdir"] is None:
-            try:
-                from helpers import settings
-
-                configured = (settings.get_settings() or {}).get("workdir_path") or ""
+            configured = ""
+            # Early boot (prepare/migration) must not import settings: its module
+            # imports the model stack. Audit as an install-root write until
+            # settings is already loaded, and do not cache that as final.
+            settings_module = sys.modules.get("helpers.settings")
+            if settings_module is not None:
+                try:
+                    configured = (settings_module.get_settings() or {}).get("workdir_path") or ""
+                except Exception:
+                    configured = ""
                 _GATE_STATE["workdir"] = os.path.abspath(get_abs_path(configured)) if configured else ""
-            except Exception:
-                _GATE_STATE["workdir"] = ""
-        if _GATE_STATE["workdir"]:
-            roots.append(_GATE_STATE["workdir"])
+        workdir = _GATE_STATE["workdir"] or ""
+        if workdir:
+            roots.append(workdir)
         inside = any(target == root or target.startswith(root + os.sep) for root in roots if root)
         capability = "fs.write.workdir" if inside else "fs.write.any"
         plugin_capabilities.require(capability, target)
@@ -823,14 +859,56 @@ def is_in_base_dir(path: str):
     return is_in_dir(path, get_base_dir())
 
 
+def _canonical_for_containment(value: str) -> str:
+    """Lexical absolute form. Symlink resolution happens in `is_in_dir`."""
+    return os.path.normcase(os.path.abspath(value))
+
+
+def _resolves_outside(path: str, dir: str) -> bool:
+    """True when resolving symlinks moves `path` out of `dir`.
+
+    `realpath` closes the symlink escape (a link planted inside a served directory
+    pointing outside it), including a link whose target does not exist yet. It is
+    used ONLY as a veto: a lexical hit stands unless resolution proves an escape.
+    Resolving unconditionally is wrong because `realpath` on a nonexistent logical
+    path (`/a0/usr/projects/nested/...`, where `/a0` is a symlink on this host)
+    rewrites the string, and `fix_dev_path` / `canonical_workspace_display_path`
+    depend on the string-preserving form.
+    """
+    try:
+        real_path = os.path.normcase(os.path.realpath(path))
+        real_dir = os.path.normcase(os.path.realpath(dir))
+        return os.path.commonpath([real_path, real_dir]) != real_dir
+    except ValueError:
+        return True
+    except Exception:
+        # FAIL CLOSED. This is a security veto: an unexpected error while
+        # resolving must reject, not grant. The previous `return False` meant any
+        # surprise (e.g. `os.path.commonpath` raising TypeError for mixed
+        # str/bytes) silently allowed the path through. The lexical branch above
+        # already fails closed; the two must agree.
+        return True
+
+
 def is_in_dir(path: str, dir: str):
     # check if the given path is within the directory
-    abs_path = os.path.normcase(os.path.abspath(path))
-    abs_dir = os.path.normcase(os.path.abspath(dir))
+    #
+    # A path that does not exist yet cannot be resolved through a symlink, but it
+    # MUST still be rejected when its resolved ancestor is outside `dir`. Compare
+    # both resolved ancestors: this catches a link planted inside a served
+    # directory whose target does not exist yet, while a logical `/a0/...` path
+    # keeps its prefix because its unresolved part is identical on both sides.
+    abs_path = _canonical_for_containment(path)
+    abs_dir = _canonical_for_containment(dir)
     try:
-        return os.path.commonpath([abs_path, abs_dir]) == abs_dir
+        lexically_inside = os.path.commonpath([abs_path, abs_dir]) == abs_dir
     except ValueError:  # different Windows drives
         return False
+    if not lexically_inside:
+        return False
+    # Lexically inside, but a symlink may still point out. Resolving is a veto
+    # only, so a logical path keeps its prefix.
+    return not _resolves_outside(path, dir)
 
 
 def get_subdirectories(

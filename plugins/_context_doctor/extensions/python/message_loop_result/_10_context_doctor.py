@@ -130,7 +130,12 @@ class ContextDoctor(Extension):
                 )
 
             warning = self.agent.read_prompt("fw.msg_thoughts_fallback.md")
-            self.agent.hist_add_warning(message=warning)
+            warning_message = self.agent.hist_add_warning(message=warning)
+            self.agent.context.log.log(
+                type="util",
+                content=self.agent.read_prompt("fw.msg_thoughts_fallback_response.md"),
+                id=warning_message.id,
+            )
             result_data["skip_default_processing"] = True
             return
 
@@ -175,8 +180,13 @@ class ContextDoctor(Extension):
                     id=getattr(log_item, "id", "") if log_item is not None else "",
                     llm_result=llm_result,
                 )
-                self.agent.hist_add_warning(
+                warning_message = self.agent.hist_add_warning(
                     message=self.agent.read_prompt("fw.msg_thoughts_fallback.md")
+                )
+                self.agent.context.log.log(
+                    type="util",
+                    content=self.agent.read_prompt("fw.msg_thoughts_fallback_response.md"),
+                    id=getattr(warning_message, "id", ""),
                 )
                 result_data["skip_default_processing"] = True
             return

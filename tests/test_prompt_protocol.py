@@ -295,3 +295,75 @@ async def test_native_communication_projection_preserves_custom_main_sections():
     assert '"tool_name":' not in result
     assert 'closing `}`' in legacy
     assert '[PROTOCOL]' in result and '[EXTRAS]' in result
+
+
+@pytest.mark.asyncio
+async def test_warm_system_prompt_cache_restores_responses_prompt_replacements(monkeypatch):
+    """A system-prompt cache hit must restore `responses_prompt_replacements`.
+
+    `responses_history.start_prompt` pops that key every iteration, and the inner
+    model loop clears `params_temporary` wholesale. It is repopulated ONLY by the
+    `system_prompt` extensions calling `responses_tools.register_prompt` inside
+    `get_system_prompt`, so a cache hit that skips that call leaves it empty: the
+    tool-doc replacement stops applying (full text docs ship beside the native
+    schemas) and the native protocol replacements vanish, silently reverting
+    Responses mode to the text-JSON reply protocol.
+
+    This asserts the *contract*, not the implementation: removing the restore
+    branch in `prepare_prompt` fails here while the prompt text stays identical.
+    """
+
+    async def fake_call_extensions(extension_point: str, agent=None, **kwargs):
+        return None
+
+    monkeypatch.setattr(extension, "call_extensions_async", fake_call_extensions)
+    monkeypatch.setattr(history.History, "_get_max_embeds", lambda self: 0)
+
+    agent = object.__new__(Agent)
+    loop_data = LoopData()
+    agent.loop_data = loop_data
+    agent.context = SimpleNamespace(log=_DummyLog())
+    agent.history = history.History(agent)
+    agent.data = {}
+    agent.history.add_message(False, "User asks.")
+
+    builds = {"count": 0}
+
+    async def get_system_prompt(_loop_data):
+        # What the real `system_prompt` extensions do: register the request-only
+        # replacements while producing the text sections.
+        builds["count"] += 1
+        _loop_data.params_temporary.setdefault(
+            "responses_prompt_replacements", {}
+        )["TOOL DOCS BLOB"] = ""
+        return ["System root."]
+
+    def read_prompt(prompt_file: str, **kwargs) -> str:
+        if prompt_file == "agent.context.protocol.md":
+            return ""
+        if prompt_file == "agent.context.extras.md":
+            return ""
+        raise AssertionError(f"Unexpected prompt file: {prompt_file}")
+
+    agent.get_system_prompt = get_system_prompt
+    agent.read_prompt = read_prompt
+    agent.set_data = lambda key, value: agent.data.__setitem__(key, value)
+    agent._turn_started = 1
+
+    await Agent.prepare_prompt(agent, loop_data)
+    first = dict(loop_data.params_temporary.get("responses_prompt_replacements") or {})
+    assert first, "iteration 1 must register the responses replacements"
+
+    # What the real inner model loop does between iterations.
+    loop_data.params_temporary = {}
+
+    await Agent.prepare_prompt(agent, loop_data)
+    second = dict(loop_data.params_temporary.get("responses_prompt_replacements") or {})
+
+    assert second == first, (
+        "a cache hit must restore responses_prompt_replacements; "
+        f"got {second} on iteration 2"
+    )
+    assert builds["count"] == 1, (
+        f"get_system_prompt must run once per turn, ran {builds['count']} times"
+    )

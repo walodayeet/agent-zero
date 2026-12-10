@@ -8,8 +8,8 @@ import time
 import sys
 from typing import Optional, Tuple
 from helpers import runtime
+from helpers.strings import clean_string
 from plugins._code_execution.helpers import tty_session
-from plugins._code_execution.helpers.shell_ssh import clean_string
 
 _PROMPT_RE = re.compile(r"(?:PS\s+[^>]*>|[$#])\s*$")
 

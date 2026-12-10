@@ -242,7 +242,7 @@ class StartupMonitor:
 
         if not self._stop.wait(timeout=3):
             PrintStyle.error(
-                f"{self._prefix()} forcing process exit so the supervisor can restart it"
+                f"{self._prefix()} forcing process exit after startup timeout"
             )
             os._exit(1)
 
@@ -356,7 +356,8 @@ def _run_server_attempt(
             server = uvicorn.Server(config)
 
         startup_monitor.attach_server(server)
-        process.set_server(_UvicornServerWrapper(server, flush_callback))
+        server_wrapper = _UvicornServerWrapper(server, flush_callback)
+        process.set_server(server_wrapper)
 
         startup_monitor.mark("health.thread.start")
         threading.Thread(
@@ -370,7 +371,7 @@ def _run_server_attempt(
         startup_monitor.mark("uvicorn.run.enter")
         _serve_uvicorn(server)
 
-        if startup_monitor.is_ready():
+        if server_wrapper.shutdown_requested or startup_monitor.is_ready():
             return True
 
         PrintStyle.warning(
@@ -403,6 +404,27 @@ def _prewarm_terminal() -> None:
         pass
 
 
+def _warm_llm_after_ready() -> None:
+    """Import LiteLLM on a daemon thread once the port is healthy.
+
+    `A0_PRELOAD_LLM_SYNC=1` used to block the bind on this import (~5 s of
+    time-to-UI). Deferring it to here keeps the boot fast; the import still
+    completes before a deliberately-composed first message. Set
+    `A0_PRELOAD_LLM_AFTER_BIND=0` to restore the blocking behaviour.
+    """
+    if os.environ.get("A0_PRELOAD_LLM_SYNC", "0") != "1":
+        return
+    if os.environ.get("A0_PRELOAD_LLM_AFTER_BIND", "1") == "0":
+        return
+    try:
+        from helpers import litellm_transport
+
+        litellm_transport.warm_after_ready()
+        PrintStyle().print("[startup] litellm warm scheduled (post-ready)")
+    except Exception as exc:
+        PrintStyle().warning(f"litellm warm schedule failed: {exc}")
+
+
 def wait_for_health(host: str, port: int, startup_monitor: StartupMonitor) -> None:
     url = f"http://{host}:{port}/api/health"
     while not startup_monitor.stop_event().is_set():
@@ -412,6 +434,7 @@ def wait_for_health(host: str, port: int, startup_monitor: StartupMonitor) -> No
                     startup_monitor.mark_ready("health_probe")
                     PrintStyle().print("Agent Zero is running.")
                     _prewarm_terminal()
+                    _warm_llm_after_ready()
                     return
         except Exception:
             pass
@@ -424,8 +447,10 @@ class _UvicornServerWrapper:
     ) -> None:
         self._server = server
         self._flush_callback = flush_callback
+        self.shutdown_requested = False
 
     def shutdown(self) -> None:
+        self.shutdown_requested = True
         self._flush_callback("shutdown")
         self._server.should_exit = True
 

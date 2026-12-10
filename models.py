@@ -43,11 +43,11 @@ from langchain_core.messages import (
     HumanMessage,
     SystemMessage,
 )
-from langchain.embeddings.base import Embeddings
+from langchain_core.embeddings import Embeddings
 from pydantic import ConfigDict
 
 if TYPE_CHECKING:
-    from sentence_transformers import SentenceTransformer
+    from helpers.local_embeddings import OnnxSentenceTransformer
 
 
 _LITELLM_MODULE: Any = None
@@ -930,7 +930,7 @@ class LiteLLMEmbeddingWrapper(Embeddings):
         return self.embed([text])[0]
 
 
-_LOCAL_EMBEDDING_MODELS: dict[tuple[str, str], "SentenceTransformer"] = {}
+_LOCAL_EMBEDDING_MODELS: dict[tuple[str, str], "OnnxSentenceTransformer"] = {}
 _LOCAL_EMBEDDING_MODELS_LOCK = threading.Lock()
 
 
@@ -942,37 +942,41 @@ def _embedding_backend() -> str:
 
 def _get_local_embedding_model(
     model: str, kwargs: dict[str, Any]
-) -> "SentenceTransformer":
+) -> "OnnxSentenceTransformer":
     key = (model, json.dumps(kwargs, sort_keys=True, default=repr))
     with _LOCAL_EMBEDDING_MODELS_LOCK:
         cached = _LOCAL_EMBEDDING_MODELS.get(key)
         if cached is None:
-            cached = None
             if _embedding_backend() == "onnx":
+                # Fork alternate: our own ONNX export path, selected explicitly so
+                # a machine that pins a different export keeps its vectors.
                 try:
-                    import helpers.onnx_embeddings as onnx_embeddings
-
-                    cached = onnx_embeddings.OnnxSentenceTransformer(model, **kwargs)
+                    from helpers.onnx_embeddings import OnnxSentenceTransformer
                     from helpers.print_style import PrintStyle
 
+                    cached = OnnxSentenceTransformer(model, **kwargs)
                     PrintStyle.standard(f"Local embeddings via onnxruntime: {model}")
                 except Exception as exc:
                     from helpers.print_style import PrintStyle
 
                     PrintStyle.warning(
-                        f"ONNX embedding backend unavailable ({exc}); using sentence-transformers."
+                        f"ONNX embedding backend unavailable ({exc}); using pinned local assets."
                     )
+                    cached = None
+            else:
+                cached = None
             if cached is None:
-                from sentence_transformers import SentenceTransformer
+                # Primary path: the pinned offline MiniLM ONNX assets.
+                from helpers.local_embeddings import OnnxSentenceTransformer
 
-                cached = SentenceTransformer(model, **kwargs)
+                cached = OnnxSentenceTransformer(model, **kwargs)
             _LOCAL_EMBEDDING_MODELS.clear()
             _LOCAL_EMBEDDING_MODELS[key] = cached
         return cached
 
 
 class LocalSentenceTransformerWrapper(Embeddings):
-    """Local wrapper for sentence-transformers models to avoid HuggingFace API calls"""
+    """Compatibility wrapper for the validated offline ONNX sentence transformer."""
 
     def __init__(
         self,
@@ -988,7 +992,7 @@ class LocalSentenceTransformerWrapper(Embeddings):
         if model.startswith("sentence-transformers/"):
             model = model[len("sentence-transformers/") :]
 
-        # Filter kwargs for SentenceTransformer only (no LiteLLM params like 'stream_timeout')
+        # Keep local constructor options separate from LiteLLM transport options.
         st_allowed_keys = {
             "device",
             "cache_folder",

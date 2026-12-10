@@ -17,7 +17,7 @@ class _DispatchHandler:
         self.registry.dispatch(self.scheduled_root, event)
 
 
-WatchEvent = Literal["create", "modify", "delete", "move"]
+WatchEvent = Literal["create", "modify", "delete", "move", "close_write"]
 WatchEvents = Literal["all"] | list[WatchEvent | str] | set[WatchEvent | str]
 WatchItem = list[str]
 WatchHandler = Callable[[list[WatchItem]], None]
@@ -30,10 +30,12 @@ _DEFAULT_IGNORE_PATTERNS = [
     "**/*.pyc",
     "**/*.pyo",
 ]
-_VALID_EVENTS: frozenset[WatchEvent] = frozenset(["create", "modify", "delete", "move"])
+_DEFAULT_EVENTS: frozenset[WatchEvent] = frozenset(["create", "modify", "delete", "move", "close_write"])
 _EVENT_ALIASES: dict[str, WatchEvent] = {
     "create": "create",
     "created": "create",
+    "closed": "close_write",
+    "close_write": "close_write",
     "modify": "modify",
     "modified": "modify",
     "delete": "delete",
@@ -76,6 +78,8 @@ class _WatchRegistry:
         self._watches: dict[str, _Watch] = {}
         self._watch_ids_by_group: dict[str, set[str]] = {}
         self._scheduled_roots: set[str] = set()
+        self._refreshing = False
+        self._refresh_requested = False
         self._pending_batches: dict[str, _PendingBatch] = {}
         # Every zero-debounce delivery timer, mapped to the watch id it belongs
         # to. Batch timers stay owned by their _PendingBatch, so a timer appears
@@ -129,7 +133,7 @@ class _WatchRegistry:
                 self._cancel_delivery_timers_locked({watch_id})
             self._watches.update(watches)
             self._watch_ids_by_group[id] = set(watches)
-        self._refresh_observer()
+        self._request_refresh()
 
     def remove(self, id: str) -> bool:
         with self._lock:
@@ -142,7 +146,7 @@ class _WatchRegistry:
                     pending.timer.cancel()
             self._cancel_delivery_timers_locked(watch_ids)
         if removed:
-            self._refresh_observer()
+            self._request_refresh()
         return removed
 
     def clear(self) -> None:
@@ -307,43 +311,68 @@ class _WatchRegistry:
         if items:
             handler(items)
 
+    def _request_refresh(self) -> None:
+        """Schedule a refresh without blocking a dispatch that refreshes now.
+
+        A watch handler can register another root while an observer callback is
+        running inside another thread's refresh; waiting for `_observer_lock`
+        there deadlocks the refresh against itself. Defer to the refreshing
+        thread instead and let its loop observe the new watch set.
+        """
+        with self._lock:
+            if self._refreshing:
+                self._refresh_requested = True
+                return
+        self._refresh_observer()
+
     def _refresh_observer(self) -> None:
         # Snapshot under _lock only while holding _observer_lock, so no other
         # thread can observe the observer as mutated by a different watcher set;
         # any concurrent add/remove queues its own refresh behind this lock.
         with self._observer_lock:
             with self._lock:
-                watches = list(self._watches.values())
-                scheduled_roots = set(self._scheduled_roots)
-            target_roots = _covering_roots(watch.root for watch in watches)
-            if not target_roots:
-                self._stop_observer_locked()
-                return
-            observer = self._observer
-            if observer is None:
-                observer = self._create_observer()
-                with self._lock:
-                    self._observer = observer
-                observer.start()
-            if target_roots == scheduled_roots:
-                return
-            observer = cast(Any, observer)
-            observer.unschedule_all()
-            # Record the empty state BEFORE rescheduling: if schedule() raises
-            # (inotify watch limit) the observer really is empty, and leaving the
-            # old set in place would make a later refresh that happens to compute
-            # the same target early-return with nothing scheduled - live reload
-            # silently dead for the whole process.
-            with self._lock:
-                self._scheduled_roots = {}
-            scheduled: set[str] = set()
+                self._refreshing = True
             try:
-                for root in target_roots:
-                    observer.schedule(_DispatchHandler(self, root), root, recursive=True)
-                    scheduled.add(root)
+                while True:
+                    with self._lock:
+                        watches = list(self._watches.values())
+                        scheduled_roots = set(self._scheduled_roots)
+                    target_roots = _covering_roots(watch.root for watch in watches)
+                    if not target_roots:
+                        self._stop_observer_locked()
+                        return
+                    observer = self._observer
+                    if observer is None:
+                        observer = self._create_observer()
+                        with self._lock:
+                            self._observer = observer
+                        observer.start()
+                    if target_roots != scheduled_roots:
+                        observer = cast(Any, observer)
+                        observer.unschedule_all()
+                        # Record the empty state BEFORE rescheduling: if schedule()
+                        # raises (inotify watch limit) the observer really is empty,
+                        # and leaving the old set in place would make a later
+                        # refresh that happens to compute the same target
+                        # early-return with nothing scheduled - live reload
+                        # silently dead for the whole process.
+                        with self._lock:
+                            self._scheduled_roots = set()
+                        scheduled: set[str] = set()
+                        try:
+                            for root in target_roots:
+                                observer.schedule(_DispatchHandler(self, root), root, recursive=True)
+                                scheduled.add(root)
+                        finally:
+                            with self._lock:
+                                self._scheduled_roots = set(scheduled)
+                    with self._lock:
+                        if not self._refresh_requested:
+                            return
+                        self._refresh_requested = False
             finally:
                 with self._lock:
-                    self._scheduled_roots = set(scheduled)
+                    self._refreshing = False
 
     def _stop_observer(self) -> None:
         with self._observer_lock:
@@ -396,14 +425,14 @@ def _normalize_patterns(
 
 def _normalize_events(events: WatchEvents) -> frozenset[WatchEvent]:
     if events == "all":
-        return _VALID_EVENTS
+        return _DEFAULT_EVENTS
     normalized: set[WatchEvent] = set()
     for event in events:
         mapped = _map_event_type(str(event))
         if mapped is None:
             raise ValueError(f"Unsupported watch event: {event}")
         normalized.add(mapped)
-    return frozenset(normalized) if normalized else _VALID_EVENTS
+    return frozenset(normalized) if normalized else _DEFAULT_EVENTS
 
 
 def _map_event_type(event_type: str) -> WatchEvent | None:

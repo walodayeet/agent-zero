@@ -39,13 +39,15 @@
 - `clear_watchdogs() -> None`
 - `start_watchdog_daemon() -> None`
 - `stop_watchdog_daemon() -> None`
-- Notable constants/configuration names: `_DEFAULT_PATTERNS`, `_DEFAULT_IGNORE_PATTERNS`, `_VALID_EVENTS`, `_EVENT_ALIASES`.
+- Notable constants/configuration names: `_DEFAULT_PATTERNS`, `_DEFAULT_IGNORE_PATTERNS`, `_DEFAULT_EVENTS`, `_EVENT_ALIASES`.
 
 ## Runtime Contracts
 
+- Subscribers may request `close_write` for Linux inotify close-after-write events. Default subscriptions retain create, modify, delete and move notifications.
 - Reconciliation is a full repass: `unschedule_all()` then `schedule()` every covering root, serialized by `_observer_lock`. A per-root incremental diff is deliberately NOT used - it lost the roots that were already working when one `schedule()` failed.
 - Record `_scheduled_roots` from the roots that actually scheduled (empty before the repass, successes only during it). Leaving the previous set behind after a failed `schedule()` makes a later refresh that computes the same target early-return with an empty observer, i.e. live reload dead for the whole process.
-- Never call observer scheduling, shutdown, or join while holding the registry lock: event dispatch acquires those locks in the opposite order. `_observer_lock` may be held across observer calls; `_lock` must not be.
+- Never call observer scheduling, shutdown, or join while holding the registry lock: event dispatch acquires those locks in the opposite order. Serialize refreshes without blocking callbacks, and replay a pending refresh after concurrent registrations. `_observer_lock` may be held across observer calls; the registry `_lock` must not be. Verify the lock ordering with `tests/test_watchdog_registration.py`.
+
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion.
@@ -69,6 +71,7 @@
   - `tests/test_model_config_api_keys.py`
   - `tests/test_model_config_project_presets.py`
   - `tests/test_time_travel.py`
+  - `tests/test_watchdog_registration.py` (observer lock ordering / concurrent refresh)
 
 ## Child DOX Index
 

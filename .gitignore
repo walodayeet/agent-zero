@@ -51,3 +51,6 @@ agent_history.gif
 
 # Native install data-directory choice
 .a0-data
+
+# Local sandbox images, guest roots and runtime state.
+/sandboxes/

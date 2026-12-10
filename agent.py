@@ -17,6 +17,7 @@ from helpers import (
     tokens,
     context as context_helper,
     dirty_json,
+    prompt_cache,
     subagents,
 )
 from helpers import extension
@@ -40,7 +41,6 @@ from helpers.dirty_json import DirtyJson
 from helpers.defer import DeferredTask
 from typing import Callable
 from helpers.localization import Localization
-from helpers import extension
 from helpers.errors import RepairableException, InterventionException, HandledException
 from helpers.llm_result import (
     unwrap_envelope_arguments,
@@ -49,6 +49,7 @@ from helpers.llm_result import (
     function_call_output_item,
     metadata_from_llm_result,
     result_from_metadata,
+    unwrap_envelope_arguments,
 )
 from helpers.litellm_transport import ResponsesTransport, TransportMode
 from helpers.responses_tools import build_responses_function_tools, original_tool_name
@@ -152,7 +153,14 @@ class AgentContext:
         self.paused = paused
         self.streaming_agent = streaming_agent
         self.task: DeferredTask | None = None
-        self.created_at = created_at or Localization.get().now()
+        # Re-registering an id that is already live (hydration, scheduler, plugin
+        # lookup) replaces the old instance. Stamping `now()` in that case resets a
+        # chat's age to 0s even though no message was added, so inherit the old
+        # instance's stamps unless the caller passed explicit ones. Fresh ids still
+        # start at `now()`.
+        previous_created_at = getattr(existing, "created_at", None)
+        previous_last_message = getattr(existing, "last_message", None)
+        self.created_at = created_at or previous_created_at or Localization.get().now()
         self.type = type
         # Assign the display number under the lock: two contexts created at the same
         # moment used to read-modify-write `_counter` unsynchronised and could get
@@ -160,12 +168,19 @@ class AgentContext:
         with AgentContext._contexts_lock:
             AgentContext._counter += 1
             self.no = AgentContext._counter
-        self.last_message = last_message or Localization.get().now()
+        self.last_message = (
+            last_message or previous_last_message or Localization.get().now()
+        )
 
         # initialize agent at last (context is complete now)
         self.agent0 = agent0 or Agent(0, self.config, self)
-        if last_message is not None:
-            self.last_message = last_message
+
+        # `agent_init` hooks may write history (the initial greeting), which stamps
+        # `last_message = now()`. A restored chat must keep the stamp it was given,
+        # and a re-registered one must keep the stamp its previous instance had.
+        self.last_message = (
+            last_message or previous_last_message or self.last_message
+        )
 
     @staticmethod
     def get(id: str):
@@ -376,6 +391,35 @@ class AgentContext:
         # log drops the chat's visible history; the queue is dropped with it, and
         # the UI mirror is refreshed by the dirty mark below.
         _message_queue.clear(self)
+        # Credentials pasted into this chat were stored as "temporary" files whose
+        # paths lived in the history being dropped. Every reset path (WebUI
+        # /chat_reset, /chat_remove, external /api_reset_chat) funnels through
+        # here; wiring the API handler alone left the user-facing buttons leaking.
+        try:
+            from helpers import secret_paste
+
+            # Scoped to THIS chat: reset() also runs for parallel tool workers
+            # and scheduler cleanup, where a global wipe would delete the paste
+            # the running turn is about to read.
+            secret_paste.cleanup_pasted_secrets(self.id)
+        except Exception:
+            pass
+        # Clear Chat must also drop this chat's background work. `reset()` keeps
+        # the context alive, so `AgentContext.remove`'s cancellation never runs:
+        # the job records survived, and a job that finished later started an
+        # UNPROMPTED turn in the emptied chat telling the model to collect work
+        # whose log had just been wiped.
+        try:
+            from helpers import task_runtime
+
+            task_runtime.cancel_context_tasks_sync(self)
+        except Exception:
+            pass
+        try:
+            self.data.pop("_parallel_jobs", None)
+            self.output_data.pop("_parallel_jobs", None)
+        except Exception:
+            pass
         try:
             from helpers.state_monitor_integration import mark_dirty_for_context
 
@@ -393,6 +437,16 @@ class AgentContext:
         self.agent0 = Agent(0, self.config, self)
         self.streaming_agent = None
         self.paused = False
+        # Clear Chat must not leave this chat's stashed pasted credentials on
+        # disk. Scoped to THIS chat: reset() also runs for parallel tool workers
+        # and scheduler cleanup, where a global wipe would delete the paste the
+        # running turn is about to read.
+        try:
+            from helpers import secret_paste
+
+            secret_paste.cleanup_pasted_secrets(self.id)
+        except Exception:
+            pass
 
     @extension.extensible
     def nudge(self):
@@ -600,6 +654,62 @@ def set_response_item(loop_data, item):
     loop_data.params_temporary["log_item_response"] = item
 
 
+# Extras values that are stable across calls, and may therefore move into the
+# protocol block (which renders BEFORE the history, inside the provider's cached
+# prefix). A whitelist, not a blacklist: a volatile value placed ahead of the
+# history would invalidate the whole prompt on every call, so an unknown key
+# stays in the extras block after the history, where it costs only its own tail.
+#
+# `project_file_structure` IS here, on measured evidence rather than intuition:
+# it is a workdir tree capped at 20 files / 20 folders / 250 lines (8.8 KB on the
+# largest chat), and hoisting it is worth ~1.4 percentage points of cache. It is
+# only safe because such a tree changes RARELY -- the project folder behind the
+# big chats here had 0 files modified in 24 h and its newest change was 13 days
+# old. If a project folder churns, a change costs one full re-process of the
+# history (the tree sits ahead of it), so `A0_PROMPT_TREE_IN_PROTOCOL=0` puts it
+# back in the tail for churning projects.
+STABLE_EXTRAS_KEYS = frozenset(
+    {
+        "acp_mode",
+        "agent_info",
+        "durable_rules",
+        "parent_project_instructions",
+        "project_file_structure",
+    }
+)
+
+
+def split_context_values(protocol_values: dict, extras_values: dict) -> tuple[dict, dict]:
+    """Return (protocol, volatile_extras) with stable extras moved into protocol.
+
+    Provider prompt caching is prefix-based: everything after the first differing
+    byte is re-processed. Protocol renders BEFORE the history, so it is in the
+    cached prefix on every turn; extras renders AFTER, so any stable value left
+    there is re-billed per call. Stable extras therefore join the protocol block.
+
+    Only keys in `STABLE_EXTRAS_KEYS` move; everything else keeps its place after
+    the history. Order is preserved otherwise, so the rendered text differs only
+    by position.
+    """
+    hoist_tree = str(os.environ.get("A0_PROMPT_TREE_IN_PROTOCOL", "1")).strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    protocol = dict(protocol_values)
+    volatile: dict = {}
+    for key, value in extras_values.items():
+        if key in STABLE_EXTRAS_KEYS:
+            if key == "project_file_structure" and not hoist_tree:
+                volatile[key] = value
+            else:
+                protocol[key] = value
+        else:
+            volatile[key] = value
+    return protocol, volatile
+
+
 class Agent:
 
     DATA_NAME_SUPERIOR = "_superior"
@@ -628,6 +738,17 @@ class Agent:
         self.last_user_message: history.Message | None = None
         self.intervention: UserMessage | None = None
         self.data: dict[str, Any] = {}  # free data object all the tools can use
+
+        # Per-turn system-prompt cache state. `monologue` resets it at the start of
+        # each outer turn; `prepare_prompt` reads and fills it per model call.
+        self._turn_started = 0
+        self._prompt_fingerprint_turn = ""
+        self._system_prompt_cache: list[str] | None = None
+        self._system_prompt_fingerprint = ""
+        # `start_prompt` pops `responses_prompt_replacements` every iteration and
+        # only the `system_prompt` extensions rebuild it, so a cache hit must
+        # restore the snapshot taken when the prompt was built.
+        self._system_prompt_replacements_cache: dict[str, str] | None = None
 
         extension.call_extensions_sync("agent_init", self)
 
@@ -697,9 +818,7 @@ class Agent:
         # `params_temporary["responses_prompt_replacements"]`, and `loop_data` is
         # rebuilt per monologue — a cross-turn cache hit would silently drop those.
         self._system_prompt_cache = None
-        # One fingerprint per turn: a mid-turn change (a skill load, a config
-        # touch) must not rebuild the system prompt in the middle of a tool loop.
-        self._prompt_fingerprint_turn = ""
+        self._system_prompt_replacements_cache = None
         self._prompt_token_ratio = None
         self._turn_started = time.perf_counter()
         self._turn_active = True
@@ -718,12 +837,30 @@ class Agent:
         while True:
             # Each outer iteration is a turn attempt: an intervention restarts the
             # loop, so start/journal/metrics must live inside it to pair up.
+            #
+            # Re-arm the turn flag HERE, not just once before the loop. The
+            # per-attempt `finally` clears it, and a retryable critical error
+            # (plugins/_error_retry sets `data["exception"] = None` so
+            # `handle_exception` returns instead of raising) plus
+            # `InterventionException` both fall through to that `finally` and start
+            # a fresh attempt. Without this the second attempt ran with
+            # `_turn_active == False`: state pushes reported `turn_active: false`
+            # (WebUI renders END/step-count/duration mid-turn) and
+            # `status_step._is_active` cancelled every later bound step.
+            self._turn_active = True
             self._turn_metrics = TurnMetrics(self._journal_ctx(), _metrics_model)
             turn_journal.append(self._journal_ctx(), "turn_start")
             _turn_status = "ok"
             try:
                 # loop data dictionary to pass to extensions
                 self.loop_data = LoopData(user_message=self.last_user_message)
+                # One prompt-cache epoch per turn. The system prompt is cached per
+                # model call inside this turn (keyed on a fingerprint of its file
+                # inputs); a new turn must not reuse the previous turn's prompt.
+                self._turn_started = (getattr(self, "_turn_started", 0) or 0) + 1
+                self._prompt_fingerprint_turn = ""
+                self._system_prompt_cache = None
+                self._system_prompt_replacements_cache = None
                 # call monologue_start extensions
                 _loop_timing_mark("monologue_start_begin")
                 await extension.call_extensions_async(
@@ -806,6 +943,7 @@ class Agent:
                             "before_main_llm_call", self, loop_data=self.loop_data
                         )
                         await self.handle_intervention()
+                        _loop_timing_mark(f"before_llm_ext_done it={self.loop_data.iteration}")
                         # Prompt is built; the next visible wait is the provider.
                         # Keep the label honest so "Building prompt" cannot cover
                         # a slow model call. Stub contexts in tests may have no log.
@@ -1016,22 +1154,6 @@ class Agent:
                         )
                         _loop_timing_mark(f"loop_result it={self.loop_data.iteration}")
                         if result_data.get("skip_default_processing"):
-                            # An extension may already have delivered the answer
-                            # (reasoning-only turns: the model wrote it inside its
-                            # reasoning). Return it to end the turn rather than
-                            # iterating into another model call for the same text.
-                            if result_data.get("answer_attempted"):
-                                delivered = result_data.get("response_delivered")
-                                if not isinstance(delivered, str) or not delivered:
-                                    # Returning an empty string does not break the
-                                    # loop, which silently reinstates the extra
-                                    # model call this path exists to prevent. Fail
-                                    # loudly instead of looping forever.
-                                    raise RuntimeError(
-                                        "response delivery was attempted but produced "
-                                        "no text; refusing to re-call the model"
-                                    )
-                                return delivered
                             continue
 
                         agent_response = llm_result.response
@@ -1081,7 +1203,13 @@ class Agent:
                 except Exception:
                     pass
                 self._turn_active = False
-                self.context.streaming_agent = None  # unset current streamer
+                # Only clear OUR mark. A subordinate (`Agent(1, cfg, parent.context)`)
+                # shares the parent's context, so unconditionally nulling this left
+                # the still-running parent with no streamer: state pushes then report
+                # `streaming_agent=None`, and `get_agent()` silently falls back to
+                # agent0. The parent overwrites this at its next iteration anyway.
+                if self.context.streaming_agent is self:
+                    self.context.streaming_agent = None
                 # A stopped turn kills the task, so the post-mortem gate below skips
                 # monologue_end extensions and the step would spin forever.
                 try:
@@ -1159,14 +1287,18 @@ class Agent:
 
             # set system prompt and message history
             responses_history.start_prompt(loop_data)
-            from helpers import prompt_cache
-
-            fingerprint = getattr(self, "_prompt_fingerprint_turn", "") or prompt_cache.fingerprint(self)
-            self._prompt_fingerprint_turn = fingerprint
-            previous = getattr(self, "_system_prompt_fingerprint", "")
-            if previous and previous != fingerprint:
-                self._system_prompt_cache = None
-            self._system_prompt_fingerprint = fingerprint
+            # No prompt fingerprint here. `monologue()` drops
+            # `_system_prompt_cache` at the start of every turn, so this first
+            # build always REBUILDS and there is no cache to invalidate; the
+            # `previous != fingerprint -> clear` comparison it used to guard can
+            # never fire (`previous` is written inside this same turn). Computing
+            # it cost a measured 45-53 ms per turn -- it stats every prompt file,
+            # SKILL.md and plugin manifest -- for a value nothing reads. A second
+            # build in the same turn reuses `_system_prompt_cache`, so it needs no
+            # fingerprint either. (Mid-turn config changes are handled where they
+            # happen: `prompt_cache.bump_epoch()` and `set_settings()` clear their
+            # own caches; the system prompt intentionally stays stable across a
+            # tool loop -- "prompt edits must not rebuild it mid-loop".)
             # Per-Agent on purpose: `system_prompt` extensions inject per-context state
             # (superordinate parent/children/roles, email handler context), so the
             # fingerprint — which only covers files, profile, project and model — is
@@ -1174,8 +1306,98 @@ class Agent:
             _pt("fingerprint done")
             cached_system = getattr(self, "_system_prompt_cache", None)
             if cached_system is None:
-                cached_system = await self.get_system_prompt(self.loop_data)
+                # Optional cross-turn reuse (default OFF, fail-closed on an unknown
+                # extension set). See `helpers/prompt_cache.py` for the safety contract.
+                _reuse_sig = prompt_cache.system_prompt_reuse_signature(self)
+                reused = (
+                    prompt_cache.get_reused_system_prompt(self, signature=_reuse_sig)
+                    if _reuse_sig is not None
+                    else None
+                )
+                if reused is not None:
+                    reused_prompt, reused_replacements, reused_protocol = reused
+                    if prompt_cache.should_verify_this_turn(self):
+                        fresh = await self.get_system_prompt(self.loop_data)
+                        fresh_replacements = dict(
+                            loop_data.params_temporary.get("responses_prompt_replacements") or {}
+                        )
+                        fresh_protocol = {
+                            k: v
+                            for k, v in loop_data.protocol_persistent.items()
+                            if k in prompt_cache.PROTOCOL_PERSISTENT_KEYS
+                        }
+                        # Mid-turn RACE guard, not coverage: `get_reused_system_prompt`
+                        # only returned a hit because the stored signature equalled the one
+                        # computed moments earlier, so this can fire only if something
+                        # mutated a signature input between those two calls (a config write
+                        # or a file edit landing inside the build). The coverage that
+                        # matters is the prompt/replacements/protocol comparison below;
+                        # this arm is cheap insurance, not evidence of it.
+                        fresh_sig = prompt_cache.system_prompt_reuse_signature(self)
+                        if (
+                            list(fresh) != list(reused_prompt)
+                            or fresh_protocol != dict(reused_protocol)
+                            or dict(fresh_replacements) != dict(reused_replacements or {})
+                            or (
+                                fresh_sig is not None
+                                and _reuse_sig is not None
+                                and fresh_sig != _reuse_sig
+                            )
+                        ):
+                            PrintStyle.warning(
+                                "system-prompt reuse MISMATCH: using the fresh build "
+                                "(the reuse signature is missing an input)"
+                            )
+                            reused_prompt = list(fresh)
+                            reused_replacements = fresh_replacements
+                            reused_protocol = fresh_protocol
+                    cached_system = list(reused_prompt)
+                    self._system_prompt_cache = list(reused_prompt)
+                    self._system_prompt_replacements_cache = dict(reused_replacements)
+                    loop_data.params_temporary["responses_prompt_replacements"] = dict(
+                        reused_replacements
+                    )
+                    # `_14_project_prompt` is the only writer of the protocol block and
+                    # does not run on a reuse hit; without this the request loses the
+                    # project instructions and the AGENTS.md chain while the cached
+                    # prompt still says to follow them.
+                    for _key in prompt_cache.PROTOCOL_PERSISTENT_KEYS:
+                        loop_data.protocol_persistent.pop(_key, None)
+                    loop_data.protocol_persistent.update(dict(reused_protocol))
+                    _pt("system reuse")
+                else:
+                    cached_system = await self.get_system_prompt(self.loop_data)
                 self._system_prompt_cache = list(cached_system)
+                # The three `system_prompt` extensions also populate
+                # `params_temporary["responses_prompt_replacements"]` via
+                # `responses_tools.register_prompt` (main -> native communication
+                # swap, tools -> blank the tool text, mcp -> MCP instructions).
+                # `start_prompt()` above POPS that key every iteration, and the
+                # inner loop clears `params_temporary` entirely, so a cache hit
+                # would skip the extensions and leave the dict EMPTY: the tools
+                # prompt stops being blanked and the native/MCP replacements
+                # vanish from the real request. Measured: 2 entries on
+                # iteration 1, 0 on a cache hit. Cache them with the prompt.
+                self._system_prompt_replacements_cache = dict(
+                    loop_data.params_temporary.get("responses_prompt_replacements") or {}
+                )
+                prompt_cache.store_reused_system_prompt(
+                    self,
+                    self._system_prompt_cache,
+                    self._system_prompt_replacements_cache,
+                    protocol=dict(
+                        getattr(loop_data, "protocol_persistent", None) or {}
+                    ),
+                    signature=_reuse_sig,
+                )
+            else:
+                cached_replacements = getattr(
+                    self, "_system_prompt_replacements_cache", None
+                )
+                if cached_replacements:
+                    loop_data.params_temporary["responses_prompt_replacements"] = dict(
+                        cached_replacements
+                    )
             loop_data.system = list(cached_system)
             _pt("system done")
             loop_data.history_output = self.history.output()
@@ -1193,17 +1415,31 @@ class Agent:
                 "\n\n".join(loop_data.system), language="json"
             )
 
-            # join protocol and extras
+            # Provider prompt caching is prefix-based: everything after the first
+            # byte that differs is re-processed. Protocol renders BEFORE the
+            # history, so it is inside the cached prefix on every turn; extras
+            # renders AFTER the history, so anything stable left there is paid for
+            # again on each call. Measured on this tree: extras carried ~12.6 KB of
+            # stable state (`project_file_structure` 8.8 KB, `durable_rules` 3 KB)
+            # behind the appended message, i.e. re-billed every turn.
+            #
+            # Stable extras therefore move into the protocol block. Only genuinely
+            # per-call values stay after the history, and they are ordered last so
+            # they are the only uncached tail.
+            _protocol_values, _volatile_extras = split_context_values(
+                {**loop_data.protocol_persistent, **loop_data.protocol_temporary},
+                {**loop_data.extras_persistent, **loop_data.extras_temporary},
+            )
             protocol = self._build_context_message(
                 "agent.context.protocol.md",
                 "protocol",
-                {**loop_data.protocol_persistent, **loop_data.protocol_temporary},
+                _protocol_values,
                 include_empty=False,
             )
             extras = self._build_context_message(
                 "agent.context.extras.md",
                 "extras",
-                {**loop_data.extras_persistent, **loop_data.extras_temporary},
+                _volatile_extras,
                 include_empty=True,
             )
             loop_data.protocol_temporary.clear()
@@ -1236,7 +1472,17 @@ class Agent:
         # compaction and the UI read it once per turn — and later iterations
         # scale the chars-per-token ratio measured on it.
         if loop_data.iteration <= 0 or not getattr(self, "_prompt_token_ratio", None):
-            prompt_tokens = tokens.approximate_prompt_tokens(full_text)
+            # The count itself lives in `tokens.prompt_token_count` so the test
+            # exercises the same code path instead of a copy. It reuses the previous
+            # prompt's count when this prompt is a pure append (~5 ms vs ~86 ms) and
+            # full-encodes for any other shape. `_prompt_token_count` holds the
+            # previous role="system" text plus its RAW count; it is intentionally
+            # NOT cleared per turn, because the previous turn's prompt is exactly
+            # what makes the append fast. The text is the same object as
+            # `ctx_window["text"]`, so this keeps no extra copy alive.
+            previous = getattr(self, "_prompt_token_count", None)
+            prompt_tokens, raw_tokens = tokens.prompt_token_count(previous, full_text)
+            self._prompt_token_count = (full_text, raw_tokens)
             self._prompt_token_ratio = (
                 prompt_tokens / len(full_text) if full_text else 0.0
             )
@@ -1982,10 +2228,16 @@ class Agent:
                     _settings.get_settings().get("agent_parallel_tools", True)
                 )
             resolved: list[Any] | None = None
+            # `code_execution_tool` is NOT in the default list any more: it holds a
+            # per-(context, session) lock for the whole call, so same-session calls
+            # serialise on that lock while different sessions run concurrently.
+            # Keeping it here forced the entire batch to the sequential loop, which
+            # blocked 75 % of real native batches. `response` must stay (it ends the
+            # loop) and `scheduler` mutates global task state.
             sequential_tools = {
                 item.strip()
                 for item in _os.environ.get(
-                    "A0_SEQUENTIAL_TOOLS", "response,scheduler,code_execution_tool"
+                    "A0_SEQUENTIAL_TOOLS", "response,scheduler"
                 ).split(",")
                 if item.strip()
             }
@@ -3007,7 +3259,7 @@ class Agent:
                 continue
 
         tool_class = classes[0] if classes else Unknown
-        return tool_class(
+        tool = tool_class(
             agent=self,
             name=name,
             method=method,
@@ -3016,6 +3268,9 @@ class Agent:
             loop_data=loop_data,
             **kwargs,
         )
+        if classes:
+            tool._tool_source_path = path
+        return tool
 
 
 def re_search_session_id(text: str) -> str:

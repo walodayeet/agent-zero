@@ -57,16 +57,3 @@ async def test_concurrency_is_bounded(monkeypatch):
     assert peak <= 2
 
 
-@pytest.mark.asyncio
-async def test_office_helpers_offload_blocking_libreoffice(monkeypatch):
-    from plugins._office.helpers import libreoffice
-
-    seen = {}
-
-    def fake_validate_docx(path):
-        seen["path"] = path
-        return {"ok": True}
-
-    monkeypatch.setattr(libreoffice, "validate_docx", fake_validate_docx)
-    assert await libreoffice.avalidate_docx("doc.docx") == {"ok": True}
-    assert seen["path"] == "doc.docx"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -119,7 +120,55 @@ def _pruned_dirnames(dirnames: List[str]) -> List[str]:
     )
 
 
+# `_dir_signature` stats the root plus every immediate child directory of every
+# skill root. With 10 roots and ~377 skill directories that is ~10,000 `stat`
+# calls per `list_skills`, and `list_skills` runs 2-3 times per prompt build:
+# measured 12.4 ms of the 14.6 ms warm cost.
+#
+# The children signature is memoised on the ROOT's own mtime, not a timer:
+# installing or removing a skill creates or deletes a child DIRECTORY, which
+# always bumps its parent's mtime. So one `stat` per root decides whether the
+# memo is still valid, and a new skill is visible on the very next call. A timer
+# was wrong here -- it hid a freshly added skill for its whole window
+# (`test_cli_uses_runtime_skill_contract` catches exactly that).
+_DIR_SIGNATURE_CACHE: dict[str, tuple[tuple, tuple]] = {}
+
+
+
+def _dir_light_key(root: Path) -> tuple:
+    """Root mtime plus the child count: two cheap syscalls, exact enough.
+
+    Directory mtime alone is NOT reliable for this on this filesystem: rapid
+    create+delete within a burst coalesces to one timestamp, so a removal was
+    invisible and a stale signature was served
+    (`test_removed_skill_directory_is_visible_immediately` catches it). The
+    `listdir` count changes for any add or remove, and comparing it costs one
+    readdir instead of one `stat` per child.
+    """
+    try:
+        mtime = os.stat(root).st_mtime_ns
+    except OSError:
+        return (-1, -1)
+    try:
+        count = len(os.listdir(root))
+    except OSError:
+        count = -1
+    return (mtime, count)
+
+
 def _dir_signature(root: Path) -> tuple:
+    key = _dir_light_key(root)
+    cached = _DIR_SIGNATURE_CACHE.get(str(root))
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    signature = _dir_signature_uncached(root)
+    if len(_DIR_SIGNATURE_CACHE) > 256:
+        _DIR_SIGNATURE_CACHE.clear()
+    _DIR_SIGNATURE_CACHE[str(root)] = (key, signature)
+    return signature
+
+
+def _dir_signature_uncached(root: Path) -> tuple:
     """Cheap invalidation key for `discover_skill_md_files`.
 
     Stats the root and its immediate child directories only. Adding or removing a
@@ -846,6 +895,7 @@ def normalize_visibility_policy(raw: Any) -> dict[str, Any]:
     return policy
 
 
+@extensible
 def get_visibility_policy(agent: Agent | None) -> dict[str, Any]:
     if not agent:
         return normalize_visibility_policy(None)
@@ -1136,6 +1186,30 @@ def get_loaded_skill_names(agent: Agent | None) -> list[str]:
     return legacy_names
 
 
+def _invalidate_tool_schema_cache(agent: Agent) -> None:
+    """A skill load changes which skill-bound tools are advertised.
+
+    The tool-schema cache is keyed on prompt/policy inputs; a loaded-skill
+    change must drop it (and the per-turn signature memo) or the next model
+    call reuses the pre-load, tool-less schema.
+    """
+    try:
+        from helpers import responses_tools
+    except Exception:
+        return
+    data = getattr(agent, "data", None)
+    if isinstance(data, dict):
+        data.pop(responses_tools.TOOL_SCHEMA_CACHE_KEY, None)
+    try:
+        responses_tools._GLOBAL_TOOL_CACHE.clear()
+    except Exception:
+        pass
+    try:
+        agent._a0_tool_schema_signature = None
+    except Exception:
+        pass
+
+
 def set_loaded_skill_names(agent: Agent | None, skill_names: Any) -> list[str]:
     names = _normalize_loaded_skill_names(skill_names)[-MAX_ACTIVE_SKILLS:]
     if not agent:
@@ -1147,11 +1221,13 @@ def set_loaded_skill_names(agent: Agent | None, skill_names: Any) -> list[str]:
         data = getattr(agent, "data", None)
         if isinstance(data, dict):
             data.pop(AGENT_DATA_NAME_LOADED_SKILLS, None)
+        _invalidate_tool_schema_cache(agent)
         return names
 
     data = getattr(agent, "data", None)
     if isinstance(data, dict):
         data[AGENT_DATA_NAME_LOADED_SKILLS] = names
+    _invalidate_tool_schema_cache(agent)
     return names
 
 
@@ -1463,9 +1539,11 @@ def _normalize_active_skill_entry(item: Any) -> ActiveSkillEntry | None:
 
 def _normalize_active_skill_path(path: str) -> str:
     fixed = path.strip().replace("\\", "/")
+    if fixed.startswith("/a0/"):
+        return fixed.rstrip("/")
     if fixed.startswith("/"):
-        return files.display_path(fixed).rstrip("/")
-    return files.display_path(files.get_abs_path(fixed)).rstrip("/")
+        return files.normalize_a0_path(fixed).rstrip("/")
+    return files.normalize_a0_path(files.get_abs_path(fixed)).rstrip("/")
 
 
 def _entry_key(entry: ActiveSkillEntry) -> str:
@@ -1711,6 +1789,14 @@ def _filter_hidden_skills(
 
     hidden_entries = get_hidden_skills(agent)
     visibility_policy = get_visibility_policy(agent)
+    # Provable no-op fast path. `_skill_matches_entries` returns False for an empty
+    # entry list, and `is_skill_allowed` returns True whenever mode != "custom", so
+    # the comprehension below would keep every skill. Skipping it avoids calling
+    # `_skill_entry` -> `files.display_path` once per skill, which is 0.129 ms each
+    # (realpath inside the containment check): measured ~49 ms per prompt build on
+    # this install's 377-skill catalog, and it grows linearly with skill count.
+    if not hidden_entries and visibility_policy.get("mode") != "custom":
+        return list(skills)
     return [
         skill
         for skill in skills

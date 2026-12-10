@@ -92,6 +92,9 @@ export async function sendMessage(options = {}) {
   try {
     const hasProvidedMessage = Object.prototype.hasOwnProperty.call(options, "message");
     let message = String(hasProvidedMessage ? options.message : inputStore.message).trim();
+    if (!options.attachments && attachmentsStore.pendingFiles) {
+      if (!(await inputStore.waitForPendingFiles(message))) return false;
+    }
     let attachmentsWithUrls = options.attachments || attachmentsStore.getAttachmentsForSending();
     let hasAttachments = attachmentsWithUrls.length > 0;
 
@@ -121,9 +124,15 @@ export async function sendMessage(options = {}) {
         return;
       }
 
-      // Sending a message is an explicit user intent to go to the bottom
-      msgs.scrollOnNextProcessGroup();
-      forceScrollChatToBottom();
+      // Sending a message is an explicit intent to see the reply -- but not at the
+      // cost of yanking a reader who is still scrolled up through earlier output.
+      // `scrollOnNextProcessGroup` already re-arms follow-tail when the new group
+      // is created, so the reply is followed from there. Only jump now when the
+      // reader was at (or near) the tail.
+      if (!msgs.isMessageWindowPinnedUp()) {
+        msgs.scrollOnNextProcessGroup();
+        forceScrollChatToBottom();
+      }
 
       let response;
 
@@ -440,9 +449,11 @@ export async function applySnapshot(snapshot, options = {}) {
   // so the mismatch is expected and should not trigger a second state_request/poll.
   if (lastLogGuid != snapshot.log_guid) {
     if (lastLogGuid) {
+      modelGateStore.resetContext(snapshot.context);
       msgs.resetMessageRenderState();
       lastLogVersion = 0;
       lastLogStart = 0;
+      lastSpokenNo = 0;
       lastLogGuid = snapshot.log_guid;
       if (typeof onLogGuidReset === "function") {
         await onLogGuidReset();
@@ -453,6 +464,26 @@ export async function applySnapshot(snapshot, options = {}) {
     lastLogVersion = 0;
     lastLogStart = 0;
     lastLogGuid = snapshot.log_guid;
+  }
+
+  // A response row's completion is a SAME-`no` update push. If that push is ever
+  // missed (dropped frame, skipped poll, tab returned to after the turn), the row
+  // keeps `finished: false` and the answer stays raw `pre-wrap` text until a
+  // reload -- the reported "markdown needs a refresh". The snapshot itself says
+  // whether a turn is live, so settle stale rows here BEFORE they are rendered:
+  // rendering runs before `updateProgress`, so a DOM-flag check inside the
+  // renderer would still read the previous turn's flag on the final push.
+  const snapshotTurnActive =
+    typeof snapshot.turn_active === "boolean"
+      ? snapshot.turn_active
+      : Boolean(snapshot.log_progress_active);
+  if (!snapshotTurnActive && Array.isArray(snapshot.logs)) {
+    for (const row of snapshot.logs) {
+      if (row?.type !== "response") continue;
+      const kvps = row.kvps;
+      if (!kvps || kvps.finished !== false) continue;
+      row.kvps = { ...kvps, finished: true };
+    }
   }
 
   // Merge whenever the snapshot actually carries rows, even if its version
@@ -661,19 +692,39 @@ function updateProgress(progress, active) {
   inputStore.progressActive = !!active;
 
   // Authoritative "the agent is still working" flag for the transcript: the
-  // process-group header must not render END while a turn is live. It keyed off
-  // "a response bubble exists", which flipped to END 1.7 s in while steps kept
-  // arriving for another 13 s.
+  // process-group header must not render END while a turn is live, and must
+  // repaint when the turn ends (no step is drawn on that transition). It keyed
+  // off "a response bubble exists", which flipped to END 1.7 s in while steps
+  // kept arriving for another 13 s.
   const historyEl = document.getElementById("chat-history");
   if (historyEl) {
     if (active) {
       historyEl.dataset.turnActive = "1";
     } else {
       delete historyEl.dataset.turnActive;
-      // No step is drawn on the turn-end transition, so nothing would repaint the
-      // header: settle it here so the group shows its END badge, real step count
-      // and duration instead of the last step's badge.
-      msgs.refreshProcessGroupCompletion();
+      try {
+        // Self-heal a dropped completion push. The response row's `finished: true`
+        // arrives as a SAME-`no` update; if that push was lost, the row is still
+        // flagged streaming and the answer shows raw `pre-wrap` text. The turn just
+        // ended, so any such row is stale -- re-render it through the finished path.
+        // This only fires on the turn-end transition, never on a live push, so a
+        // running turn keeps its streaming text (no markdown flicker, no O(n)
+        // reparse per delta).
+        msgs.healStaleStreamingRows();
+        // `data-turn-active` was just deleted, so the promoted "Reasoning" row no
+        // longer belongs in the transcript. Delete exactly those rows: a full
+        // `rerenderVisibleMessages()` here sets `forceMassRender`, which bypasses
+        // the reuse cache and re-parses every visible answer (890 KB on a large
+        // chat) on every turn end. `turnLive` stays in the render signature so any
+        // later rebuild also renders correctly.
+        msgs.dropLiveReasoningRows();
+        // No step is drawn on the turn-end transition, so nothing would repaint the
+        // header: settle it here so the group shows its END badge, real step count
+        // and duration instead of the last step's badge.
+        msgs.refreshProcessGroupCompletion();
+      } catch (_error) {
+        /* transcript not mounted yet */
+      }
     }
   }
 
@@ -682,7 +733,6 @@ function updateProgress(progress, active) {
     progress: plainText,
     active: !!active,
   });
-
   // Apply shimmer class to the textarea when active
   const chatInputEl = document.getElementById("chat-input");
   if (chatInputEl) {
@@ -810,8 +860,8 @@ function removeClassFromElement(element, className) {
   element.classList.remove(className);
 }
 
-export function justToast(text, type = "info", timeout = 5000, group = "") {
-  notificationStore.addFrontendToastOnly(type, text, "", timeout / 1000, group);
+export function justToast(text, type = "info", timeout = 5000, group = "", copyable = true) {
+  notificationStore.addFrontendToastOnly(type, text, "", timeout / 1000, group, undefined, copyable);
 }
 globalThis.justToast = justToast;
 

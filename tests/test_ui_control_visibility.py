@@ -121,22 +121,13 @@ def test_canvas_visibility_and_rail_position_behavior() -> None:
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-// Shared so the sandbox (global listeners) and the drag handle observe the same events.
-const listeners = new Map();
 function load(path, context = {}) {
   const source = fs.readFileSync(path, 'utf8')
     .replace(/^import [\s\S]*?;\n/gm, '')
     .replace(/export const store = createStore[^;]+;/, '')
     .replace(/export \{ store \};/, '');
   return vm.runInNewContext(source + '\nmodel;', {
-    console, createStore: (_, model) => model,
-    AbortController, setTimeout, clearTimeout,
-    addEventListener: (type, fn, opts) => {
-      listeners.set(type, fn);
-      opts?.signal?.addEventListener?.('abort', () => listeners.delete(type));
-    },
-    removeEventListener: type => listeners.delete(type),
-    ...context,
+    console, createStore: (_, model) => model, ...context,
   });
 }
 const preferences = load('webui/components/sidebar/bottom/preferences/preferences-store.js');
@@ -146,7 +137,14 @@ preferences.registerUiControlVisibility('canvas:files');
 assert.equal(preferences.isUiControlVisible('canvas:files'), false);
 assert.equal(preferences.uiVisibilitySnapshot()['canvas:unavailable'].desktop, false);
 const local = new Map();
+const listeners = new Map();
+const addListener = (type, fn, { signal }) => {
+  listeners.set(type, fn);
+  signal.addEventListener('abort', () => listeners.delete(type), { once: true });
+};
 const canvas = load('webui/components/canvas/right-canvas-store.js', {
+  AbortController,
+  addEventListener: addListener,
   preferencesStore: preferences,
   chatsStore: { selected: 'test' },
   normalizeSurfaceId: id => String(id || ''),
@@ -189,29 +187,29 @@ const handle = {
   closest: () => ({getBoundingClientRect: () => ({top: 200, height: 200})}),
   setPointerCapture() {},
   hasPointerCapture: () => false,
-  releasePointerCapture() {},
-  addEventListener: (type, fn) => listeners.set(type, fn),
+  addEventListener: addListener,
   removeEventListener: type => listeners.delete(type),
 };
 canvas._rootElement = {getBoundingClientRect: () => ({top: 0, height: 800})};
 canvas.startRailDrag({button: 0, clientY: 210, pointerId: 1, currentTarget: handle, preventDefault() {}});
-listeners.get('pointermove')({clientY: -1000});
-const topPosition = canvas.railPosition;
-assert.ok(topPosition >= 0 && topPosition <= 1);
-listeners.get('pointermove')({clientY: 2000});
-assert.ok(canvas.railPosition >= topPosition && canvas.railPosition <= 1);
+listeners.get('pointermove')({clientY: -1000, pointerId: 1, buttons: 1});
+assert.equal(canvas.railPosition, 108 / 800);
+listeners.get('pointermove')({clientY: 2000, pointerId: 1, buttons: 1});
+assert.equal(canvas.railPosition, 692 / 800);
 listeners.get('lostpointercapture')();
-// Module-level listeners (resize) stay; the drag handlers must be released.
-assert.equal(listeners.has('pointercancel'), false);
+assert.equal(listeners.size, 0);
 (async () => {
-  let modalId;
-  canvas.openModalSurface = async id => { modalId = id; return true; };
+  let modalOpens = 0;
+  canvas.showModal = async () => { modalOpens++; canvas.isDetached = true; return true; };
   await canvas.open('files');
-  assert.equal(modalId, 'files');
+  assert.equal(modalOpens, 1);
+  assert.equal(canvas.activeSurfaceId, 'files');
   assert.equal(canvas.isOpen, false);
   await canvas.open('browser');
-  assert.equal(canvas.isOpen, true);
-  canvas.isOpen = false;
+  assert.equal(canvas.activeSurfaceId, 'browser');
+  assert.equal(canvas.isDetached, true);
+  assert.equal(canvas.isOpen, false);
+  canvas.isDetached = false;
   preferences.setUiVisibility(Object.fromEntries(canvas.surfaces.map(s =>
     [`canvas:${s.id}`, {mobile: false, desktop: false}])));
   assert.equal(await canvas.toggleCanvas(), false);
@@ -247,4 +245,4 @@ assert.equal(observer.disconnected, true);
 assert.equal(scrolled.top, 688);
 assert.equal(scrolled.behavior, 'instant');
 """
-    subprocess.run(["node"], input=script, cwd=ROOT, check=True, text=True)
+    subprocess.run(["node", "-e", script], cwd=ROOT, check=True, text=True)

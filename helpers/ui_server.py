@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
+from contextlib import asynccontextmanager
 from datetime import timedelta
 import asyncio
 import gzip
+import importlib
 import zlib
 import json
 import logging
@@ -35,6 +37,7 @@ from helpers.extension import extensible, get_webui_extension_manifest
 from helpers.files import get_abs_path
 from helpers.print_style import PrintStyle
 from helpers.server_startup import StartupMonitor
+from helpers.socket_api import socket_lifespan
 from helpers.ui_bundler import (
     get_ui_asset_bundle,
     serialize_ui_asset_bundle,
@@ -162,20 +165,20 @@ class LazyAsgiApp:
 
     async def __call__(self, scope, receive, send):
         if self._app is None:
-            self._app = self._factory()
+            # Import off the event loop: these modules are heavy and their
+            # first import used to stall the server's main thread.
+            self._app = await asyncio.to_thread(self._factory)
         await self._app(scope, receive, send)
 
 
 def mcp_asgi_app():
-    from helpers import mcp_server
-
-    return mcp_server.DynamicMcpProxy.get_instance()
+    module = importlib.import_module("helpers.mcp_server")
+    return module.DynamicMcpProxy.get_instance()
 
 
 def a2a_asgi_app():
-    from helpers import fasta2a_server
-
-    return fasta2a_server.DynamicA2AProxy.get_instance()
+    module = importlib.import_module("helpers.fasta2a_server")
+    return module.DynamicA2AProxy.get_instance()
 
 
 def gzip_asgi(app):
@@ -266,6 +269,16 @@ class UiServerRuntime:
             SESSION_COOKIE_NAME="session_" + runtime.get_persistent_id(),
             SESSION_COOKIE_SAMESITE="Lax",
             SESSION_PERMANENT=True,
+            # Default True re-signs and re-sets the session cookie on EVERY
+            # response. During page load dozens of CSRF-protected GETs fire at
+            # once; any that arrive before /api/csrf_token has stored the token
+            # write back a TOKENLESS cookie, and whichever response lands last
+            # wins -- clobbering the good cookie and 403'ing the whole batch
+            # (61 failures per first load, reproduced). The token never needs
+            # refreshing, so stop rewriting the cookie per response. Expires is
+            # still emitted from PERMANENT_SESSION_LIFETIME, so autologin keeps
+            # its 30-day window.
+            SESSION_REFRESH_EACH_REQUEST=False,
             # Autologin is the point: a 1-day lifetime silently logged the
             # Launcher desktop app out every day. Override with
             # A0_SESSION_LIFETIME_DAYS when a shorter window is wanted.
@@ -404,7 +417,13 @@ class UiServerRuntime:
         )
         self._transport_registered = True
 
-    def build_asgi_app(self, startup_monitor: StartupMonitor):
+    def build_asgi_app(self, startup_monitor: StartupMonitor, extra_routes=()):
+        @asynccontextmanager
+        async def lifespan(app):
+            async with startup_monitor.lifespan()(app):
+                async with socket_lifespan(self.webapp, self.lock):
+                    yield
+
         with startup_monitor.stage("wsgi.middleware.create"):
             wsgi_app = WSGIMiddleware(self.webapp)
 
@@ -417,11 +436,12 @@ class UiServerRuntime:
         with startup_monitor.stage("starlette.app.create"):
             starlette_app = Starlette(
                 routes=[
+                    *extra_routes,
                     Mount("/mcp", app=mcp_app),
                     Mount("/a2a", app=a2a_app),
                     Mount("/", app=wsgi_app),
                 ],
-                lifespan=startup_monitor.lifespan(),
+                lifespan=lifespan,
             )
             compressed_http_app = gzip_asgi(starlette_app)
 
@@ -644,11 +664,45 @@ class UiRouteHandlers:
             files.get_abs_path(files.USER_DIR, "extensions/webui"), asset_path
         )
 
+    def _serve_asset_within(self, path: str, roots: list[str]):
+        """Check containment, then open THAT validated file and serve the handle.
+
+        `is_in_dir` resolves symlinks, but `send_file(path)` re-resolves them
+        later: a link swapped in between the check and the open is served. Open
+        once, with `O_NOFOLLOW` on the final component, and hand the descriptor to
+        `send_file`, so the object validated is the object sent.
+        """
+        if not any(files.is_in_dir(path, root) for root in roots):
+            return Response("Access denied", 403)
+        try:
+            real = os.path.realpath(path)
+            if not any(files.is_in_dir(real, root) for root in roots):
+                return Response("Access denied", 403)
+            # A directory inside the root passes containment; opening it would
+            # hand a directory fd to `send_file` (IsADirectoryError -> 500). The
+            # original plugin route 404s a non-file, so keep that contract.
+            if not os.path.isfile(real):
+                return Response("Asset not found", 404)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(real, flags)
+        except FileNotFoundError:
+            return Response("Asset not found", 404)
+        except OSError:
+            return Response("Access denied", 403)
+        # `send_file` on a file OBJECT cannot guess a MIME type (no filename), and
+        # raises TypeError. Derive it from the validated path.
+        import mimetypes
+
+        mimetype, _ = mimetypes.guess_type(real)
+        return send_file(
+            os.fdopen(fd, "rb"),
+            mimetype=mimetype or "application/octet-stream",
+            download_name=os.path.basename(real),
+        )
+
     def _serve_extension_asset(self, extension_dir, asset_path):
         path = files.get_abs_path(extension_dir, asset_path)
-        if not files.is_in_dir(path, extension_dir):
-            return Response("Access denied", 403)
-        return send_file(path)
+        return self._serve_asset_within(path, [extension_dir])
 
     @extensible
     async def _serve_plugin_asset(self, plugin_name, asset_path):
@@ -663,15 +717,9 @@ class UiRouteHandlers:
             webui_dir = files.get_abs_path(plugin_dir, "webui")
             webui_extensions_dir = files.get_abs_path(plugin_dir, "extensions/webui")
 
-            if not files.is_in_dir(str(asset_file), str(webui_dir)) and not files.is_in_dir(
-                str(asset_file), str(webui_extensions_dir)
-            ):
-                return Response("Access denied", 403)
-
-            if not files.is_file(asset_file):
-                return Response("Asset not found", 404)
-
-            return send_file(str(asset_file))
+            return self._serve_asset_within(
+                str(asset_file), [str(webui_dir), str(webui_extensions_dir)]
+            )
         except Exception as e:
             PrintStyle.error(f"Error serving plugin asset: {e}")
             return Response("Error serving asset", 500)

@@ -445,8 +445,9 @@ def register_ws_namespace(
 
         # Check user api/<path>.py
         if handler_cls is None:
-            user_file = files.get_abs_path(files.USER_DIR, f"api/{path}.py")
-            if files.exists(user_file):
+            user_api_dir = files.get_abs_path(files.USER_DIR, "api")
+            user_file = files.get_abs_path(user_api_dir, f"{path}.py")
+            if files.is_in_dir(user_file, user_api_dir) and files.exists(user_file):
                 classes = load_classes_from_file(user_file, WsHandler)
                 if classes:
                     handler_cls = classes[0]
@@ -458,8 +459,14 @@ def register_ws_namespace(
                 _, plugin_name, handler_name = parts
                 plugin_dir = plugins.find_plugin_dir(plugin_name)
                 if plugin_dir:
-                    plugin_file = Path(plugin_dir) / "api" / f"{handler_name}.py"
-                    if plugin_file.is_file():
+                    api_root = Path(plugin_dir) / "api"
+                    plugin_file = api_root / f"{handler_name}.py"
+                    # Same containment requirement as the HTTP dispatcher: a
+                    # `..` handler name would import (and execute) an arbitrary
+                    # file. The user-api branch above had no containment either.
+                    safe = files.is_in_dir(str(plugin_file), str(api_root))
+                    handler_name_ok = ".." not in Path(handler_name).parts
+                    if safe and handler_name_ok and plugin_file.is_file():
                         classes = load_classes_from_file(str(plugin_file), WsHandler)
                         if classes:
                             handler_cls = classes[0]

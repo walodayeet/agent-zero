@@ -43,7 +43,10 @@ class BrowserContextExtras(Extension):
             return
 
         try:
-            listing = await runtime.call("list", restore=False, touch=False)
+            # v3's browser guest takes no restore/touch options on `list`; the
+            # outer client already short-circuits the idle case without starting
+            # a browser.
+            listing = await runtime.call("list")
         except Exception:
             return
 

@@ -349,9 +349,10 @@ def parse_arguments(raw_arguments: Any) -> dict[str, Any]:
     """Decode tool-call arguments, tolerating double-encoded JSON.
 
     Some gateways return `arguments` as a JSON string of a JSON string. Decoding
-    once yields a `str`, which used to be wrapped as `{"arguments": "..."}` — the
-    tool then ran with no real arguments (step heading "… - unknown", empty args).
-    Decode repeatedly (up to 3 levels) before giving up.
+    once yields a `str`, which then gets wrapped as `{"arguments": "..."}` — the
+    tool runs with no real arguments (empty step heading, empty args). This
+    matters beyond dispatch: `function_calls_text` re-serialises the parsed dict
+    into history, so an undecoded layer there corrupts the recorded turn too.
     """
     if isinstance(raw_arguments, dict):
         parsed: Any = raw_arguments
@@ -363,12 +364,10 @@ def parse_arguments(raw_arguments: Any) -> dict[str, Any]:
     else:
         parsed = {"arguments": raw_arguments}
 
-    # Decode until the value stops being a string -- no guessed depth. Both layer
-    # shapes must re-loop, so there is ONE path, not a brace/brace-less pair:
-    #   '"{\"a\":1}"'  quoted JSON string  (brace-less first char)
-    #   '{"a":1}'        JSON object text   (brace first char)
-    # A brace-only guard stopped one layer short on the quoted form, which is how
-    # a doubly-encoded payload reached the tool with no arguments at all.
+    # Both layer shapes must re-loop, so there is ONE path, not a brace/brace-less
+    # pair:  '"{\"a\":1}"'  quoted JSON string (brace-less first char)
+    #        '{"a":1}'      JSON object text    (brace first char)
+    # A brace-only guard stopped one layer short on the quoted form.
     for _ in range(12):
         if not isinstance(parsed, str):
             break
@@ -380,7 +379,7 @@ def parse_arguments(raw_arguments: Any) -> dict[str, Any]:
         except Exception:
             break
         if decoded == parsed:
-            break            # no progress; stop rather than spin
+            break  # no progress; stop rather than spin
         parsed = decoded
 
     if isinstance(parsed, str):
@@ -397,23 +396,42 @@ ENVELOPE_ARGUMENT_TOOLS = frozenset({"task"})
 def _decode_arguments_string(value: str) -> Any:
     """Decode an arguments payload serialized as text.
 
+    Layers can be brace-starting JSON (``'{"a":1}'``) OR a quoted JSON string
+    (``'"{\\"a\\":1}"'``) whose first character is a quote. A brace-only guard
+    stopped one layer short on the quoted form, so a doubly-encoded payload
+    reached the tool with no arguments. Peel until a dict appears (bounded).
+
     Strict JSON first; fall back to the dirty parser because multi-line shell
     commands arrive with raw newlines and trailing braces that json.loads rejects.
-    Returns ``None`` when the payload is not an object.
+    Returns ``None`` when the payload never resolves to an object.
     """
     text = value.strip()
-    if not text or not text.startswith("{"):
+    if not text:
         return None
-    try:
-        parsed = json.loads(text)
-    except Exception:
+    # Fast exit for text that cannot be JSON at any layer: a shell command, a
+    # file path, prose. Without it every such argument paid a json.loads plus a
+    # dirty-parser walk (~30 us) before falling through. A real layer always
+    # starts with '{' (object text) or '"' (a quoted JSON string).
+    if not text.startswith(("{", '"')):
+        return None
+    for _ in range(12):
         try:
-            from helpers.extract_tools import json_parse_dirty
-
-            parsed = json_parse_dirty(text)
+            parsed = json.loads(text)
         except Exception:
+            try:
+                from helpers.extract_tools import json_parse_dirty
+
+                parsed = json_parse_dirty(text)
+            except Exception:
+                return None
+        if isinstance(parsed, dict):
+            return parsed
+        if not isinstance(parsed, str) or parsed == text:
             return None
-    return parsed if isinstance(parsed, dict) else None
+        text = parsed.strip()
+        if not text:
+            return None
+    return None
 
 
 def unwrap_envelope_arguments(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:

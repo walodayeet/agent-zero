@@ -215,7 +215,6 @@ def test_streaming_filter_skips_username(tmp_path, monkeypatch):
 @pytest.mark.parametrize("content, comment", [
     ("TOKEN=abc#synthetic-tail", ""),
     ("TOKEN=#synthetic-tail", ""),
-    ("TOKEN= #synthetic-tail", ""),
     ('TOKEN=abc"def"#synthetic-tail', ""),
     ("TOKEN=abc'def'#synthetic-tail", ""),
     ("TOKEN=abc # note", " # note"),
@@ -237,6 +236,28 @@ def test_secret_comments_follow_dotenv_parsing(tmp_path, content, comment):
     assert masked == 'TOKEN="***"' + comment
     manager.save_secrets_with_merge(masked)
     assert manager.parse_env_content(path.read_text()) == original
+
+
+def test_empty_secret_value_is_dropped_from_the_prompt_alias_list(tmp_path):
+    """`TOKEN= #x` is a key with an EMPTY value, exactly as python-dotenv reads it.
+
+    An empty value has nothing to alias, so it never joins the prompt's secret
+    list; the key still round-trips through masking and save unchanged.
+    """
+    content = "TOKEN= #synthetic-tail"
+    path = tmp_path / "secrets.env"
+    path.write_text(content)
+    manager = secrets.SecretsManager(str(path))
+
+    assert manager.parse_env_content(content) == {"TOKEN": ""}
+    assert manager.get_secrets_for_prompt() == ""
+    masked = manager.get_masked_secrets()
+    assert masked == 'TOKEN="" #synthetic-tail'
+
+    # An empty value must still round-trip: masking and saving is a no-op, not a
+    # deletion of the key.
+    manager.save_secrets_with_merge(masked)
+    assert manager.parse_env_content(path.read_text()) == {"TOKEN": ""}
 
 
 @pytest.mark.parametrize("malformed", ['BAD="synthetic-unterminated', "bad key=synthetic-value"])

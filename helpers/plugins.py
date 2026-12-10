@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 import re, json, glob
+import sys
 import time
 from pathlib import Path
 from typing import (
@@ -76,6 +78,7 @@ class PluginMetadata(BaseModel):
     title: str = ""
     description: str = ""
     version: str = ""
+    a0_version: str | list[str] | None = None
     settings_sections: List[str] = Field(default_factory=list)
     per_project_config: bool = False
     per_agent_config: bool = False
@@ -132,15 +135,22 @@ def register_watchdogs():
 
     def on_plugin_change(events: list[WatchItem], frontend_reload: bool = True):
         plugin_names: list[str] = []
+        changed_paths = []
         for path, _event in events:
             path = path.replace("\\", "/")
             if "/plugins/" not in path:
                 continue
-            plugin_name = path.split("/plugins/", 1)[1].split("/", 1)[0]
+            plugin_name, _, asset = path.split("/plugins/", 1)[1].partition("/")
+            # Guest rootfs packages may also contain hooks.py or extensions/.
+            if not (asset.startswith("extensions/") or asset in {HOOKS_SCRIPT, '.toggle-0', '.toggle-1'}):
+                continue
+            changed_paths.append(path)
             if plugin_name and plugin_name not in plugin_names:
                 plugin_names.append(plugin_name)
+        if not changed_paths:
+            return
         print_style.PrintStyle.debug("Plugins watchdog triggered", plugin_names)
-        python_change = any(path.endswith('.py') for path, _event in events)
+        python_change = any(path.endswith('.py') for path in changed_paths)
         after_plugin_change(
             plugin_names or None,
             python_change=python_change,
@@ -148,6 +158,8 @@ def register_watchdogs():
         )
 
     relevant_patterns = ["**/extensions/**/*", TOGGLE_FILE_PATTERN, HOOKS_SCRIPT]
+    # Inotify reports a sandbox mount ACL change as "modified", even for untouched Python files.
+    content_events = ["create", "move", "delete", "close_write" if sys.platform.startswith("linux") else "modify"]
 
     # combine relevant patterns with base path
     def expand_patterns(base_path: str):
@@ -159,6 +171,7 @@ def register_watchdogs():
     # add watchdogs for plugin roots
     watchdog.add_watchdog(
         id="plugins_roots",
+        events=content_events,
         roots=get_plugin_roots(),
         patterns=[*expand_patterns("*/")],
         handler=on_plugin_change,
@@ -170,6 +183,7 @@ def register_watchdogs():
     # add watchdogs for plugin overrides in projects/plugins and projects/agents/plugins
     watchdog.add_watchdog(
         id="plugins_projects",
+        events=content_events,
         roots=[files.get_abs_path(projects.PROJECTS_PARENT_DIR)],
         patterns=[
             # The trailing "*" is the plugin directory: toggle files and hooks.py
@@ -184,6 +198,7 @@ def register_watchdogs():
     # add watchdogs for plugin overrides in /agents/plugins and /usr/agents/plugins
     watchdog.add_watchdog(
         id="plugins_agents",
+        events=content_events,
         roots=[
             files.get_abs_path(subagents.DEFAULT_AGENTS_DIR),
             files.get_abs_path(subagents.USER_AGENTS_DIR),
@@ -191,6 +206,17 @@ def register_watchdogs():
         patterns=[*expand_patterns(f"*/plugins/*/")],
         handler=lambda events: on_plugin_change(events, frontend_reload=False),
     )
+
+
+#: Bumped whenever plugin configuration is written. Consumers that memoise a
+#: resolved config for a turn include this in their key, because a save must be
+#: visible immediately: `save_plugin_config` deliberately does NOT call
+#: `after_plugin_change`, so no cache clear would otherwise reach them.
+_CONFIG_WRITE_VERSION = 0
+
+
+def get_config_write_version() -> int:
+    return _CONFIG_WRITE_VERSION
 
 
 @extension.extensible
@@ -221,17 +247,32 @@ def refresh_plugin_modules(plugin_names: list[str] | None = None):
 
 def clear_plugin_cache(plugin_names: list[str] | None = None):
     try:
-        from helpers import extension, prompt_cache, responses_tools
+        from helpers import extension, prompt_cache, responses_tools, ui_bundler
 
         extension.invalidate_subprocess_cache()
         responses_tools.clear_tool_cache()
         prompt_cache.bump_epoch()
+        # The bundler keeps module-level caches (asset roots, signature, signature
+        # paths) that `cache.clear` cannot reach. Without this, installing or
+        # toggling a plugin left its webui files out of the bundle until the
+        # daemon restarted.
+        ui_bundler.clear_bundle_caches()
     except Exception:
         pass
     _PLUGIN_META_CACHE.clear()
     areas = ["*(plugins)*", "*(extensions)*", "*(api)*"]
     for area in areas:
         cache.clear(area)
+
+    # The prompt cache is keyed on a fingerprint of plugin manifests and config,
+    # so a toggle/install must invalidate it explicitly: the memo lives on the
+    # agent, not in `helpers.cache`.
+    try:
+        from helpers import prompt_cache
+
+        prompt_cache.bump_epoch()
+    except Exception:
+        pass
 
     from helpers.ws_manager import send_data
 
@@ -698,6 +739,53 @@ def toggle_plugin(
     )
 
 
+def _merge_config_layers(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merge an override config over the declared defaults.
+
+    Lists and scalars are replaced wholesale (an empty list in config.json means
+    "no allowlist", not "inherit the default list"). Nested dicts merge key by
+    key so a partial `search: {...}` block keeps its other default fields.
+    """
+    merged: dict[str, Any] = dict(base or {})
+    for key, value in (override or {}).items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _merge_config_layers(current, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+# `default_config.yaml` is re-parsed on EVERY `get_plugin_config` call: 16 loads per
+# prompt build at 4.5 ms each (72 ms), measured by profiling a build and seeing
+# PyYAML's `check_printable` as the top self-time (2,620 `re.search` calls). The
+# file only changes when the plugin is edited, so the parse is cached on
+# (path, mtime_ns, size) -- exact invalidation, no TTL.
+_DEFAULTS_CACHE: dict[str, tuple[tuple, Any]] = {}
+
+
+def _read_plugin_defaults(default_path: str) -> Any:
+    try:
+        stat = os.stat(default_path)
+        key = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = None
+    if key is not None:
+        cached = _DEFAULTS_CACHE.get(default_path)
+        if cached is not None and cached[0] == key:
+            # Deep copy on EVERY return: callers merge into this dict and
+            # `_apply_defaults_from_env` mutates it, so handing out the cached
+            # object let one caller's edit leak into every later config read.
+            return copy.deepcopy(cached[1])
+    loader = json.loads if default_path.lower().endswith(".json") else yaml_helper.loads
+    loaded = loader(files.read_file(default_path))
+    if key is not None:
+        if len(_DEFAULTS_CACHE) > 256:
+            _DEFAULTS_CACHE.clear()
+        _DEFAULTS_CACHE[default_path] = (key, copy.deepcopy(loaded))
+    return loaded
+
+
 @extension.extensible
 def get_plugin_config(
     plugin_name: str,
@@ -725,22 +813,45 @@ def get_plugin_config(
     )
     file_path = file.get("path", "") if file else ""
 
-    # use default config if not found
+    # Layered config: default_config.yaml is the BASE, config.json is the
+    # OVERRIDE. A user config used to replace the defaults outright, so a
+    # one-key config.json silently disabled every other declared switch -- the
+    # plugin then reads `.get("enabled", False)` and sits inert with no error.
+    # Measured on this tree: 5 plugins, 44 declared keys invisible at runtime
+    # (a0_skill_evolve lost 18 of 19). Merge, never replace.
+    plugin_dir = find_plugin_dir(plugin_name)
+    defaults: dict[str, Any] | None = None
+    if plugin_dir:
+        default_path = files.get_abs_path(plugin_dir, CONFIG_DEFAULT_FILE_NAME)
+        if default_path and files.exists(default_path):
+            loaded = _read_plugin_defaults(default_path)
+            if isinstance(loaded, dict):
+                # Copy: `_apply_defaults_from_env` mutates, and callers merge into
+                # this dict, so the cached parse must stay pristine.
+                defaults = copy.deepcopy(loaded)
+                _apply_defaults_from_env(plugin_name, defaults)
+
     if not file_path:
-        plugin_dir = find_plugin_dir(plugin_name)
-        if not plugin_dir:
+        if defaults is None:
             return None
-        file_path = files.get_abs_path(plugin_dir, CONFIG_DEFAULT_FILE_NAME)
+        file_path = ""
         default_used = True
 
     result = None
     if file_path and files.exists(file_path):
+        # Reading the file is cheap; the expensive part was resolving its path on
+        # every call (~2500 `os.stat` for 20 lookups) plus the plugin hook.
         result = (
             json.loads if file_path.lower().endswith(".json") else yaml_helper.loads
         )(files.read_file(file_path))
 
-        if default_used:
-            _apply_defaults_from_env(plugin_name, result)
+    if defaults is not None and isinstance(result, dict):
+        result = _merge_config_layers(defaults, result)
+    elif defaults is not None and result is None:
+        result = defaults
+    elif defaults is not None:
+        # A scalar/None override: keep the defaults rather than losing every key.
+        result = defaults
 
     # call plugin hook to modify the standard result if needed
     result = call_plugin_hook(
@@ -814,6 +925,12 @@ def save_plugin_config(
     # or do standard load
     if new_settings is not None and file_path:
         files.write_file(file_path, json.dumps(new_settings))
+        # Bump the write version so per-turn config memos (which key on it) pick
+        # the new values up on the next read instead of serving the old one for
+        # the rest of the turn. `after_plugin_change` stays off on purpose: a
+        # config-only change should not purge every plugin module.
+        global _CONFIG_WRITE_VERSION
+        _CONFIG_WRITE_VERSION += 1
         # after_plugin_change([plugin_name]) # don't trigger when only config changes
 
 
@@ -842,7 +959,10 @@ def find_plugin_assets(
     results: list[PluginAssetFile] = []
 
     def _collect(path: str, proj: str, profile: str) -> bool:
-        is_glob = glob.has_magic(path)
+        # `glob.has_magic` is `re.search` over the whole path with a compiled
+        # pattern; measured 2,554 calls / 91 ms per prompt build, the single largest
+        # self-time. The check is exactly "contains * ? or [", so test that directly.
+        is_glob = any(ch in path for ch in "*?[")
         matched_paths = (
             files.find_existing_paths_by_pattern(path)
             if is_glob

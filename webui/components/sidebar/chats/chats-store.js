@@ -9,11 +9,12 @@ import {
   justToast,
   getConnectionStatus,
 } from "/index.js";
-import { store as notificationStore } from "/components/notifications/notification-store.js";
+import { store as notificationStore, toastFrontendNotice } from "/components/notifications/notification-store.js";
 import { store as sidebarStore } from "/components/sidebar/sidebar-store.js";
 import { store as tasksStore } from "/plugins/_scheduler/webui/sidebar/tasks-store.js";
 import { store as syncStore } from "/components/sync/sync-store.js";
 import { store as chatInputStore } from "/components/chat/input/input-store.js";
+import { store as modelGateStore } from "/components/chat/model-gate-store.js";
 
 const model = {
   contexts: [],
@@ -24,15 +25,22 @@ const model = {
   expandedParents: {},
   deletedContextIds: {},
 
-  // Mixed-offset ISO timestamps: compare parsed instants, never raw text.
-  // (A plain subtraction is a silent no-op on ISO strings.)
+  // Sidebar order is recency, not creation: a chat moves to the top when a turn
+  // runs in it. `last_message` is the server's serialized activity stamp; chats
+  // that never ran a turn (or carry the epoch fallback) use `created_at`.
+  // Mixed-offset ISO strings and numeric stamps both occur, so compare parsed
+  // instants — a plain subtraction is a silent no-op on ISO strings.
   compareNewestFirst(left, right) {
-    const key = (row) => {
-      const value = row?.created_at;
-      if (typeof value === "number") return value;
+    const instant = (value) => {
+      if (typeof value === "number") {
+        return Number.isFinite(value) && value > 0 ? value : 0;
+      }
+      if (typeof value !== "string" || !value.trim()) return 0;
       const parsed = Date.parse(value);
-      return Number.isFinite(parsed) ? parsed : 0;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
     };
+    // Array.prototype.sort is stable, so equal keys keep their incoming order.
+    const key = (row) => instant(row?.last_message) || instant(row?.created_at);
     return key(right) - key(left);
   },
 
@@ -103,14 +111,17 @@ const model = {
   // cannot observe: an `x-text="ageText(context)"` binding was evaluated once and
   // then froze until the row's own data changed. A coarse reactive tick makes the
   // binding re-evaluate without rebuilding the row list.
-  _clockVersion: 0,
+  ageTick: 0,
   _clockTimer: null,
   AGE_TICK_MS: 15000,
 
   startAgeClock() {
     if (this._clockTimer || typeof setInterval !== "function") return;
     this._clockTimer = setInterval(() => {
-      this._clockVersion += 1;
+      // A hidden tab needs no age refresh; skipping the write also skips the
+      // digest that would otherwise re-evaluate every visible row.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      this.ageTick += 1;
     }, this.AGE_TICK_MS);
     this._clockTimer?.unref?.();
   },
@@ -190,6 +201,9 @@ const model = {
       } else {
         this.contexts = nextContexts;
       }
+      // Rebuild in the same place the contexts change: state pushes arrive many
+      // times per second, but the sort only runs when the row set really changed.
+      this.refreshChatRows();
     }
 
     // Keep selectedContext in sync when the currently selected context's
@@ -204,22 +218,75 @@ const model = {
 
   },
 
+  // Chat rows are grouped by parent once per serialized-contexts change, never per
+  // row binding: `hasChildren()` runs three times per row and `childContexts()` once
+  // per expanded row, so scanning the full list there was O(rows^2) — 344 chats meant
+  // ~355k iterations per Alpine digest and per age tick.
+  topContexts: [],
+  childRowsByParent: Object.create(null),
+  _lastTopRows: null,
+
+  /**
+   * Rebuild the materialized row lists: the top-level list the sidebar iterates and
+   * the parent→children map `hasChildren()`/`childContexts()` read. Called from
+   * `_applyContexts`, the delete paths, and an `x-effect` in the list template, so
+   * plugin row sorts (pins, folder order, filters) stay reactive.
+   */
+  refreshChatRows() {
+    // Read the ordering version so an `x-effect` refresh re-runs when a drag
+    // reorder changes order data without changing any context (a0_chat_actions
+    // bumps it via `bumpRowOrderVersion()`).
+    void sidebarStore.rowOrderVersion;
+    const top = [];
+    const byParent = Object.create(null);
+    for (const context of this.contexts || []) {
+      const parentId = context?.parent_context_id;
+      if (!parentId) top.push(context);
+      else (byParent[parentId] || (byParent[parentId] = [])).push(context);
+    }
+    const sortedTop = sidebarStore.sortRows("chat", top);
+    if (!this._sameRowList(this._lastTopRows, sortedTop)) {
+      this._lastTopRows = sortedTop;
+      this.topContexts = sortedTop;
+    }
+    for (const parentId of Object.keys(byParent)) {
+      byParent[parentId] = sidebarStore.sortRows("chat", byParent[parentId]);
+    }
+    if (!this._sameChildRows(this.childRowsByParent, byParent)) {
+      this.childRowsByParent = byParent;
+    }
+    return this.topContexts;
+  },
+
+  _sameRowList(left, right) {
+    if (!Array.isArray(left) || left.length !== right.length) return false;
+    for (let i = 0; i < right.length; i++) {
+      if (left[i] !== right[i]) return false;
+    }
+    return true;
+  },
+
+  _sameChildRows(left, right) {
+    const leftKeys = Object.keys(left || {});
+    const rightKeys = Object.keys(right || {});
+    if (leftKeys.length !== rightKeys.length) return false;
+    return rightKeys.every((key) => this._sameRowList(left[key], right[key]));
+  },
+
+  // Kept for plugin views (`_sidebar_folders`, `a0_shortcuts`) that ask the store
+  // directly. Those callers used to get a fresh array they could sort or filter.
   topLevelContexts() {
-    return sidebarStore.sortRows(
-      "chat",
-      this.contexts.filter((ctx) => !ctx?.parent_context_id),
-    );
+    return [...this.refreshChatRows()];
   },
 
   childContexts(parentId) {
-    return sidebarStore.sortRows(
-      "chat",
-      this.contexts.filter((ctx) => ctx?.parent_context_id === parentId),
-    );
+    const rows = this.childRowsByParent[parentId];
+    return rows ? [...rows] : [];
   },
 
   hasChildren(parentId) {
-    return this.contexts.some((context) => context.parent_context_id === parentId);
+    const rows = this.childRowsByParent[parentId];
+    return Boolean(rows && rows.length);
   },
 
   isExpanded(parentId) {
@@ -267,7 +334,7 @@ const model = {
   /** Compact age of the chat's last activity: 12s / 5m / 3h / 8d. */
   ageText(context) {
     // Read the tick so the binding stays reactive (see `startAgeClock`).
-    void this._clockVersion;
+    void this.ageTick;
     const raw = context?.last_message || context?.created_at;
     if (!raw) return "";
     const stamp = typeof raw === "number" ? raw : Date.parse(raw);
@@ -332,6 +399,9 @@ const model = {
     // selection while the HTTP request is in flight.
     this.deletedContextIds = { ...this.deletedContextIds, [id]: true };
     this.contexts = this.contexts.filter((context) => context.id !== id);
+    // `contextsJson` is only rewritten by `_applyContexts`, so the materialized
+    // row lists must be refreshed here by hand.
+    this.refreshChatRows();
 
     try {
       // Switch to another context if deleting current
@@ -355,6 +425,7 @@ const model = {
         this.contexts = [...this.contexts, removedContext].sort(
           this.compareNewestFirst,
         );
+        this.refreshChatRows();
       }
 
       console.error("Error deleting chat:", e);
@@ -389,6 +460,7 @@ const model = {
       await sendJsonData("/chat_reset", {
         context
       });
+      modelGateStore.resetContext(context);
 
       // Increment reset counter
       if (typeof globalThis.resetCounter === 'number') {
@@ -549,7 +621,8 @@ const model = {
     // Check connection status (avoid spamming requests when already disconnected)
     const connectionStatus = getConnectionStatus();
     if (connectionStatus === false) {
-      await notificationStore.frontendError(
+      await toastFrontendNotice(
+        "error",
         "Backend disconnected, cannot restart.",
         "Restart Error",
       );

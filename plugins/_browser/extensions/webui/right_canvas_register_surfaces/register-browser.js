@@ -92,6 +92,9 @@ export default async function registerBrowserSurface(canvas) {
     async cancelDockHandoff() {
       (await browserStore()).cancelSurfaceHandoff?.();
     },
+    async sendKeyboardInput(input) {
+      return (await browserStore()).sendSurfaceKeyboardInput?.(input);
+    },
     async open(payload = {}) {
       await waitForElement('[data-surface-id="browser"] .browser-panel');
       const panel = await waitForVisibleCanvasPanel('[data-surface-id="browser"] .browser-panel');

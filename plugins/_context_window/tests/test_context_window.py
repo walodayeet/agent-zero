@@ -137,6 +137,7 @@ async def test_api_returns_only_counts_and_display_flags(monkeypatch, display):
             "skills": 0,
             "mcp_tools": 0,
             "system_prompt": 0,
+            "protocol": 0,
             "extras": 0,
         },
         "provider_usage": {},
@@ -261,7 +262,7 @@ for (let mask = 0; mask < 16; mask++) {{
   payload.display = Object.fromEntries(keys.map((key, i) => [key, Boolean(mask & (1 << i))]));
   const value = await store.refresh("chat-1");
   assert.equal(value.hasBreakdown, Boolean(mask & 1));
-  assert.equal(value.rows.length, mask & 1 ? 7 : 0);
+  assert.equal(value.rows.length, mask & 1 ? 8 : 0);
   assert.equal(value.missingBreakdown, false);
   assert.equal(value.provider.price.hasData, Boolean(mask & 2));
   assert.equal(value.provider.cache.hasData, Boolean(mask & 4));
@@ -272,7 +273,7 @@ for (let mask = 0; mask < 16; mask++) {{
 }}
 delete payload.display;
 let value = await store.refresh("chat-1");
-assert.equal(value.rows.length, 7);
+assert.equal(value.rows.length, 8);
 assert.equal(value.provider.price.label, "$0.0275");
 assert.equal(value.provider.cache.label, "98%");
 assert.equal(value.provider.tokens, "100 → 10");
@@ -549,8 +550,13 @@ def test_prompt_fragment_cache_is_bounded_and_content_addressed(monkeypatch):
     assert calls == ["same prompt", "changed prompt"]
     cache = agent.data[usage.CACHE_KEY]
     assert len(cache) == 1
-    assert cache["prompt:system_tools"][1] == len("changed prompt")
-    assert all(len(value[0]) == 64 for value in cache.values())
+    entry = cache["prompt:system_tools"]
+    # Entries are dicts now so a pure append can reuse the cached prefix count:
+    # `len` + `digest` identify the text, `count` is its token count.
+    assert entry["count"] == len("changed prompt")
+    assert entry["len"] == len("changed prompt")
+    assert len(entry["digest"]) == 64
+    assert all(len(value["digest"]) == 64 for value in cache.values())
 
 
 def test_history_ledger_changes_without_invalidating_fragment_cache(monkeypatch):
@@ -601,7 +607,7 @@ def test_history_ledger_changes_without_invalidating_fragment_cache(monkeypatch)
     assert first["messages"] == 1_000 - first["skills"]
     assert second["messages"] == 400 - second["skills"]
     assert calls.count("stable tools") == 1
-    assert len(agent.data[usage.CACHE_KEY]) == 3
+    assert len(agent.data[usage.CACHE_KEY]) == 4
 
 
 def test_rendered_history_fallback_preserves_system_prompt_bucket(monkeypatch):

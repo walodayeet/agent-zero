@@ -6,7 +6,7 @@ import json
 import math
 import uuid
 from typing import Coroutine, Literal, TypedDict, cast, Union, Dict, List, Any
-from helpers import messages, tokens, settings, call_llm
+from helpers import messages, tokens, settings
 from enum import Enum
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, AIMessage
 from plugins._model_config.helpers.model_config import get_chat_model_config
@@ -736,10 +736,17 @@ class History(Record):
 
 
 
-def deserialize_history(json_data: str, agent) -> History:
+def deserialize_history(json_data: "str | dict | None", agent) -> History:
+    """Rebuild a History from its serialized form.
+
+    Accepts the dict produced by `History.to_dict()` (what new chat files store)
+    and the compact JSON string older files carry. Keeping the string form
+    loadable is what makes the format change backward compatible -- a chat
+    written before this change must still open.
+    """
     history = History(agent=agent)
     if json_data:
-        data = _json_loads(json_data)
+        data = json_data if isinstance(json_data, dict) else _json_loads(json_data)
         history = History.from_dict(data, history=history)
     return history
 

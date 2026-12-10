@@ -1,4 +1,5 @@
 import os
+import threading
 import uuid
 from typing import TYPE_CHECKING
 from helpers import files, guids
@@ -25,16 +26,29 @@ def get_queue(context: "AgentContext") -> list:
 
 
 def _get_next_seq(context: "AgentContext") -> int:
-    """Get next sequence number."""
-    seq = context.get_data(QUEUE_SEQ_KEY) or 0
-    seq += 1
-    context.set_data(QUEUE_SEQ_KEY, seq)
-    return seq
+    """Get next sequence number.
+
+    Locked: two concurrent adds read the same value, both wrote `n+1`, and the
+    queued items collided on `seq` -- so "order" in the UI was ambiguous.
+    """
+    with _queue_lock:
+        seq = (context.get_data(QUEUE_SEQ_KEY) or 0) + 1
+        context.set_data(QUEUE_SEQ_KEY, seq)
+        return seq
+
+
+# Serialises the queue's read-modify-write cycles. Every mutator below clones,
+# mutates and writes back, so without it a concurrent add/pop loses an item.
+_queue_lock = threading.RLock()
 
 
 def _sync_output(context: "AgentContext"):
     """Sync queue to output_data for frontend polling."""
-    queue = get_queue(context)
+    # Read under the lock: `get_queue` returns a copy, and reading it outside
+    # meant a concurrent add/pop left the client-visible queue skewed (missing an
+    # item) until the *next* mutation happened to re-sync it.
+    with _queue_lock:
+        queue = list(context.get_data(QUEUE_KEY) or [])
     # Truncate text for frontend display
     truncated = []
     for item in queue:
@@ -65,8 +79,6 @@ def add(
     item_id: str | None = None,
 ) -> dict:
     """Add message to queue. Attachments should be filenames, will be converted to full paths."""
-    queue = get_queue(context)
-    
     # Convert filenames to full paths
     full_paths = []
     for att in (attachments or []):
@@ -79,14 +91,45 @@ def add(
         else:
             full_paths.append(f"{UPLOAD_FOLDER}/{att}")
     
-    item = {
-        "id": item_id or guids.generate_id(),
-        "seq": _get_next_seq(context),
-        "text": text,
-        "attachments": full_paths,
-    }
-    queue.append(item)
-    context.set_data(QUEUE_KEY, queue)
+    # A chat that is already running routes the composer here instead of the send
+    # path, so this is the ONLY place a queued paste is visible before it is
+    # written to chat.json (`output_data`) and later logged. Redact before storing.
+    try:
+        from helpers import secret_paste
+
+        text, _ = secret_paste.stash_pasted_secrets(
+            text, getattr(context, "id", "") or ""
+        )
+    except Exception as exc:
+        # Failing open here persisted the raw credential into `data` AND into
+        # `output_data` (which is serialised into chat.json) -- the exact leak
+        # the stash exists to prevent. Fail CLOSED instead: drop the queued text
+        # rather than store a secret in plaintext, and say so.
+        from helpers.print_style import PrintStyle
+
+        PrintStyle.error(f"message_queue: refusing to queue text, secret redaction failed: {exc}")
+        text = "[message not queued: secret redaction failed]"
+
+    # `seq` is allocated INSIDE the append's lock window, not before it. Allocating
+    # it separately (the previous shape: `"seq": _get_next_seq(context)` in the dict
+    # literal, then a second `with _queue_lock:`) left a gap between "took seq=1" and
+    # "appended", so a second add could take seq=2 and append first — the queue then
+    # read [seq 2, seq 1] and `seq` no longer described queue order. Forcing that
+    # interleave produced `[B seq=2, A seq=1]` on the old code.
+    # Read-modify-write under a lock. `add` used to clone the queue (`get_queue`
+    # returns a copy), append, then write the whole list back, so two concurrent
+    # adds -- the WebUI queue API and a send, or two tabs -- lost one message:
+    # measured by interleaving, [a,b] became [b].
+    with _queue_lock:
+        item = {
+            "id": item_id or guids.generate_id(),
+            "seq": _get_next_seq(context),
+            "text": text,
+            "attachments": full_paths,
+        }
+        queue = list(context.get_data(QUEUE_KEY) or [])
+        queue.append(item)
+        context.set_data(QUEUE_KEY, queue)
     _sync_output(context)
     return item
 
@@ -98,43 +141,57 @@ def clear(context: "AgentContext") -> None:
 
 
 def remove(context: "AgentContext", item_id: str | None = None) -> int:
-    """Remove item(s). If item_id is None, clears all. Returns remaining count."""
-    if not item_id:
-        context.set_data(QUEUE_KEY, [])
-        context.set_output_data(QUEUE_KEY, [])
+    """Remove item(s). If item_id is None, clears all. Returns remaining count.
+
+    An EMPTY STRING is not "clear all": the UI sends whatever it rendered as the
+    row id, and `_sync_output` falls back to `""` for an entry without one, so a
+    single click on such a row used to wipe the entire queue.
+    """
+    if item_id is None:
+        with _queue_lock:
+            context.set_data(QUEUE_KEY, [])
+            context.set_output_data(QUEUE_KEY, [])
         return 0
+    if not isinstance(item_id, str) or not item_id.strip():
+        # Nothing identifiable to remove: leave the queue untouched.
+        return len(get_queue(context))
     # `.get()`: a malformed entry must not raise here, because the surviving items
     # are written back below and a raise would lose the whole queue.
-    queue = [
-        i for i in get_queue(context)
-        if not isinstance(i, dict) or i.get("id") != item_id
-    ]
-    context.set_data(QUEUE_KEY, queue)
+    with _queue_lock:
+        queue = [
+            i for i in list(context.get_data(QUEUE_KEY) or [])
+            if not isinstance(i, dict) or i.get("id") != item_id
+        ]
+        context.set_data(QUEUE_KEY, queue)
     _sync_output(context)
     return len(queue)
 
 
 def pop_first(context: "AgentContext") -> dict | None:
     """Remove and return first item."""
-    queue = get_queue(context)
-    if not queue:
-        return None
-    item = queue.pop(0)
-    context.set_data(QUEUE_KEY, queue)
+    with _queue_lock:
+        queue = list(context.get_data(QUEUE_KEY) or [])
+        if not queue:
+            return None
+        item = queue.pop(0)
+        context.set_data(QUEUE_KEY, queue)
     _sync_output(context)
     return item
 
 
 def pop_item(context: "AgentContext", item_id: str) -> dict | None:
     """Remove and return specific item."""
-    queue = get_queue(context)
-    for i, item in enumerate(queue):
-        if isinstance(item, dict) and item.get("id") == item_id:
-            queue.pop(i)
-            context.set_data(QUEUE_KEY, queue)
-            _sync_output(context)
-            return item
-    return None
+    removed = None
+    with _queue_lock:
+        queue = list(context.get_data(QUEUE_KEY) or [])
+        for i, entry in enumerate(queue):
+            if isinstance(entry, dict) and entry.get("id") == item_id:
+                removed = queue.pop(i)
+                context.set_data(QUEUE_KEY, queue)
+                break
+    if removed is not None:
+        _sync_output(context)
+    return removed
 
 
 def has_queue(context: "AgentContext") -> bool:
@@ -198,8 +255,18 @@ def send_message(context: "AgentContext", item: dict, source: str = " (from queu
     # it, so a queue drain that retried the same item produced a second log row and
     # a second turn instead of being recognised as the same message.
     msg_id = str(item.get("id") or uuid.uuid4())
-    log_user_message(context, message, attachments, message_id=msg_id, source=source)
-    context.communicate(UserMessage(message, attachments, id=msg_id))
+    try:
+        log_user_message(context, message, attachments, message_id=msg_id, source=source)
+        context.communicate(UserMessage(message, attachments, id=msg_id))
+    except Exception:
+        # The caller already popped this item; a dispatch failure used to lose it
+        # silently (empty queue, orphan user row, no retry). Put it back in front
+        # and re-raise so the caller can report the failure.
+        with _queue_lock:
+            current = list(context.get_data(QUEUE_KEY) or [])
+            context.set_data(QUEUE_KEY, [item] + current)
+        _sync_output(context)
+        raise
 
 
 def send_next(context: "AgentContext") -> bool:
@@ -207,10 +274,13 @@ def send_next(context: "AgentContext") -> bool:
     if not has_queue(context):
         return False
     item = pop_first(context)
-    if item:
-        send_message(context, item)
-        return True
-    return False
+    # `if item:` discarded a falsy-but-present entry (`{}`, `0`, `""`): it had
+    # already been popped, so the message was lost and the caller was told
+    # "queue empty". Guard on the pop result instead.
+    if item is None:
+        return False
+    send_message(context, item)
+    return True
 
 
 def send_all_aggregated(context: "AgentContext") -> int:
@@ -220,9 +290,14 @@ def send_all_aggregated(context: "AgentContext") -> int:
     if not has_queue(context):
         return 0
     
-    items = []
-    while has_queue(context):
-        items.append(pop_first(context))
+    # Snapshot under the lock and remove in one step, so a concurrent add cannot
+    # be swept into this batch (and so the snapshot is what we put back on
+    # failure).
+    with _queue_lock:
+        items = list(context.get_data(QUEUE_KEY) or [])
+        context.set_data(QUEUE_KEY, [])
+    _sync_output(context)
+    items = [i for i in items if i is not None]
     
     # Combine texts with separator
     # The items were ALREADY popped from storage, so a KeyError here would lose
@@ -254,6 +329,17 @@ def send_all_aggregated(context: "AgentContext") -> int:
         return len(items)
 
     msg_id = str(uuid.uuid4())
-    log_user_message(context, text, attachments, message_id=msg_id, source=" (queued batch)")
-    context.communicate(UserMessage(text, attachments, id=msg_id))
+    try:
+        log_user_message(context, text, attachments, message_id=msg_id, source=" (queued batch)")
+        context.communicate(UserMessage(text, attachments, id=msg_id))
+    except Exception:
+        # Pop-before-dispatch lost the whole batch on any raise (killed context,
+        # dispatch error): the queue was already empty and the user row was
+        # already logged, so the messages were gone with no retry. Put them back,
+        # ahead of anything queued in the meantime, and let the caller see it.
+        with _queue_lock:
+            current = list(context.get_data(QUEUE_KEY) or [])
+            context.set_data(QUEUE_KEY, items + current)
+        _sync_output(context)
+        raise
     return len(items)

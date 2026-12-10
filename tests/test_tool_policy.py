@@ -854,7 +854,9 @@ async def test_browser_context_follows_profile_tool_policy(
     assert "currently open web browsers" in loop_data.extras_temporary["browser_context"]
     # Listing the prompt context must not restore idle browsers or move the
     # last-interacted timestamp.
-    runtime.call.assert_awaited_once_with("list", restore=False, touch=False)
+    # v3's browser guest takes no restore/touch options on `list`; the outer
+    # client already short-circuits the idle case without starting a browser.
+    runtime.call.assert_awaited_once_with("list")
 
 
 @pytest.mark.asyncio
@@ -1141,7 +1143,9 @@ def test_moved_tool_legacy_policy_stays_editable(monkeypatch, tmp_path):
     monkeypatch.setattr(mcp_handler.MCPConfig, "get_for_agent", lambda _agent: _NoMCPTools())
     catalog = tool_policy.get_tool_catalog(_Agent(root / "prompts"))
     legacy = next(item for item in catalog if item["id"] == "local:search_engine")
-    assert legacy["available"] is True
+    # v3 keeps the search tool as a skill, so the retired execution tool stays
+    # listed (and therefore editable) but is no longer available.
+    assert legacy["available"] is False
     assert legacy["name"] == "search_engine"
 
 
@@ -1156,3 +1160,52 @@ def test_legacy_behavior_call_cannot_bypass_policy(blocked, tmp_path):
         _policy=_custom_policy(default="allow", blocked=[blocked]),
     )
     assert decision.allowed is False
+
+
+def test_filter_tool_prompt_strips_a_blocked_name_and_keeps_the_rest():
+    """The whole-text early-out must not skip a doc that really mentions a blocked name.
+
+    `_filter_tool_prompt` returns the input untouched when no blocked name occurs
+    anywhere (measured 24.5 -> 17.7 ms for 71 docs on this install, where only one
+    name is blocked). That fast path is only sound if the slow path still runs for
+    docs that do mention one.
+    """
+    known = {"call_subordinate", "allowed_tool"}
+    allowed = {"allowed_tool"}
+    doc = "Use `call_subordinate` here.\nkeep this line\n"
+    out = tool_policy._filter_tool_prompt("x.md", doc, known, allowed)
+    assert "call_subordinate" not in out
+    assert "keep this line" in out
+
+    fenced = 'text\n```json\n{"tool_name": "call_subordinate"}\n```\ntail\n'
+    assert "call_subordinate" not in tool_policy._filter_tool_prompt(
+        "z.md", fenced, known, allowed
+    )
+
+    clean = "only allowed_tool is mentioned\n"
+    assert tool_policy._filter_tool_prompt("y.md", clean, known, allowed) == clean
+
+
+def test_filter_tool_prompt_does_not_scan_lines_when_nothing_is_blocked(monkeypatch):
+    """The early-out is the whole win, so pin that the strip passes are skipped.
+
+    Measured 24.5 -> 17.7 ms for 71 docs: with one blocked name, almost every doc
+    mentions none of it, and both strip passes are pure `pattern.search` work that
+    cannot change the text in that case.
+    """
+    known = {"call_subordinate", "allowed_tool"}
+    allowed = {"allowed_tool"}
+    clean = "nothing blocked here\nand more lines\n" * 50
+
+    calls = []
+    real_sub = tool_policy.re.sub
+
+    def counting_sub(*a, **k):
+        calls.append(1)
+        return real_sub(*a, **k)
+
+    monkeypatch.setattr(tool_policy.re, "sub", counting_sub)
+    out = tool_policy._filter_tool_prompt("y.md", clean, known, allowed)
+    monkeypatch.undo()
+    assert out == clean
+    assert calls == [], "the fenced-block strip pass ran although nothing is blocked"

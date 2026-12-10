@@ -44,6 +44,7 @@ class SkillsCatalog(ApiHandler):
             raise ValueError("Skill name is required")
 
         skill_path = str(skill.get("path") or skill_entry.get("path") or "").strip()
+        skills.ensure_skill_visible(agent, {"name": skill_name, "path": skill_path})
         skills.add_loaded_skill_name(agent, skill_name)
         if not self._visible_skill_loaded(agent, skill_name):
             content = skills.load_skill_for_agent(skill_name=skill_name, agent=agent)
@@ -94,7 +95,7 @@ class SkillsCatalog(ApiHandler):
         context_id: str = "",
         project_name: str = "",
     ) -> dict[str, Any]:
-        context = AgentContext.use(context_id) if context_id else None
+        context = AgentContext.get(context_id) if context_id else None
         agent = context.get_agent() if context else None
 
         if context and not project_name:
@@ -201,7 +202,7 @@ class SkillsCatalog(ApiHandler):
         context_id: str = "",
         project_name: str = "",
     ) -> dict[str, Any]:
-        context = AgentContext.use(context_id) if context_id else None
+        context = AgentContext.get(context_id) if context_id else None
         agent = context.get_agent() if context else None
 
         if context and not project_name:
@@ -239,7 +240,7 @@ class SkillsCatalog(ApiHandler):
         if not context_id:
             raise ValueError("context_id is required")
 
-        context = AgentContext.use(context_id)
+        context = AgentContext.get(context_id)
         if not context:
             raise ValueError("Context not found")
         return context
