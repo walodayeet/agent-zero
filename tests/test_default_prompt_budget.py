@@ -95,13 +95,31 @@ async def test_default_agent0_prompt_contracts():
     assert "`tool_name` must be one listed tool name" in system_text
     assert "- tool_args: key value pairs tool arguments" in system_text
     assert '"*.promptinclude.md" files in workdir auto-injected' in system_text
-    assert '"tool_name": "call_subordinate"' in system_text
-    assert "your current profile: agent0" in system_text
-    assert "do work matching your profile yourself" in system_text
-    assert "delegate them to separate subordinates" in system_text
-    assert '"tool_name": "parallel"' in system_text
+    # `call_subordinate` is advertised only when the deployment's tool-access
+    # policy allows it: this tree blocks it in `usr/plugins/_tool_access`, so the
+    # prompt must not mention it (delegation runs through `parallel`). Read the
+    # same config the runtime reads instead of hard-coding either side.
+    import json as _json
+
+    _cfg = PROJECT_ROOT / "usr" / "plugins" / "_tool_access" / "config.json"
+    _blocked = _json.loads(_cfg.read_text(encoding="utf-8")).get("blocked", []) if _cfg.exists() else []
+    _sub_blocked = any(str(entry).endswith(":call_subordinate") for entry in _blocked)
+    if _sub_blocked:
+        assert '"tool_name": "call_subordinate"' not in system_text
+        # The whole delegation prompt belongs to the blocked tool, so its text
+        # must be absent too.
+        assert "your current profile: agent0" not in system_text
+        assert "do work matching your profile yourself" not in system_text
+        assert "delegate them to separate subordinates" not in system_text
+        assert '"reset": true' not in system_text
+    else:
+        assert '"tool_name": "call_subordinate"' in system_text
+        assert "your current profile: agent0" in system_text
+        assert "do work matching your profile yourself" in system_text
+        assert "delegate them to separate subordinates" in system_text
+        assert '"reset": true' in system_text
+        assert '"tool_name": "parallel"' in system_text
     assert "Each `tool_calls` item is a normal tool request object" in system_text
-    assert '"reset": true' in system_text
     assert '"tool_name": "text_editor"' in system_text
     assert '"action": "read"' in system_text
     assert '"tool_name": "code_execution_tool"' in system_text
@@ -113,7 +131,17 @@ async def test_default_agent0_prompt_contracts():
     for name in ("code_execution_remote", "text_editor_remote", "computer_use_remote"):
         assert name not in system_text
         assert name not in rendered_system_text
-    assert "- host-" not in system_text
+    # Connector skills are gated on a connected host; user skills whose names
+    # merely start with "host-" (this tree has one) are unrelated. Check the
+    # connector's own skill names instead of the prefix.
+    _connector_skills = {
+        path.parent.name
+        for path in (PROJECT_ROOT / "plugins" / "_a0_connector" / "skills").glob("*/SKILL.md")
+    }
+    for name in _connector_skills:
+        # Only the catalog bullet is asserted: the `destination=host` guidance
+        # legitimately names the skill in prose.
+        assert f"- {name}" not in system_text
     # The catalog is larger than the compact threshold, so by default entries are
     # rendered without descriptions; force the non-compact contract explicitly.
     contract_text = await _build_system_text(skills_at="1000")

@@ -1442,6 +1442,22 @@ class Agent:
                 _volatile_extras,
                 include_empty=True,
             )
+            # Which volatile blocks actually own the uncached tail? Provider
+            # caching is prefix-based and extras renders AFTER the history, so
+            # every appended message invalidates all of it; the per-call miss is
+            # that block's size. Measured on this tree: `prompt_prev -
+            # cached_next` has a median of ~3.5k tokens, the whole gap to 99% at
+            # 190k prompts. Sizes are logged only under A0_PROMPT_TIMING, next to
+            # the phase marks, so a future trim targets the real owner instead of
+            # a guess.
+            if _timing:
+                try:
+                    sizes = " ".join(
+                        f"{k}={len(str(v))}" for k, v in _volatile_extras.items()
+                    )
+                    _pt(f"extras_volatile {len(str(extras))}b {sizes}")
+                except Exception:
+                    pass
             loop_data.protocol_temporary.clear()
             loop_data.extras_temporary.clear()
 
