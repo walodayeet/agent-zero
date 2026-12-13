@@ -345,24 +345,28 @@ def reasoning_text(output_items: list[ResponseItem]) -> str:
     return "".join(pieces)
 
 
-def parse_arguments(raw_arguments: Any) -> dict[str, Any]:
-    """Decode tool-call arguments, tolerating double-encoded JSON.
+def _decode_native_arguments(raw_arguments: Any) -> tuple[dict[str, Any], bool]:
+    """Decode native arguments and report whether they are a complete object.
 
-    Some gateways return `arguments` as a JSON string of a JSON string. Decoding
-    once yields a `str`, which then gets wrapped as `{"arguments": "..."}` — the
-    tool runs with no real arguments (empty step heading, empty args). This
-    matters beyond dispatch: `function_calls_text` re-serialises the parsed dict
-    into history, so an undecoded layer there corrupts the recorded turn too.
+    Forgiving decoding is the documented contract: some gateways double-encode,
+    an empty payload parses as `{}` for dispatch, and a tool may legitimately
+    declare a parameter named `arguments`. The completeness flag is separate:
+    dispatch also needs to know whether the provider sent a complete JSON
+    object, so one decoder returns both instead of callers inventing a rule.
     """
     if isinstance(raw_arguments, dict):
-        parsed: Any = raw_arguments
-    elif isinstance(raw_arguments, str):
+        return raw_arguments, True
+    if isinstance(raw_arguments, str):
+        if raw_arguments == "":
+            # parse_arguments still dispatches an empty payload as `{}`; the
+            # completeness flag records that the provider sent no object.
+            return {}, False
         try:
-            parsed = json.loads(raw_arguments or "{}")
+            parsed: Any = json.loads(raw_arguments)
         except Exception:
-            parsed = {"arguments": raw_arguments}
+            return {"arguments": raw_arguments}, False
     else:
-        parsed = {"arguments": raw_arguments}
+        return {"arguments": raw_arguments}, False
 
     # Both layer shapes must re-loop, so there is ONE path, not a brace/brace-less
     # pair:  '"{\"a\":1}"'  quoted JSON string (brace-less first char)
@@ -383,10 +387,37 @@ def parse_arguments(raw_arguments: Any) -> dict[str, Any]:
         parsed = decoded
 
     if isinstance(parsed, str):
-        return {"arguments": parsed}
+        return {"arguments": parsed}, False
     if not isinstance(parsed, dict):
-        return {"arguments": parsed}
-    return parsed
+        return {"arguments": parsed}, False
+    return parsed, True
+
+
+def parse_arguments(raw_arguments: Any) -> dict[str, Any]:
+    """Decode tool-call arguments, tolerating double-encoded JSON.
+
+    Some gateways return `arguments` as a JSON string of a JSON string. Decoding
+    once yields a `str`, which then gets wrapped as `{"arguments": "..."}` — the
+    tool runs with no real arguments (empty step heading, empty args). This
+    matters beyond dispatch: `function_calls_text` re-serialises the parsed dict
+    into history, so an undecoded layer there corrupts the recorded turn too.
+    """
+    return _decode_native_arguments(raw_arguments)[0]
+
+
+def arguments_are_complete(raw_arguments: Any) -> bool:
+    """True when dispatch may use these arguments as a decoded JSON object.
+
+    Fail-closed policy: a missing payload or an empty string is incomplete
+    because an empty prefix is indistinguishable from a stream cut before the
+    arguments arrived. This is a compatibility tradeoff, not a claim about one
+    universal provider wire shape: `{}` is the shape this framework dispatches
+    as a no-argument call, and a completed absent/empty call is retried with a
+    repair warning. Double-encoded JSON still decodes through the shared layers.
+    """
+    if not isinstance(raw_arguments, str):
+        return isinstance(raw_arguments, dict)
+    return _decode_native_arguments(raw_arguments)[1]
 
 
 # Tools that legitimately declare `tool_args` as their own parameter name.

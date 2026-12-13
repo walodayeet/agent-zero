@@ -6,7 +6,7 @@ import os
 import uuid
 
 from helpers.api import Request, Response
-from helpers.message_admission import AttachmentConflict, attachment_conflict_response, encoded_attachment_digest, reserve_message
+from helpers.message_admission import AttachmentConflict, attachment_conflict_response, encoded_attachment_identity, reserve_message
 from helpers.print_style import PrintStyle
 from helpers.security import safe_filename
 import plugins._a0_connector.api.v1.base as connector_base
@@ -84,8 +84,13 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
 
         incoming_id = input.get("client_message_id") or input.get("message_id")
         try:
-            content_digest = encoded_attachment_digest(uploads) if incoming_id else None
-            async with reserve_message(context, incoming_id, message, (name for name, _ in uploads), content_digest=content_digest) as admission:
+            content_digest = stable_digest = None
+            if incoming_id:
+                content_digest, stable_digest = encoded_attachment_identity(uploads)
+            async with reserve_message(
+                context, incoming_id, message, (name for name, _ in uploads),
+                content_digest=content_digest, stable_digest=stable_digest,
+            ) as admission:
                 if admission is None:
                     return {
                         "context_id": context_id,

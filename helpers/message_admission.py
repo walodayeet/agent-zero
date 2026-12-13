@@ -1,10 +1,11 @@
 """Coordinate client retries across chat send entry points."""
 import asyncio
 import base64
+import hmac
 from collections.abc import AsyncIterator, Callable, Iterable
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 from os import urandom
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -24,32 +25,94 @@ class AttachmentConflict(Exception):
     pass
 
 
-def attachment_digest(streams):
-    digest = blake2b(key=_fingerprint_key, digest_size=16)
+def attachment_identity(streams):
+    """Return (in-process keyed digest, stable content digest) in one read pass.
+
+    The keyed digest authenticates same-process retries with a per-process key.
+    The stable digest is an unkeyed sha256 over the attachment bytes only; it is
+    never persisted directly -- `MessageAdmission` stores a per-message salted
+    HMAC of it so a retry after a process restart can be compared without
+    persisting raw content hashes, text hashes, or paths.
+    """
+    keyed = blake2b(key=_fingerprint_key, digest_size=16)
+    stable = sha256()
     for stream in streams:
-        item = blake2b(key=_fingerprint_key, digest_size=16)
+        item_keyed = blake2b(key=_fingerprint_key, digest_size=16)
+        item_stable = sha256()
         position = stream.tell()
         try:
             while chunk := stream.read(65536):
-                item.update(chunk)
+                item_keyed.update(chunk)
+                item_stable.update(chunk)
         finally:
             stream.seek(position)
-        digest.update(item.digest())
-    return digest.digest()
+        keyed.update(item_keyed.digest())
+        # Fixed-size per-attachment digests keep the concatenation unambiguous.
+        stable.update(item_stable.digest())
+    return keyed.digest(), stable.digest()
 
 
-def encoded_attachment_digest(uploads):
-    digest = blake2b(key=_fingerprint_key, digest_size=16)
+def attachment_digest(streams):
+    """Keyed in-process digest; retained for callers of the previous API."""
+    return attachment_identity(streams)[0]
+
+
+def encoded_attachment_identity(uploads):
+    """Return (keyed digest, stable digest) for base64-encoded uploads."""
+    keyed = blake2b(key=_fingerprint_key, digest_size=16)
+    stable = sha256()
     if not uploads:
-        return None
+        return None, None
     for _, encoded in uploads:
         try:
             content = base64.b64decode(encoded)
         except (ValueError, TypeError):
-            return None
-        item = blake2b(content, key=_fingerprint_key, digest_size=16)
-        digest.update(item.digest())
-    return digest.digest()
+            return None, None
+        keyed.update(blake2b(content, key=_fingerprint_key, digest_size=16).digest())
+        stable.update(sha256(content).digest())
+    return keyed.digest(), stable.digest()
+
+
+def encoded_attachment_digest(uploads):
+    """Keyed in-process digest; retained for callers of the previous API."""
+    return encoded_attachment_identity(uploads)[0]
+
+
+_MAX_PERSISTED_HEX = 128
+_MIN_PERSISTED_SALT_BYTES = 8
+
+
+def salted_attachment_fingerprint(salt: bytes, stable_digest: bytes) -> str:
+    return hmac.new(salt, stable_digest, sha256).hexdigest()
+
+
+def persisted_fingerprint_matches(persisted, stable_digest) -> bool | None:
+    """Compare a persisted salted attachment fingerprint.
+
+    Returns None when the persisted value is absent, legacy, or malformed (the
+    caller then keeps the previous name/text behaviour), otherwise True/False.
+    """
+    if not isinstance(persisted, dict) or not isinstance(stable_digest, (bytes, bytearray)):
+        return None
+    salt_hex = persisted.get("salt")
+    expected = persisted.get("fingerprint")
+    if not isinstance(salt_hex, str) or not isinstance(expected, str):
+        return None
+    if (
+        len(salt_hex) != 32
+        or len(expected) != 64
+        or any(char not in "0123456789abcdefABCDEF" for char in salt_hex)
+        or any(char not in "0123456789abcdefABCDEF" for char in expected)
+    ):
+        return None
+    try:
+        salt = bytes.fromhex(salt_hex)
+    except (TypeError, ValueError):
+        return None
+    if len(salt) != 16:
+        return None
+    actual = salted_attachment_fingerprint(salt, bytes(stable_digest))
+    return hmac.compare_digest(actual, expected.lower())
 
 
 def attachment_conflict_response():
@@ -58,7 +121,14 @@ def attachment_conflict_response():
 
 
 class MessageAdmission:
-    def __init__(self, context: "AgentContext", guid: str, fingerprint: bytes | None, content_digest: bytes | None = None):
+    def __init__(
+        self,
+        context: "AgentContext",
+        guid: str,
+        fingerprint: bytes | None,
+        content_digest: bytes | None = None,
+        stable_digest: bytes | None = None,
+    ):
         from agent import AgentContext
         from helpers.persist_chat import _lifecycle_state
 
@@ -66,6 +136,13 @@ class MessageAdmission:
         self.guid = guid
         self.fingerprint = fingerprint
         self.content_digest = content_digest
+        # Unkeyed attachment-content digest; only a per-message salted HMAC of
+        # it is persisted, so a retry after a process restart can still be
+        # compared without storing paths, text hashes, or raw content hashes.
+        # The salt is stored beside the fingerprint, so this is a correlation-
+        # breaking fingerprint, NOT secret-key authentication: an offline guess
+        # of low-entropy attachment content remains possible.
+        self.stable_digest = stable_digest
         self.lifecycle = _lifecycle_state(context.id)
         with AgentContext._contexts_lock:
             self.generation = self.lifecycle.generation
@@ -107,6 +184,14 @@ class MessageAdmission:
                     if self.fingerprint is not None:
                         row._message_fingerprint = self.fingerprint
                     row._attachment_digest = self.content_digest
+                    if self.stable_digest is not None:
+                        salt = urandom(16)
+                        row.attachment_fingerprint = {
+                            "salt": salt.hex(),
+                            "fingerprint": salted_attachment_fingerprint(
+                                salt, self.stable_digest
+                            ),
+                        }
                     row._admission_pending = False
             else:
                 # Keep the WebUI's optimistic row identity. A retry updates the
@@ -118,7 +203,7 @@ class MessageAdmission:
 async def reserve_message(
     context: "AgentContext", message_id: str | None, text: str,
     attachment_names: Iterable[str] = (), *, attachment_refs: Iterable[str] | None = None,
-    content_digest: bytes | None = None,
+    content_digest: bytes | None = None, stable_digest: bytes | None = None,
 ) -> AsyncIterator[MessageAdmission | None]:
     """Yield an admission or None for a matching in-flight/accepted request."""
     log = context.log
@@ -139,7 +224,9 @@ async def reserve_message(
     ).digest()
     key = str(message_id), fingerprint
     identity = id(context), guid
-    admission = MessageAdmission(context, guid, fingerprint, content_digest)
+    admission = MessageAdmission(
+        context, guid, fingerprint, content_digest, stable_digest
+    )
     admission.check_current()
     while True:
         with _lock:
@@ -175,6 +262,12 @@ async def reserve_message(
                 if duplicate:
                     previous_content = getattr(row, "_attachment_digest", None)
                     if content_digest is not None and previous_content is not None and content_digest != previous_content:
+                        duplicate = False
+                        raise AttachmentConflict()
+                    persisted_match = persisted_fingerprint_matches(
+                        getattr(row, "attachment_fingerprint", None), stable_digest
+                    )
+                    if persisted_match is False:
                         duplicate = False
                         raise AttachmentConflict()
                     break

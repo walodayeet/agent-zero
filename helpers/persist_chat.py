@@ -662,8 +662,14 @@ def load_json_chats(jsons: list[str]):
 
 
 def export_json_chat(context: AgentContext):
-    """Export context as JSON string"""
-    data = _serialize_context(context)
+    """Export context as JSON string.
+
+    Export is a wire/transfer projection: private admission metadata (the salted
+    attachment fingerprint) is stripped here and remains available only in the
+    on-disk chat file. Imported/exported chats therefore fall back to the legacy
+    name/content retry behaviour.
+    """
+    data = _serialize_context(context, include_private=False)
     js = _safe_json_serialize(data, ensure_ascii=False)
     return js
 
@@ -805,7 +811,7 @@ def remove_msg_files(ctxid):
     files.delete_dir(path)
 
 
-def _serialize_context(context: AgentContext):
+def _serialize_context(context: AgentContext, *, include_private: bool = True):
     profile = str(
         getattr(context.agent0.config, "profile", None)
         or getattr(context.config, "profile", None)
@@ -843,7 +849,7 @@ def _serialize_context(context: AgentContext):
             context.streaming_agent.number if context.streaming_agent else 0
         ),
         "agent_profile": profile,
-        "log": _serialize_log(context.log),
+        "log": _serialize_log(context.log, include_private=include_private),
         "data": data,
         "output_data": output_data,
     }
@@ -862,11 +868,51 @@ def _serialize_agent(agent: Agent):
     }
 
 
-def _serialize_log(log: Log):
+def _row_attachment_fingerprint(value) -> dict | None:
+    """Validate a persisted salted attachment fingerprint.
+
+    Only a per-message salt and its HMAC over the attachment content digest are
+    stored. Legacy or malformed values return None so duplicate lookup keeps its
+    previous name/text behaviour. The fixed ASCII-hex lengths match the
+    admission comparison and prevent malformed strings reaching compare_digest.
+    """
+    if not isinstance(value, dict):
+        return None
+    salt = value.get("salt")
+    fingerprint = value.get("fingerprint")
+    if not isinstance(salt, str) or not isinstance(fingerprint, str):
+        return None
+    if (
+        len(salt) != 32
+        or len(fingerprint) != 64
+        or any(char not in "0123456789abcdefABCDEF" for char in salt)
+        or any(char not in "0123456789abcdefABCDEF" for char in fingerprint)
+    ):
+        return None
+    try:
+        if len(bytes.fromhex(salt)) != 16:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return {"salt": salt.lower(), "fingerprint": fingerprint.lower()}
+
+
+def _serialize_log(log: Log, *, include_private: bool = True):
     # Guard against concurrent log mutations while serializing.
     with log._lock:
         kept = list(log.logs[-LOG_SIZE:])
         logs = [item.output() for item in kept]
+        # The fingerprint is a row attribute (never part of `output()` because
+        # that projection also serves clients). Only DISK serialization carries
+        # it: `export_json_chat` disables private fields, so the digest can never
+        # reach an HTTP/socket client.
+        if include_private:
+            for item, row_payload in zip(kept, logs):
+                fingerprint = _row_attachment_fingerprint(
+                    getattr(item, "attachment_fingerprint", None)
+                )
+                if fingerprint is not None:
+                    row_payload["attachment_fingerprint"] = fingerprint
         # Write-side guard only: a `finished: false` row with successors cannot be
         # live. The read side does the authoritative heal, keyed on the turn
         # journal, because a mid-turn kill leaves the stranded row LAST.
@@ -1047,6 +1093,9 @@ def _deserialize_log(data: dict[str, Any], context_id: str = "") -> "Log":
                 timestamp=item_data.get("timestamp", 0.0),
                 agentno=agentno,
                 id=item_data.get("id"),
+                attachment_fingerprint=_row_attachment_fingerprint(
+                    item_data.get("attachment_fingerprint")
+                ),
             )
         )
         i += 1

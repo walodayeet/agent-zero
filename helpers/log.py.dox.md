@@ -46,6 +46,7 @@
 - Keyword KVP updates use the same recursive key/value truncation as an explicit `kvps` mapping, preventing streamed reasoning and other live fields from bypassing payload limits.
 - Existing log-item and progress updates mark only the selected context stream dirty and explicitly omit unchanged context/task collections; creating a new log item still broadcasts a full collection refresh.
 - A log write-back checks the actual item identity before updating; reset can reuse an index while an earlier update is masking or truncating content. Callers with a captured log GUID can require that generation when appending.
+- `LogItem.attachment_fingerprint` carries a persisted salted attachment-content fingerprint for retry checks after a restart. It is deliberately excluded from `LogItem.output()`, so it never reaches a client; persistence reads the attribute in `persist_chat._serialize_log` for disk saves only.
 
 ## Work Guidance
 

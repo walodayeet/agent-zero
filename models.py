@@ -827,9 +827,11 @@ class LiteLLMChatWrapper(SimpleChatModel):
 
                         if output["response_delta"]:
                             if response_callback:
+                                preview = parsed.get("response_preview", result.response)
+                                if parsed.get("response_text_preview"):
+                                    preview = result.response + output["response_delta"]
                                 stop_response = await response_callback(
-                                    output["response_delta"],
-                                    parsed.get("response_preview", result.response),
+                                    output["response_delta"], preview,
                                 )
                             if not parsed.get("is_tool_preview"):
                                 # Synthesized preview text is not model output; do not

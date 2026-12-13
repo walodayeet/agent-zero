@@ -6,7 +6,7 @@ from agent import AgentContext, UserMessage, AgentContextType
 from helpers.api import ApiHandler, Request, Response
 from helpers import files, projects
 from helpers.print_style import PrintStyle
-from helpers.message_admission import AttachmentConflict, attachment_conflict_response, encoded_attachment_digest, reserve_message
+from helpers.message_admission import AttachmentConflict, attachment_conflict_response, encoded_attachment_identity, reserve_message
 from helpers.projects import activate_project
 from helpers.security import safe_filename
 from initialize import initialize_agent
@@ -93,8 +93,15 @@ class ApiMessage(ApiHandler):
             if isinstance(attachment, dict) and "filename" in attachment and "base64" in attachment
         ]
         try:
-            content_digest = encoded_attachment_digest([(name, encoded) for name, encoded in uploads if name]) if incoming_id else None
-            async with reserve_message(context, incoming_id, message, (name for name, _ in uploads if name), content_digest=content_digest) as admission:
+            content_digest = stable_digest = None
+            if incoming_id:
+                content_digest, stable_digest = encoded_attachment_identity(
+                    [(name, encoded) for name, encoded in uploads if name]
+                )
+            async with reserve_message(
+                context, incoming_id, message, (name for name, _ in uploads if name),
+                content_digest=content_digest, stable_digest=stable_digest,
+            ) as admission:
                 if admission is None:
                     return {"context_id": context_id, "response": "Duplicate message ignored."}
 

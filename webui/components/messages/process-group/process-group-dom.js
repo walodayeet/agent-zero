@@ -17,10 +17,9 @@ export function isAtLiveTail(
 }
 
 export function isGroupComplete(group) {
-  return (
-    group.hasAttribute("data-group-complete") ||
-    Boolean(group.querySelector(".process-group-response"))
-  );
+  if (group.hasAttribute("data-group-complete")) return true;
+  const response = group.querySelector(".process-group-response");
+  return Boolean(response && response.getAttribute("data-response-pending") !== "1");
 }
 
 export function getCurrentStep(

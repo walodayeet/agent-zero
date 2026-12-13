@@ -5,7 +5,7 @@ from helpers import files, extension, message_queue as mq
 import os
 from helpers.security import safe_filename
 from helpers.defer import DeferredTask
-from helpers.message_admission import AttachmentConflict, attachment_conflict_response, attachment_digest, reserve_message
+from helpers.message_admission import AttachmentConflict, attachment_conflict_response, attachment_identity, reserve_message
 
 
 class EmptyMessage(Exception):
@@ -76,8 +76,15 @@ class Message(ApiHandler):
             uploads = []
 
         context = self.use_context(ctxid)
-        content_digest = attachment_digest(item.stream for _, item in uploads) if message_id and uploads else None
-        async with reserve_message(context, message_id, text, (name for name, _ in uploads), content_digest=content_digest) as admission:
+        content_digest = stable_digest = None
+        if message_id and uploads:
+            content_digest, stable_digest = attachment_identity(
+                item.stream for _, item in uploads
+            )
+        async with reserve_message(
+            context, message_id, text, (name for name, _ in uploads),
+            content_digest=content_digest, stable_digest=stable_digest,
+        ) as admission:
             if admission is None:
                 return None, context
 

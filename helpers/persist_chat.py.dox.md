@@ -56,6 +56,7 @@
 - Restore stages content before committing under the per-ID lock; a successful commit evicts the resident context and invalidates stale hydration and sidebar metadata. `RestoreIndexError.changed` reports a committed file even when index removal fails.
 - `load_tmp_chats()` reuses one Git version through `settings.version_cache_scope()` for its per-file restoration loop. Each agent still receives normal settings/credential reads and initialization hooks; the scope expires after the load, including failures.
 - Chat saves write and fsync a same-directory temporary file, atomically replace `chat.json`, and fsync the directory so an interrupted save cannot truncate the previous chat.
+- Log rows may carry a disk-only `attachment_fingerprint` (`salt` + salted HMAC of the attachment content digest) written by `_serialize_log` from the row attribute. `_serialize_context(include_private=False)` / `export_json_chat` and the HTTP export omit it; `_deserialize_log` validates it and returns None for legacy/malformed values.
 - Contexts are marked with private `SAVED_CHAT_CONTEXT_DATA_KEY` only after a successful save or load from disk so snapshot code can detect deleted chat files without hiding fresh unsaved chats.
 - `chat_file_exists(ctxid)` reads the current `chat.json` path so snapshot pruning can confirm a missing file after taking an earlier directory listing.
 - Chat and message-file removal reject empty or whitespace-only context IDs before provider or filesystem deletion begins.

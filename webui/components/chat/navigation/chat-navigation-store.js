@@ -26,6 +26,10 @@ const model = {
     async scrollToPrevUserMessage() {
         const scroller = this._getChatHistoryEl();
         if (!scroller) return;
+        if (scroller.scrollHeight <= scroller.clientHeight + 1 && getMessageWindowState().hasOlder) {
+            await loadAdjacentMessageWindow("older");
+            return;
+        }
 
         const positions = this._getUserMessagePositions(scroller);
         const scrollerRect = scroller.getBoundingClientRect();
@@ -42,8 +46,9 @@ const model = {
             positions[currentIndex - 1].el.scrollIntoView({ block: "start", behavior: "smooth" });
         } else if (currentIndex === 0) {
             if (getMessageWindowState().hasOlder) {
-                await loadAdjacentMessageWindow("older");
-                this._scrollToLastUserAboveThreshold(scroller, prevThreshold);
+                if (await loadAdjacentMessageWindow("older")) {
+                    this._scrollToLastUserAboveThreshold(scroller, prevThreshold);
+                }
             } else {
                 scroller.scrollTo({ top: 0, behavior: "instant" });
             }
@@ -51,8 +56,9 @@ const model = {
             // All messages are above the threshold (scrolled past), scroll to bottom
             positions[positions.length - 1].el.scrollIntoView({ block: "start", behavior: "smooth" });
         } else if (positions.length === 0 && getMessageWindowState().hasOlder) {
-            await loadAdjacentMessageWindow("older");
-            this._scrollToLastUserAboveThreshold(scroller, prevThreshold);
+            if (await loadAdjacentMessageWindow("older")) {
+                this._scrollToLastUserAboveThreshold(scroller, prevThreshold);
+            }
         }
     },
 
@@ -76,8 +82,9 @@ const model = {
             positions[targetIndex].el.scrollIntoView({ block: "start", behavior: "smooth" });
         } else {
             if (getMessageWindowState().hasNewer) {
-                await loadAdjacentMessageWindow("newer");
-                this._scrollToFirstUserBelowThreshold(scroller, nextThreshold);
+                if (await loadAdjacentMessageWindow("newer")) {
+                    this._scrollToFirstUserBelowThreshold(scroller, nextThreshold);
+                }
             } else {
                 await this.scrollToBottom();
             }

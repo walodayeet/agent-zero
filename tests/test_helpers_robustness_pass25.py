@@ -135,7 +135,9 @@ def test_send_all_aggregated_survives_malformed_items(monkeypatch):
     with patch("helpers.message_queue.log_user_message") as log_user:
         count = mq.send_all_aggregated(ctx)
 
-    assert count == 3
+    # Only entries that produced content are reported as sent: the garbage entry
+    # never became a message, so a `sent_count` including it is a phantom send.
+    assert count == 2
     assert store["message_queue"] == []
     assert "hello" in log_user.call_args.args[1]
     assert "there" in log_user.call_args.args[1]
@@ -146,7 +148,10 @@ def test_send_next_ignores_non_dict(monkeypatch):
     from helpers import message_queue as mq
 
     ctx, store = _queue_context(["garbage"], monkeypatch)
-    assert mq.send_next(ctx)
+    # Consuming the corrupt entry must not be reported as a sent message: the
+    # auto-send caller acts on the return value, and True here meant "a turn
+    # started" while nothing was logged or dispatched.
+    assert mq.send_next(ctx) is False
     assert not store["message_queue"]
     ctx.communicate_human.assert_not_called()
 

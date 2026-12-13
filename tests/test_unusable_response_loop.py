@@ -22,6 +22,8 @@ class FakeLog:
 def _agent():
     prompts = {
         "fw.msg_misformat.md": "misformatted",
+        "fw.msg_duplicate_tool_ids.md": "duplicate tool IDs",
+        "fw.msg_incomplete_tool_args.md": "incomplete tool arguments",
         "fw.msg_repeat.md": "repeated",
         "fw.msg_empty_response.md": "empty response",
         "fw.msg_reasoning_only.md": "reasoning only",

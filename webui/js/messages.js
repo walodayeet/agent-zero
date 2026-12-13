@@ -55,6 +55,8 @@ let _messageIsProcessStep = new WeakSet();
 const _pluginGroupCompletion = new WeakMap();
 let _processStepTypes = PROCESS_STEP_TYPES;
 const _processGroupStepLimits = new Map();
+// Replay-only pages retain exact hidden identities as the live log grows.
+const _replayHiddenSteps = new Map();
 let _renderedProcessGroupPages = new Map();
 // Frame that re-arms native scroll anchoring after a window swap. Canceled by
 // the next swap so a stale frame cannot re-enable it mid-rebuild.
@@ -81,11 +83,13 @@ let _chatHistory = null;
 // state vars
 let _massRender = false;
 let _windowedRender = false;
+let _deferredGroupHeaders = null;
 let _scrollOnNextProcessGroup = null;
 const _messageWindow = new MessageWindow({
   getUnitKeys: getMessageRenderUnitKeys,
 });
 let _messageWindowRenderPromise = null;
+let _messageWindowIntentEpoch = 0;
 let _messageRenderQueue = Promise.resolve();
 let _messageRenderGeneration = 0;
 let _messageWindowHistory = null;
@@ -264,7 +268,7 @@ async function setMessagesNow(messages, generation) {
   // proof of a full snapshot. Treating it as one re-rendered the whole pane on
   // ordinary delta pushes (the reported "semi-reload"); only an empty render or
   // a compacted tail may rebuild the window.
-  if (initialWindow && _messageWindowFollowTail) _messageWindow.showTail();
+  if (initialWindow && _messageWindowFollowTail) _messageWindow.showTail(initialTailCount(history));
   const compactedTail = _messageWindow.compactTailIfNeeded();
   const windowMessages = _messageWindow.visibleMessages();
   const cappedProcessGroupUpdate = hasCappedProcessGroupUpdate(
@@ -276,10 +280,15 @@ async function setMessagesNow(messages, generation) {
   // updateProcessGroupPagingControls() below, so it must not force a full
   // window rebuild on every push of a long turn.
   if (initialWindow || compactedTail) {
-    return await renderMessageWindow({
+    const intentEpoch = _messageWindowIntentEpoch;
+    // The initial window must commit even if the reader acted while it rendered;
+    // the refill below respects that intent epoch instead.
+    const result = await renderMessageWindow({
       preserveScroll: !initialWindow && !followTail,
       generation,
     });
+    if (initialWindow && result) scheduleTailFill(history, generation, intentEpoch);
+    return result;
   }
 
   // A capped process group does NOT need a full window rebuild, but the step
@@ -310,7 +319,8 @@ async function setMessagesNow(messages, generation) {
     windowedRender: false,
     generation,
   });
-  if (cappedProcessGroupUpdate) updateProcessGroupPagingControls(getChatHistoryEl());
+  if (cappedProcessGroupUpdate || _replayHiddenSteps.size) updateProcessGroupPagingControls(getChatHistoryEl());
+  else updateProcessGroupSummaries(getChatHistoryEl());
   return rendered;
 }
 
@@ -397,6 +407,7 @@ export function resetMessageRenderState({ clearDom = true } = {}) {
   _messageWindowResizeObserver?.disconnect();
   _messageWindowResizeObserver = null;
   _processGroupStepLimits.clear();
+  _replayHiddenSteps.clear();
   _renderedProcessGroupPages.clear();
 
   const history = document.getElementById("chat-history") || getChatHistoryEl();
@@ -423,6 +434,7 @@ async function renderMessageWindow({
   preserveScroll = true,
   prepend = false,
   generation = _messageRenderGeneration,
+  intentEpoch = null,
 } = {}) {
   // An in-flight rebuild may have been started for a DIFFERENT window — raising a
   // page limit ("Show more") or shifting the window while a push-triggered rebuild
@@ -463,6 +475,10 @@ async function renderMessageWindow({
       // "scroll teleports somewhere random" report).
       const preservedScrollHeight = preserveScroll ? history.scrollHeight : 0;
       const windowMessages = _messageWindow.visibleMessages();
+      if (!history.querySelector('.message-group') && history.dataset.turnActive !== '1' &&
+          preferencesStore.detailMode !== 'collapsed') {
+        initializeReplayPages(windowMessages, history.clientHeight);
+      }
       const renderMessages = getProcessGroupRenderMessages(windowMessages);
       const expansionState = captureMessageExpansionState(history, renderMessages);
       _chatHistory = stagingHistory;
@@ -484,6 +500,11 @@ async function renderMessageWindow({
       await nextAnimationFrame();
 
       if (generation !== _messageRenderGeneration) return null;
+      if (intentEpoch !== null && intentEpoch !== _messageWindowIntentEpoch) {
+        _renderCache.clear();
+        refreshMessageWindowResizeObserver(history);
+        return null;
+      }
 
       _messageWindowResizeObserver?.disconnect();
       stagingHistory
@@ -540,8 +561,15 @@ async function renderMessageWindow({
       }
 
       await nextAnimationFrame();
+      if (generation !== _messageRenderGeneration) return null;
       refreshCollapsibleMessageOverflow(history);
       resumeCurrentDetailCollapse(history);
+      if (intentEpoch !== null && intentEpoch !== _messageWindowIntentEpoch) {
+        context.history = history;
+        context.mainScroller = null;
+        refreshMessageWindowResizeObserver(history);
+        return context;
+      }
       // ALWAYS re-apply once layout settles, not only when the first attempt
       // failed. The rebuild inserts nodes into a detached staging element, so at
       // first paint the window is still collapsed (`scrollHeight === clientHeight`);
@@ -749,6 +777,8 @@ async function renderMessageBatch(messages, options = {}) {
     );
   }
 
+  const previousDeferredHeaders = _deferredGroupHeaders;
+  if (context.windowRebuild) _deferredGroupHeaders = new Set();
   try {
     for (let i = 0; i < context.messages.length; i++) {
       if (generation !== _messageRenderGeneration) break;
@@ -830,6 +860,11 @@ async function renderMessageBatch(messages, options = {}) {
     }
 
     if (generation === _messageRenderGeneration) {
+      if (context.windowRebuild) {
+        const deferred = _deferredGroupHeaders;
+        _deferredGroupHeaders = previousDeferredHeaders;
+        deferred.forEach(updateProcessGroupHeader);
+      }
       updateMessageWindowIndicators(context.history);
       if (
         context.windowRebuild &&
@@ -841,6 +876,7 @@ async function renderMessageBatch(messages, options = {}) {
       await callJsExtensions("set_messages_after_loop", context);
     }
   } finally {
+    _deferredGroupHeaders = previousDeferredHeaders;
     _massRender = false;
     _windowedRender = false;
   }
@@ -1001,7 +1037,7 @@ export async function setMessage({
   if (handlerResult?.step) {
     handlerResult.step.__renderDetail = async () => {
       if (!handlerResult.step?.isConnected) return null;
-      return await requestDeferredMessageDetail(rawMessage);
+      return await requestDeferredMessageDetail(rawMessage, handlerResult.step);
     };
     handlerResult.step.__discardDetail = () =>
       discardProcessStepDetail(handlerResult.step);
@@ -1138,42 +1174,68 @@ function getProcessGroupPageState(messages) {
   const groups = new Map();
   for (const message of messages) {
     const group = _messageProcessGroups.get(message);
-    if (!group || !_messageIsProcessStep.has(message)) continue;
+    if (!group) continue;
     let state = groups.get(group.key);
     if (!state) {
       state = { group, steps: [] };
       groups.set(group.key, state);
     }
-    state.steps.push(message);
+    if (_messageIsProcessStep.has(message)) state.steps.push(message);
   }
   return groups;
 }
 
+function isReplayPageableTerminal(message) {
+  const kvps = message?.kvps || {};
+  return message?.type === "code_exe" && Number(message.agentno || 0) === 0 &&
+    / icon:\/\/done_all$/.test(message.heading || "") &&
+    kvps.background == null && kvps.wait == null;
+}
+
+function initializeReplayPages(messages, height) {
+  if (!height) return;
+  const groups = getProcessGroupPageState(messages);
+  const completed = new Set(messages.filter((message) =>
+    message.type === 'response' && Number(message.agentno || 0) === 0 &&
+    message.kvps?.finished === true
+  ).map((message) => _messageProcessGroups.get(message)?.key));
+  const limit = Math.min(PROCESS_GROUP_STEP_PAGE_SIZE, Math.max(8, Math.ceil(height / 60) + 4));
+  for (const [key, state] of groups) {
+    if (!completed.has(key) || _replayHiddenSteps.has(key)) continue;
+    const terminal = state.steps.filter((message) =>
+      isReplayPageableTerminal(message) && getMessageCacheKey(message)
+    );
+    if (terminal.length <= limit) continue;
+    _replayHiddenSteps.set(key, new Set(terminal.slice(0, -limit).map(getMessageCacheKey)));
+  }
+}
+
 function getProcessGroupRenderMessages(messages) {
   const groups = getProcessGroupPageState(messages);
-  const hiddenByGroup = new Map();
   _renderedProcessGroupPages = new Map();
-
+  const hiddenMessages = new Set();
   for (const [key, state] of groups) {
-    const limit = _processGroupStepLimits.get(key) ||
-      PROCESS_GROUP_STEP_PAGE_SIZE;
-    const hidden = Math.max(0, state.steps.length - limit);
-    hiddenByGroup.set(key, hidden);
+    const replayHidden = _replayHiddenSteps.get(key);
+    const limit = _processGroupStepLimits.get(key) || PROCESS_GROUP_STEP_PAGE_SIZE;
+    const legacyHidden = Math.max(0, state.steps.length - limit);
+    const hiddenSteps = state.steps.filter((message, index) => {
+      if (replayHidden) {
+        const key = getMessageCacheKey(message);
+        if (!isReplayPageableTerminal(message)) replayHidden.delete(key);
+        return replayHidden.has(key);
+      }
+      // Explicit status records and potentially running terminal steps remain visible.
+      return index < legacyHidden && index < state.steps.length - 1 &&
+        !['warning', 'error', 'rate_limit', 'response'].includes(message.type) &&
+        (message.type !== 'code_exe' || isReplayPageableTerminal(message));
+    });
+    hiddenSteps.forEach((message) => hiddenMessages.add(message));
     _renderedProcessGroupPages.set(key, {
-      ...state,
-      hidden,
-      visible: state.steps.length - hidden,
+      ...state, hiddenSteps, hidden: hiddenSteps.length,
+      visible: state.steps.length - hiddenSteps.length,
     });
   }
-
-  const seen = new Map();
-  return messages.filter((message) => {
-    const group = _messageProcessGroups.get(message);
-    if (!group || !_messageIsProcessStep.has(message)) return true;
-    const index = seen.get(group.key) || 0;
-    seen.set(group.key, index + 1);
-    return index >= (hiddenByGroup.get(group.key) || 0);
-  });
+  return messages.filter((message) => !hiddenMessages.has(message));
 }
 
 function hasOutOfOrderRender(messages, history) {
@@ -1211,6 +1273,32 @@ function hasCappedProcessGroupUpdate(messages, windowMessages, addedMessageKeys)
   });
 }
 
+function applyProcessGroupSummary(group, state) {
+  const { turnFinal, turnCurrent, turnSteps, turnStart, turnEnd } = state.group;
+  const signature = `${turnFinal}:${turnCurrent}:${turnSteps}:${turnStart}:${turnEnd}`;
+  if (group.dataset.turnSummary === signature) return;
+  group.dataset.turnSummary = signature;
+  group.dataset.turnFinal = turnFinal ? "1" : "0";
+  group.dataset.turnCurrent = turnCurrent ? "1" : "0";
+  if (turnFinal) {
+    group.dataset.turnSteps = String(turnSteps);
+    group.dataset.turnStart = turnStart ?? "";
+    group.dataset.turnEnd = turnEnd ?? "";
+  } else {
+    delete group.dataset.turnSteps;
+    delete group.dataset.turnStart;
+    delete group.dataset.turnEnd;
+  }
+  updateProcessGroupHeader(group);
+}
+
+function updateProcessGroupSummaries(history) {
+  history?.querySelectorAll(".process-group[data-render-group-key]").forEach((group) => {
+    const state = _renderedProcessGroupPages.get(group.dataset.renderGroupKey);
+    if (state) applyProcessGroupSummary(group, state);
+  });
+}
+
 function updateProcessGroupPagingControls(history) {
   const groupsByKey = new Map();
   history
@@ -1232,10 +1320,10 @@ function updateProcessGroupPagingControls(history) {
     // removing steps and recreating the button when the visible slice has not
     // changed is what made long sequences feel janky; the visible keys are the
     // only thing the refresh actually renders.
-    const visibleSteps = state.steps.slice(state.hidden);
-    const signature = visibleSteps
-      .map((message) => getMessageCacheKey(message) || "")
-      .join("|");
+    applyProcessGroupSummary(group, state);
+    const signature = state.steps
+      .map((message) => `${getMessageCacheKey(message) || ""}:${message.timestamp ?? ""}`)
+      .join("|") + `;hidden:${state.hiddenSteps.map(getMessageCacheKey).join('|')}`;
     if (group.dataset.pagingSignature === signature) continue;
 
     const allSteps = state.steps;
@@ -1251,7 +1339,7 @@ function updateProcessGroupPagingControls(history) {
     group.dataset.fullAgentSteps = String(
       Math.max(
         0,
-        allSteps.filter((message) => message?.type === "agent").length - 1,
+        allSteps.filter((message) => message?.type === "agent").length,
       ),
     );
     group.dataset.fullWarningSteps = String(
@@ -1281,8 +1369,7 @@ function updateProcessGroupPagingControls(history) {
     // does not, which left a capped group showing every step while still
     // offering "Show more".
     const hiddenKeys = new Set(
-      state.steps
-        .slice(0, state.hidden)
+      state.hiddenSteps
         .map((message) => getMessageCacheKey(message))
         .filter(Boolean),
     );
@@ -1312,7 +1399,7 @@ function updateProcessGroupPagingControls(history) {
       });
       stepsContainer.insertBefore(button, stepsContainer.firstChild);
     }
-    button.textContent = "Show more";
+    button.textContent = _replayHiddenSteps.has(key) ? "Show earlier steps" : "Show more";
     const nextCount = Math.min(PROCESS_GROUP_STEP_PAGE_SIZE, state.hidden);
     button.setAttribute("aria-label", `Show ${nextCount} earlier steps`);
     group.dataset.pagingSignature = signature;
@@ -1323,13 +1410,40 @@ function showMoreProcessGroupSteps(groupKey) {
   const generation = _messageRenderGeneration;
   const task = _messageRenderQueue.then(async () => {
     if (generation !== _messageRenderGeneration) return false;
-    const current = _processGroupStepLimits.get(groupKey) ||
-      PROCESS_GROUP_STEP_PAGE_SIZE;
-    _processGroupStepLimits.set(
-      groupKey,
-      current + PROCESS_GROUP_STEP_PAGE_SIZE,
-    );
-    await renderMessageWindow({ preserveScroll: true, generation });
+    const replayHidden = _replayHiddenSteps.get(groupKey);
+    const state = _renderedProcessGroupPages.get(groupKey);
+    const reveal = (state?.hiddenSteps || []).slice(-PROCESS_GROUP_STEP_PAGE_SIZE);
+    const active = document.activeElement;
+    const restoreFocus = active?.classList.contains("process-group-show-more") &&
+      active.closest(".process-group")?.dataset.renderGroupKey === groupKey;
+    if (replayHidden) {
+      // Disclosure navigates earlier content; later resize callbacks must not
+      // pull the reader back to the tail after the anchor-preserving rebuild.
+      _messageWindowPinnedUp = true;
+      _messageWindowFollowTail = false;
+      cancelPendingScroll(getChatHistoryEl());
+      for (const message of reveal) {
+        replayHidden.delete(getMessageCacheKey(message));
+      }
+    } else {
+      const current = _processGroupStepLimits.get(groupKey) || PROCESS_GROUP_STEP_PAGE_SIZE;
+      _processGroupStepLimits.set(groupKey, current + PROCESS_GROUP_STEP_PAGE_SIZE);
+    }
+    const rendered = await renderMessageWindow({ preserveScroll: true, generation });
+    if (rendered && restoreFocus && generation === _messageRenderGeneration &&
+        document.activeElement === document.body) {
+      const group = [...(getChatHistoryEl()?.querySelectorAll(".process-group[data-render-group-key]") || [])]
+        .find((element) => element.dataset.renderGroupKey === groupKey);
+      const control = group?.querySelector(".process-group-show-more");
+      const firstKey = getMessageCacheKey(reveal[0]);
+      const firstStep = firstKey && [...(group?.querySelectorAll(".process-step[data-message-key]") || [])]
+        .find((element) => element.dataset.messageKey === firstKey);
+      const target = control || firstStep;
+      if (target) {
+        if (!control) target.setAttribute("tabindex", "-1");
+        target.focus({ preventScroll: true });
+      }
+    }
     return true;
   });
   _messageRenderQueue = task.catch(() => undefined);
@@ -1370,14 +1484,15 @@ async function renderDeferredMessageDetail(message) {
   return entry;
 }
 
-function requestDeferredMessageDetail(message) {
-  if (_messageWindowRenderPromise) {
+function requestDeferredMessageDetail(message, step) {
+  const staging = _chatHistory?.classList?.contains("message-window-staging") ? _chatHistory : null;
+  if (staging?.contains(step)) {
     return renderDeferredMessageDetail(message);
   }
 
   const generation = _messageRenderGeneration;
   const task = _messageRenderQueue.then(async () => {
-    if (generation !== _messageRenderGeneration) return null;
+    if (generation !== _messageRenderGeneration || !step?.isConnected) return null;
     return await renderDeferredMessageDetail(message);
   });
   _messageRenderQueue = task.catch(() => undefined);
@@ -1390,6 +1505,7 @@ function bindMessageWindow(history) {
   _lastMessageWindowScrollTop = history.scrollTop;
 
   const noteUserScrollIntent = () => {
+    _messageWindowIntentEpoch++;
     _messageWindowUserScrollUntil =
       messageWindowNow() + MESSAGE_WINDOW_USER_SCROLL_GRACE_MS;
   };
@@ -1565,6 +1681,95 @@ export function setOlderLogAvailability(available) {
   updateMessageWindowIndicators(getChatHistoryEl());
 }
 
+function initialTailCount(history) {
+  const height = history?.clientHeight || 0;
+  if (height < 1) return _messageWindow.initialLimit;
+  return Math.min(_messageWindow.initialLimit, Math.max(8, Math.ceil(height / 60) + 4));
+}
+
+function scheduleTailFill(history, generation, intentEpoch) {
+  requestAnimationFrame(() => {
+    const task = _messageRenderQueue.then(async () => {
+      if (generation !== _messageRenderGeneration || intentEpoch !== _messageWindowIntentEpoch ||
+          !_messageWindowFollowTail || !_messageWindow.isAtTail() || !history?.clientHeight ||
+          !_messageWindow.hasOlder || _messageWindow.baseRenderedCount >= _messageWindow.initialLimit) return;
+      // A mounted replay disclosure already fills the viewport; leave older raw
+      // history to the ordinary boundary pager rather than adding overscan.
+      if (history.scrollHeight > history.clientHeight &&
+          [..._renderedProcessGroupPages].some(([key, state]) =>
+            state.hidden > 0 && _replayHiddenSteps.has(key) &&
+            history.querySelector(`.process-group[data-render-group-key="${CSS.escape(key)}"] .process-group-show-more`)
+          )) return;
+      const first = history.querySelector(':scope > .message-group');
+      if (!first || first.getBoundingClientRect().top <=
+          history.getBoundingClientRect().top - history.clientHeight * 0.25) return;
+      const priorStart = _messageWindow.start;
+      const priorVisibleStart = _messageWindow.visibleStart;
+      _messageWindow.start = Math.max(0, _messageWindow.end - _messageWindow.initialLimit);
+      const prefixCount = priorVisibleStart - _messageWindow.visibleStart;
+      if (prefixCount <= 0) {
+        _messageWindow.start = priorStart;
+        return;
+      }
+      const allMessages = _messageWindow.visibleMessages();
+      const prefixKeys = new Set(allMessages.slice(0, prefixCount));
+      const prefix = getProcessGroupRenderMessages(allMessages).filter((message) => prefixKeys.has(message));
+      const stage = createMessageWindowStagingHistory(history);
+      let committed = false;
+      _messageWindowSuppressScrollEvents = true;
+      _chatHistory = stage;
+      try {
+        const result = await renderMessageBatch(prefix, {
+          forceHistoryEmpty: true,
+          forceMassRender: true,
+          suppressScroll: true,
+          windowedRender: shouldDeferReplayDetails(prefix),
+          windowRebuild: true,
+          generation,
+        });
+        if (!result || generation !== _messageRenderGeneration || intentEpoch !== _messageWindowIntentEpoch) return;
+        updateProcessGroupPagingControls(stage);
+        const anchor = captureMessageWindowAnchor(history);
+        const oldHeight = history.scrollHeight;
+        const oldTop = history.scrollTop;
+        const firstGroup = history.querySelector(':scope > .message-group');
+        const token = ++_messageWindowAnchorGuardToken;
+        history.style.overflowAnchor = 'none';
+        if (_messageWindowAnchorGuardFrame) cancelAnimationFrame(_messageWindowAnchorGuardFrame);
+        for (const node of [...stage.querySelectorAll(':scope > .message-group')]) {
+          history.insertBefore(node, firstGroup);
+        }
+        if (!anchor || !restoreMessageWindowAnchor(history, anchor)) {
+          history.scrollTop = oldTop + history.scrollHeight - oldHeight;
+        }
+        committed = true;
+        updateMessageWindowIndicators(history);
+        refreshCollapsibleMessageOverflow(history);
+        _messageWindowResizeObserver?.disconnect();
+        refreshMessageWindowResizeObserver(history);
+        _messageWindowAnchorGuardFrame = requestAnimationFrame(() => {
+          _messageWindowAnchorGuardFrame = 0;
+          if (token === _messageWindowAnchorGuardToken) history.style.overflowAnchor = '';
+        });
+      } finally {
+        if (!committed && generation === _messageRenderGeneration) {
+          _messageWindow.start = priorStart;
+          getProcessGroupRenderMessages(_messageWindow.visibleMessages());
+          _renderCache.clear();
+        }
+        stage.remove();
+        if (_chatHistory === stage) _chatHistory = history;
+        if (generation === _messageRenderGeneration) _messageWindowSuppressScrollEvents = false;
+        if (generation === _messageRenderGeneration && !committed) {
+          _messageWindowResizeObserver?.disconnect();
+          refreshMessageWindowResizeObserver(history);
+        }
+      }
+    });
+    _messageRenderQueue = task.catch(() => undefined);
+  });
+}
+
 async function shiftMessageWindow(direction) {
   await loadAdjacentMessageWindow(direction);
 }
@@ -1588,6 +1793,7 @@ export function loadAdjacentMessageWindow(direction) {
     if (!shifted && direction === "older" && _olderLogLoader) {
       // Everything loaded is already on screen; ask the server for an older page.
       const loaded = await _olderLogLoader();
+      if (generation !== _messageRenderGeneration) return false;
       if (loaded) shifted = _messageWindow.shiftOlder();
     }
     if (!shifted) return false;
@@ -1596,10 +1802,10 @@ export function loadAdjacentMessageWindow(direction) {
       prepend: direction === "older",
       generation,
     });
-    return true;
+    return generation === _messageRenderGeneration;
   });
   const task = renderTask.finally(() => {
-    if (_messageWindowLoadingDirection === direction) {
+    if (generation === _messageRenderGeneration && _messageWindowLoadingDirection === direction) {
       _messageWindowLoadingDirection = null;
       setMessageWindowIndicatorLoading(getChatHistoryEl(), direction, false);
     }
@@ -1622,8 +1828,16 @@ export function scrollMessageWindowToEdge(edge) {
         history?.scrollTo({ top: 0, behavior: "instant" });
         return true;
       }
+      const priorStart = _messageWindow.start;
+      const priorEnd = _messageWindow.end;
+      const intentEpoch = _messageWindowIntentEpoch;
       _messageWindow.showHead();
-      await renderMessageWindow({ preserveScroll: false, generation });
+      const rendered = await renderMessageWindow({ preserveScroll: false, generation, intentEpoch });
+      if (generation !== _messageRenderGeneration) return false;
+      if (!rendered || intentEpoch !== _messageWindowIntentEpoch) {
+        if (!rendered) { _messageWindow.start = priorStart; _messageWindow.end = priorEnd; }
+        return false;
+      }
       history?.scrollTo({ top: 0, behavior: "instant" });
       return true;
     }
@@ -1635,9 +1849,20 @@ export function scrollMessageWindowToEdge(edge) {
       if (history) history.scrollTop = history.scrollHeight;
       return true;
     }
-    _messageWindow.showTail();
-    await renderMessageWindow({ preserveScroll: false, generation });
+    const priorStart = _messageWindow.start;
+    const priorEnd = _messageWindow.end;
+    const intentEpoch = _messageWindowIntentEpoch;
+    _messageWindow.showTail(initialTailCount(history));
+    const rendered = await renderMessageWindow({ preserveScroll: false, generation, intentEpoch });
+    if (generation !== _messageRenderGeneration) return false;
+    if (!rendered || intentEpoch !== _messageWindowIntentEpoch) {
+      if (!rendered) { _messageWindow.start = priorStart; _messageWindow.end = priorEnd; }
+      _messageWindowPinnedUp = true;
+      _messageWindowFollowTail = false;
+      return false;
+    }
     if (history) history.scrollTop = history.scrollHeight;
+    scheduleTailFill(history, generation, intentEpoch);
     return true;
   });
   _messageRenderQueue = task.catch(() => undefined);
@@ -1645,7 +1870,9 @@ export function scrollMessageWindowToEdge(edge) {
 }
 
 export function getMessageWindowState() {
-  return getMessageWindowContext();
+  const state = getMessageWindowContext();
+  state.hasOlder = state.hasOlder || _olderLogPagerAvailable;
+  return state;
 }
 
 /**
@@ -2012,6 +2239,7 @@ function getOrCreateProcessGroup(
   // answer).
   const lastGroup = getLastProcessGroup();
   if (
+    !renderInfo &&
     lastGroup &&
     isProcessGroupComplete(lastGroup) &&
     Number.isFinite(incomingNo)
@@ -2024,7 +2252,7 @@ function getOrCreateProcessGroup(
   }
 
   // if not found, try to find the last process group
-  const existing = getLastProcessGroup(allowCompleted);
+  const existing = !renderInfo && getLastProcessGroup(allowCompleted);
   if (existing) return existing;
 
   // lastly create new
@@ -2353,6 +2581,7 @@ function renderProcessStepDetail({
 function stepIsAboveViewport(step) {
   const history = getChatHistoryEl();
   if (!history || !step || !history.contains(step)) return false;
+  if (history.classList.contains("message-window-staging")) return false;
   return step.getBoundingClientRect().bottom <= history.getBoundingClientRect().top + 1;
 }
 
@@ -2839,7 +3068,8 @@ export function drawMessageAgent({
   // the agent step carries no terminal flag of its own, and a finished step must
   // not keep a multi-thousand-character block on screen.
   const reasoningText = String(kvps?.reasoning ?? "").trim();
-  if (reasoningText && isTurnLive() && !kvps?.thoughts) {
+  const renderGroup = arguments[0][PROCESS_GROUP_RENDER_INFO];
+  if (reasoningText && isTurnLive() && renderGroup?.turnCurrent !== false && !kvps?.thoughts) {
     displayKvps["icon://psychology[Reasoning]"] = reasoningText;
   }
   if (kvps?.thoughts) displayKvps["icon://lightbulb[Thoughts]"] = kvps.thoughts;
@@ -2957,9 +3187,9 @@ export function drawMessageResponse({
       // Do not route through getOrCreateProcessGroup: while a turn is active its
       // last-group fallback may return this same group. Force a fresh left-side
       // process group so a different response id cannot join an older answer.
-      const groupIdentity = renderInfo?.id || id;
-      group = createProcessGroup(groupIdentity);
-      if (renderInfo?.key) group.dataset.renderGroupKey = renderInfo.key;
+      // Identity must be the NEW response id: `renderInfo` describes the group
+      // being escaped, so reusing it would duplicate that DOM id and anchor key.
+      group = createProcessGroup(id);
       group.classList.add("embedded");
       if (_scrollOnNextProcessGroup === "wait") {
         _scrollOnNextProcessGroup = "scroll";
@@ -4212,6 +4442,10 @@ export function cleanStepTitle(text, maxLength = 100) {
  * Update process group header with step count, status, and metrics
  */
 function updateProcessGroupHeader(group) {
+  if (_deferredGroupHeaders) {
+    _deferredGroupHeaders.add(group);
+    return;
+  }
   const header = group.querySelector(".process-group-header");
   const steps = group.querySelectorAll(".process-step");
   const titleEl = header.querySelector(".group-title");
@@ -4268,12 +4502,11 @@ function updateProcessGroupHeader(group) {
   const stepsMetricValEl =
     stepMetricContainerEl?.querySelector(".metric-value");
   if (stepsMetricValEl) {
-    let genSteps = Number(group.dataset.fullAgentSteps);
+    let genSteps = Number(group.dataset.turnSteps ?? group.dataset.fullAgentSteps);
     if (!Number.isFinite(genSteps)) {
       genSteps = group.querySelectorAll(
         '.process-step[data-log-type="agent"]',
       ).length;
-      genSteps -= 1; // don't count response as step
     }
     stepsMetricValEl.textContent = genSteps.toString();
     if (genSteps <= 0)
@@ -4290,16 +4523,21 @@ function updateProcessGroupHeader(group) {
     // or an ISO string depending on the producer; `timeToMs` normalises all three.
     const date = new Date(timeToMs(startTimestamp));
     const hour12 = getUserHour12();
-    timeMetricEl.textContent = new Intl.DateTimeFormat(undefined, {
-      hour: hour12 ? "numeric" : "2-digit",
-      minute: "2-digit",
-      hour12,
-      timeZone: getUserTimezone(),
-    }).format(date);
-    if (timeMetricContainerEl) {
-      const fullDateTime = formatDateTime(date.toISOString(), "short");
-      timeMetricContainerEl.title =
-        timeMetricContainerEl.dataset.bsOriginalTitle = fullDateTime;
+    const timeZone = getUserTimezone();
+    const timeKey = `${startTimestamp}:${hour12}:${timeZone}`;
+    if (timeMetricContainerEl?.dataset.timeKey !== timeKey) {
+      timeMetricEl.textContent = new Intl.DateTimeFormat(undefined, {
+        hour: hour12 ? "numeric" : "2-digit",
+        minute: "2-digit",
+        hour12,
+        timeZone,
+      }).format(date);
+      if (timeMetricContainerEl) {
+        const fullDateTime = formatDateTime(date.toISOString(), "short");
+        timeMetricContainerEl.title =
+          timeMetricContainerEl.dataset.bsOriginalTitle = fullDateTime;
+        timeMetricContainerEl.dataset.timeKey = timeKey;
+      }
     }
   }
 
@@ -4307,16 +4545,20 @@ function updateProcessGroupHeader(group) {
   // seconds from paging) while `data-timestamp` is already milliseconds. One
   // unconditional `* 1000` here mixed the two units and produced a bogus duration
   // (or 0) depending on which branch won. `timeToMs` normalises both.
-  const firstTimestampMs = group.dataset.fullStartTimestamp
+  const firstTimestampMs = group.dataset.turnStart
+    ? timeToMs(group.dataset.turnStart)
+    : group.dataset.fullStartTimestamp
     ? timeToMs(group.dataset.fullStartTimestamp)
     : timeToMs(steps[0]?.getAttribute("data-timestamp"));
-  const lastTimestampMs = group.dataset.fullEndTimestamp
+  const lastTimestampMs = group.dataset.turnEnd
+    ? timeToMs(group.dataset.turnEnd)
+    : group.dataset.fullEndTimestamp
     ? timeToMs(group.dataset.fullEndTimestamp)
     : timeToMs(steps[steps.length - 1]?.getAttribute("data-timestamp"));
   const durationText =
     isCompleted &&
     metricsEl &&
-    steps.length > 0 &&
+    (steps.length > 0 || Boolean(group.dataset.turnStart && group.dataset.turnEnd)) &&
     firstTimestampMs > 0 &&
     lastTimestampMs > 0 &&
     formatDuration(Math.max(0, lastTimestampMs - firstTimestampMs));
@@ -4374,13 +4616,14 @@ function isProcessGroupComplete(group) {
   // guard below is only needed to stop the *premature* close, and letting it
   // override a completed group re-opened END back to a spinner whenever a plugin
   // emitted a post-turn info step (which re-arms `progress_active`).
+  if (group?.dataset?.turnFinal === "0") return false;
   if (group?.hasAttribute?.("data-group-complete")) return true;
   // A live turn must never render END. `data-turn-active` mirrors the
   // authoritative `turn_active` snapshot field (task liveness), not the display
   // flag; without it the badge flipped to END 1.7-3.2 s in while steps kept
   // arriving for another 13 s.
   const historyEl = document.getElementById("chat-history");
-  if (historyEl?.dataset?.turnActive === "1") return false;
+  if (historyEl?.dataset?.turnActive === "1" && group?.dataset?.turnCurrent !== "0") return false;
   // naturally completed group
   const response = group.querySelector(".process-group-response");
   if (!response) return false;

@@ -38,6 +38,7 @@ class FakeAgent:
         return {
             "fw.msg_misformat.md": "misformatted",
             "fw.msg_duplicate_tool_ids.md": "duplicate tool IDs",
+            "fw.msg_incomplete_tool_args.md": "incomplete tool args",
             "fw.msg_empty_response.md": "empty",
             "fw.msg_repeat.md": "repeat",
             "fw.msg_repeat_response.md": "Repeated response detected. Retrying.",
@@ -99,6 +100,27 @@ def test_empty_result_counts_toward_unusable_response_limit(monkeypatch):
     else:
         raise AssertionError("empty response should stop at the configured limit")
 
+    assert agent.loop_data.params_persistent[response_loop.STATE_KEY]["count"] == 2
+
+
+def test_incomplete_tool_args_counts_toward_unusable_response_limit(monkeypatch):
+    monkeypatch.setattr(
+        response_loop,
+        "get_settings",
+        lambda: {"max_consecutive_unusable_responses": 2},
+    )
+    agent = FakeAgent("")
+    data = {"args": (), "kwargs": {"message": "incomplete tool args"}}
+
+    response_loop.StopUnusableResponseLoop(agent).execute(data)
+    assert "exception" not in data or data["exception"] is None
+
+    agent.loop_data.iteration = 1
+    response_loop.StopUnusableResponseLoop(agent).execute(data)
+
+    error = data.get("exception")
+    assert isinstance(error, response_loop.HandledException)
+    assert str(error) == "stopped at 2"
     assert agent.loop_data.params_persistent[response_loop.STATE_KEY]["count"] == 2
 
 

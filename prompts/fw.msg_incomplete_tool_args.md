@@ -1,0 +1,1 @@
+Your previous response did not finish one or more native tool call argument payloads as a complete JSON object. No local tool calls from that response were executed; provider built-in calls may already have run. Retry with complete JSON arguments for every tool call.

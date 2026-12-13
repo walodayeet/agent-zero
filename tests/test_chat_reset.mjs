@@ -117,6 +117,103 @@ test('empty identity remains compatible for older pages', async () => {
   assert.equal(merged.length, 1);
 });
 
+test('navigation does not scroll after cancelled page load', async () => {
+  let resolveLoad, scrolls = 0;
+  const scroller = { getBoundingClientRect: () => ({ top: 0 }) };
+  const sandbox = vm.createContext({
+    createStore: (_name, model) => model,
+    getMessageWindowState: () => ({ hasOlder: true, hasNewer: true }),
+    loadAdjacentMessageWindow: () => new Promise(resolve => { resolveLoad = resolve; }),
+    document: { getElementById: () => scroller },
+  });
+  const nav = vm.runInContext(withoutImports(source('webui/components/chat/navigation/chat-navigation-store.js')).replace(/export \{ store \};/, '') + '\nstore;', sandbox);
+  nav._getUserMessagePositions = () => [];
+  nav._scrollToLastUserAboveThreshold = () => scrolls++;
+  nav._scrollToFirstUserBelowThreshold = () => scrolls++;
+  for (const method of ['scrollToPrevUserMessage', 'scrollToNextUserMessage']) {
+    const before = scrolls;
+    const pending = nav[method]();
+    resolveLoad(false);
+    await pending;
+    assert.equal(scrolls, before);
+    const success = nav[method]();
+    resolveLoad(true);
+    await success;
+    assert.equal(scrolls, before + 1);
+  }
+});
+
+test('edge rebuild preserves reader intent and permits next tail request', async () => {
+  let release, scrolls = 0;
+  const history = { scrollHeight: 500, set scrollTop(value) { scrolls++; }, scrollTo() { scrolls++; } };
+  const window = { start: 0, end: 40, hasOlder: true,
+    isAtTail() { return this.end === 100; },
+    showTail() { this.start = 40; this.end = 100; },
+    showHead() { this.start = 0; this.end = 60; },
+  };
+  const sandbox = vm.createContext({
+    _messageRenderGeneration: 1, _messageWindowIntentEpoch: 0, _messageRenderQueue: Promise.resolve(),
+    _messageWindow: window, _messageWindowPinnedUp: false, _messageWindowFollowTail: true,
+    getChatHistoryEl: () => history, cancelPendingScroll() {},
+    initialTailCount: () => 20, scheduleTailFill() {},
+    renderMessageWindow: () => new Promise(resolve => { release = resolve; }),
+  });
+  vm.runInContext(section(source('webui/js/messages.js'), 'export function scrollMessageWindowToEdge(', '\nexport function getMessageWindowState('), sandbox);
+  const pending = sandbox.scrollMessageWindowToEdge('end');
+  await Promise.resolve();
+  sandbox._messageWindowIntentEpoch++;
+  release(null);
+  assert.equal(await pending, false);
+  assert.deepEqual([window.start, window.end, scrolls], [0, 40, 0]);
+  assert.equal(sandbox._messageWindowFollowTail, false);
+  const retry = sandbox.scrollMessageWindowToEdge('end');
+  await Promise.resolve();
+  release({});
+  assert.equal(await retry, true);
+  assert.deepEqual([window.start, window.end, scrolls], [40, 100, 1]);
+});
+
+test('detail from live history waits for staging and stale details do not render', async () => {
+  const live = { isConnected: true }, staged = { isConnected: true };
+  const calls = [];
+  let release;
+  const sandbox = vm.createContext({
+    _chatHistory: { classList: { contains: () => true }, contains: step => step === staged },
+    _messageWindowRenderPromise: Promise.resolve(), _messageRenderGeneration: 1,
+    _messageRenderQueue: new Promise(resolve => { release = resolve; }),
+    renderDeferredMessageDetail: async message => calls.push(message),
+  });
+  vm.runInContext(section(source('webui/js/messages.js'), 'function requestDeferredMessageDetail(', '\nfunction bindMessageWindow('), sandbox);
+  await sandbox.requestDeferredMessageDetail('stage', staged);
+  const pending = sandbox.requestDeferredMessageDetail('live', live);
+  assert.deepEqual(calls, ['stage']);
+  sandbox._messageRenderGeneration++;
+  release();
+  await pending;
+  assert.deepEqual(calls, ['stage']);
+});
+
+test('stale paging cannot shift new chat or clear its loading indicator', async () => {
+  let release;
+  let shifts = 0;
+  const sandbox = vm.createContext({
+    _messageRenderGeneration: 1, _messageWindowLoadingDirection: null,
+    _messageRenderQueue: Promise.resolve(),
+    _messageWindow: { shiftOlder() { shifts++; return false; } },
+    _olderLogLoader: () => new Promise(resolve => { release = resolve; }),
+    getChatHistoryEl: () => ({}), setMessageWindowIndicatorLoading() {},
+    renderMessageWindow: async () => {},
+  });
+  vm.runInContext(section(source('webui/js/messages.js'), 'export function loadAdjacentMessageWindow(', '\nexport function scrollMessageWindowToEdge('), sandbox);
+  const pending = sandbox.loadAdjacentMessageWindow('older');
+  await Promise.resolve();
+  sandbox._messageRenderGeneration++;
+  sandbox._messageWindowLoadingDirection = 'older';
+  release(true);
+  assert.equal(await pending, false);
+  assert.equal(shifts, 1);
+  assert.equal(sandbox._messageWindowLoadingDirection, 'older');
+});
 
 function gateHarness() {
   const saved = new Map();
@@ -191,7 +288,7 @@ test('a changed log GUID drops cached history and setup state before replaying t
     _messageRenderGeneration: 0, _renderCache: new Map(), _messageWindow: cache, _massRender: false, _windowedRender: false,
     _scrollOnNextProcessGroup: null, _messageWindowFollowTail: false, _messageWindowLoadingDirection: null,
     _messageWindowSuppressScrollEvents: false, _messageWindowPointerActive: false, _messageWindowUserScrollUntil: 0,
-    _messageWindowResizeObserver: null, _processGroupStepLimits: new Map(), _renderedProcessGroupPages: new Map(),
+    _messageWindowResizeObserver: null, _processGroupStepLimits: new Map(), _replayHiddenSteps: new Set(), _renderedProcessGroupPages: new Map(),
     chatsStore: { contexts: [] }, tasksStore: { tasks: [] },
     setMessages: async logs => {
       assert.equal(history.dataset.turnActive, '1', 'live flag must precede row rendering');
@@ -225,6 +322,146 @@ test('a changed log GUID drops cached history and setup state before replaying t
     { no: 2, id: 'new-turn', type: 'response' },
   ] });
   assert.equal(sandbox.lastLogStart, 0, 'sparse updates must not advance the oldest loaded cursor');
+});
+
+test('reasoning belongs only to current live turn', async () => {
+  const windowModule = await import('data:text/javascript;base64,' + Buffer.from(source('webui/js/message-window.js')).toString('base64'));
+  const previous = { no: 1, type: 'agent', heading: 'previous', kvps: { reasoning: 'previous reason' } };
+  const current = { no: 3, type: 'agent', heading: 'current', kvps: { reasoning: 'current reason' } };
+  const messages = [{ no: 0, type: 'user' }, previous, { no: 2, type: 'user' }, current];
+  const units = windowModule.classifyMessageRenderUnits(messages);
+  const renderInfo = Symbol('process group');
+  let active = true, displayed;
+  const sandbox = vm.createContext({
+    PROCESS_GROUP_RENDER_INFO: renderInfo, cleanStepTitle: text => text,
+    isTurnLive: () => active, preferencesStore: { showToolArgs: false },
+    createActionButton: () => null, stepDetailStore: {}, buildDetailPayload() {},
+    drawProcessStep: args => { displayed = args.kvps; return {}; },
+    copyToClipboard() {}, ttsService: {},
+  });
+  const messagesSource = source('webui/js/messages.js');
+  const start = messagesSource.indexOf('export function drawMessageAgent(');
+  const end = messagesSource.indexOf('\n/**\n * @param {MessageHandlerArgs', start);
+  vm.runInContext(messagesSource.slice(start, end).replace('export function', 'function'), sandbox);
+  const reasoning = 'icon://psychology[Reasoning]';
+  const render = (message, group) => {
+    sandbox.drawMessageAgent({ ...message, [renderInfo]: group });
+    return displayed[reasoning];
+  };
+  assert.equal(render(previous, units[1].group), undefined, 'old turn reasoning must stay hidden');
+  assert.equal(render(current, units[3].group), 'current reason', 'current live reasoning must remain visible');
+  active = false;
+  assert.equal(render(current, units[3].group), undefined, 'completed turn reasoning must disappear');
+  active = true;
+  assert.equal(render(current, undefined), 'current reason', 'unknown classification remains conservative');
+});
+
+test('status header follows live, idle, and late metric updates', () => {
+  const history = { dataset: { turnActive: '1' } };
+  const badge = {};
+  const value = () => ({ textContent: '' });
+  const stepsValue = value(), durationValue = value();
+  const metric = val => ({ querySelector: () => val, classList: { add() {}, remove() {} } });
+  const stepsMetric = metric(stepsValue), durationMetric = metric(durationValue);
+  const metrics = { querySelector: selector => selector === '.metric-steps' ? stepsMetric :
+    selector === '.metric-duration' ? durationMetric : null };
+  const header = { querySelector: selector => selector === '.step-badge' ? badge :
+    selector === '.group-metrics' ? metrics : null };
+  const makeStep = (code, ts) => ({ getAttribute: name => name === 'data-step-code' ? code :
+    name === 'data-timestamp' ? String(ts) : name === 'data-log-type' ? 'agent' : null,
+    querySelector: () => null });
+  const steps = [makeStep('GEN', 1000), makeStep('EXE', 4000)];
+  const response = { getAttribute: () => null };
+  const group = { dataset: { fullAgentSteps: '1', fullStartTimestamp: '1000', fullEndTimestamp: '4000' },
+    hasAttribute: () => false, getAttribute: () => null,
+    querySelector: selector => selector === '.process-group-header' ? header :
+      selector === '.process-group-response' ? response : null,
+    querySelectorAll: selector => selector === '.process-step' ? steps : [] };
+  const sandbox = vm.createContext({ document: { getElementById: () => history },
+    _deferredGroupHeaders: null,
+    timeToMs: value => Number(value), formatDuration: value => `${value}ms` });
+  vm.runInContext(section(source('webui/js/messages.js'), 'function updateProcessGroupHeader(', '/**\n * Repaint the transcript header'), sandbox);
+  sandbox._deferredGroupHeaders = new Set();
+  sandbox.updateProcessGroupHeader(group);
+  sandbox.updateProcessGroupHeader(group);
+  assert.equal(sandbox._deferredGroupHeaders.size, 1, 'staged updates deduplicate by group');
+  assert.equal(badge.outerHTML, undefined, 'staged header is not formatted per step');
+  sandbox._deferredGroupHeaders = null;
+  sandbox.updateProcessGroupHeader(group);
+  assert.match(badge.outerHTML, /EXE/, 'live answer must not end the group');
+  assert.equal(stepsValue.textContent, '1');
+  delete history.dataset.turnActive;
+  sandbox.updateProcessGroupHeader(group);
+  assert.match(badge.outerHTML, /END/);
+  assert.equal(durationValue.textContent, '3000ms');
+  group.dataset.turnSteps = '2';
+  group.dataset.turnStart = '500';
+  group.dataset.turnEnd = '7000';
+  sandbox.updateProcessGroupHeader(group);
+  assert.equal(stepsValue.textContent, '2');
+  assert.equal(durationValue.textContent, '6500ms');
+  group.dataset.turnFinal = '0';
+  sandbox.updateProcessGroupHeader(group);
+  assert.doesNotMatch(badge.outerHTML, /END/, 'earlier segment must not report turn completion');
+  group.dataset.turnFinal = '1';
+  group.dataset.turnCurrent = '0';
+  history.dataset.turnActive = '1';
+  sandbox.updateProcessGroupHeader(group);
+  assert.match(badge.outerHTML, /END/, 'historical final remains END during a later live turn');
+  steps.length = 0;
+  sandbox.updateProcessGroupHeader(group);
+  assert.equal(stepsValue.textContent, '2', 'answer-only final group retains turn step count');
+  assert.equal(durationValue.textContent, '6500ms', 'answer-only final group retains turn duration');
+});
+
+test('staging detail cleanup skips viewport geometry while live history preserves it', () => {
+  let staging = true, reads = 0;
+  const history = { contains: () => true, classList: { contains: () => staging },
+    getBoundingClientRect() { reads++; return { top: 100 }; } };
+  const step = { getBoundingClientRect() { reads++; return { bottom: 90 }; } };
+  const sandbox = vm.createContext({ getChatHistoryEl: () => history });
+  vm.runInContext(section(source('webui/js/messages.js'), 'function stepIsAboveViewport(', 'function discardProcessStepDetail('), sandbox);
+  assert.equal(sandbox.stepIsAboveViewport(step), false);
+  assert.equal(reads, 0, 'offscreen staging must not force layout');
+  staging = false;
+  assert.equal(sandbox.stepIsAboveViewport(step), true, 'live above-viewport guard remains');
+  assert.equal(reads, 2);
+});
+
+test('answer-only final group participates in summary refresh', () => {
+  const answer = { type: 'response' };
+  const group = { key: 'final', turnFinal: true, turnSteps: 2, turnStart: 1, turnEnd: 5 };
+  const sandbox = vm.createContext({
+    _messageProcessGroups: new WeakMap([[answer, group]]),
+    _messageIsProcessStep: new WeakSet(),
+  });
+  vm.runInContext(section(source('webui/js/messages.js'), 'function getProcessGroupPageState(', '\nfunction getProcessGroupRenderMessages('), sandbox);
+  const state = sandbox.getProcessGroupPageState([answer]).get('final');
+  assert.equal(state.group.turnSteps, 2);
+  assert.equal(state.steps.length, 0);
+});
+
+test('incremental summary updates mounted groups and revises prior segment status', () => {
+  const groups = [
+    { dataset: { renderGroupKey: 'a' } },
+    { dataset: { renderGroupKey: 'b' } },
+  ];
+  const states = new Map([
+    ['a', { group: { turnFinal: false, turnCurrent: true } }],
+    ['b', { group: { turnFinal: true, turnCurrent: true, turnSteps: 2, turnStart: 100, turnEnd: 120 } }],
+  ]);
+  const repainted = [];
+  const sandbox = vm.createContext({ _renderedProcessGroupPages: states,
+    updateProcessGroupHeader: group => repainted.push(group.dataset.renderGroupKey) });
+  vm.runInContext(section(source('webui/js/messages.js'), 'function applyProcessGroupSummary(', 'function updateProcessGroupPagingControls('), sandbox);
+  sandbox.updateProcessGroupSummaries({ querySelectorAll: () => groups });
+  assert.equal(groups[0].dataset.turnFinal, '0');
+  assert.equal(groups[1].dataset.turnSteps, '2');
+  assert.equal(groups[1].dataset.turnStart, 100);
+  assert.equal(groups[1].dataset.turnEnd, 120);
+  assert.deepEqual(repainted, ['a', 'b']);
+  sandbox.updateProcessGroupSummaries({ querySelectorAll: () => groups });
+  assert.equal(repainted.length, 2, 'unchanged summaries must not repaint');
 });
 
 test('a root response completes its GEN group even when a model setup card is the DOM tail', () => {

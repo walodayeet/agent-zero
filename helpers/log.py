@@ -156,6 +156,9 @@ class LogItem:
     guid: str = ""
     timestamp: float = 0.0
     agentno: int = 0
+    # Persisted salted fingerprint of the message's attachment bytes. It is
+    # intentionally absent from `output()`, so it never reaches a client.
+    attachment_fingerprint: Optional[dict] = None
 
     def __post_init__(self):
         self.guid = self.log.guid

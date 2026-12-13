@@ -9,14 +9,18 @@
   width: 100%;
   overflow-y: scroll;
   overflow-x: hidden;
-  overflow-anchor: none;
+  /* Native anchoring owns height compensation for arbitrary churn (replayed
+     rows, lazy details, collapse). Only the full-window swap in
+     `renderMessageWindow` disables it inline, because that swap removes the
+     anchor node and restores the offset itself. */
+  overflow-anchor: auto;
   scroll-behavior: auto !important; /* avoid infinite scrolling! */
   padding-left: var(--spacing-sm) !important;
   padding-right: var(--spacing-md) !important;
   padding-top: 4rem !important;
   padding-bottom: 4rem !important;
-  -webkit-transition: all 0.3s ease;
-  transition: all 0.3s ease;
+  /* No `transition: all` here: a transition on the scrolling container is a
+     style-recalc/jank source, and nothing uses it. */
 }
 
 #chat-history.message-window-staging,

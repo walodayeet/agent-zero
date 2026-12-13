@@ -83,7 +83,7 @@ export function classifyMessageRenderUnits(messages = [], processStepTypes = PRO
     return { key: group.key, group, isStep };
   };
 
-  return messages.map((message, index) => {
+  const units = messages.map((message, index) => {
     const type = String(message?.type || "");
     const standalone = {
       key: `entry:${getMessageCacheKey(message) || index}`,
@@ -120,6 +120,19 @@ export function classifyMessageRenderUnits(messages = [], processStepTypes = PRO
       return assignGroup(activeGroup, true);
     }
 
+    // Consecutive root responses can be commentary followed by the final
+    // answer in one turn. Keep distinct bubbles/groups while assigning the
+    // final group's turn-wide metrics below.
+    if (type === "response" && lastUnitType === "standalone" && lastGroup &&
+        index > 0 && messages[index - 1]?.type === "response" &&
+        Number(messages[index - 1]?.agentno || 0) === 0) {
+      const group = startGroup(message, index);
+      const unit = assignGroup(group, false);
+      group.complete = true;
+      lastUnitType = "standalone";
+      return unit;
+    }
+
     if (
       type === "response" &&
       (activeGroup || (lastUnitType === "process" && lastGroup))
@@ -128,6 +141,7 @@ export function classifyMessageRenderUnits(messages = [], processStepTypes = PRO
       const unit = assignGroup(group, false);
       group.complete = true;
       activeGroup = null;
+      lastUnitType = "standalone";
       return unit;
     }
 
@@ -139,6 +153,39 @@ export function classifyMessageRenderUnits(messages = [], processStepTypes = PRO
     lastUnitType = "standalone";
     return standalone;
   });
+
+  // A turn can contain multiple response-delimited groups. Only its last
+  // group represents completion; its metrics cover the whole cached turn.
+  let turn = [];
+  const finishTurn = (current = false) => {
+    const grouped = turn.filter(({ unit }) => unit.group);
+    if (!grouped.length) return;
+    const groups = [...new Set(grouped.map(({ unit }) => unit.group))];
+    const lastGroup = groups.at(-1);
+    const agentCount = turn.filter(({ message }) => message.type === "agent").length;
+    const toolCount = turn.filter(({ message, unit }) => unit.isStep &&
+      !["agent", "info", "util", "warning", "rate_limit", "response"].includes(message.type)).length;
+    const first = turn.find(({ message }) => message.timestamp != null)?.message.timestamp;
+    const lastResponse = [...turn].reverse().find(({ message }) => message.type === "response" &&
+      Number(message.agentno || 0) === 0)?.message;
+    const last = lastResponse?.kvps?.response_completed_at ?? lastResponse?.timestamp;
+    for (const group of groups) {
+      group.turnFinal = group === lastGroup;
+      group.turnCurrent = current;
+    }
+    lastGroup.turnSteps = Math.max(toolCount, agentCount - 1, 0);
+    lastGroup.turnStart = first;
+    lastGroup.turnEnd = last;
+  };
+  messages.forEach((message, index) => {
+    if (message.type === "user") {
+      finishTurn();
+      turn = [];
+    }
+    turn.push({ message, unit: units[index] });
+  });
+  finishTurn(true);
+  return units;
 }
 
 /**
@@ -229,9 +276,9 @@ export class MessageWindow {
     return addedKeys;
   }
 
-  showTail() {
+  showTail(limit = this.initialLimit) {
     this.end = this._records.length;
-    this.start = Math.max(0, this.end - this.initialLimit);
+    this.start = Math.max(0, this.end - Math.max(1, limit));
   }
 
   showHead() {

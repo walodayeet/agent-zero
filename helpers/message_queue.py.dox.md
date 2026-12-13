@@ -20,15 +20,16 @@
 - `pop_item(context: 'AgentContext', item_id: str) -> dict | None`: Remove and return specific item.
 - `has_queue(context: 'AgentContext') -> bool`: Check if queue has items.
 - `log_user_message(context: 'AgentContext', message: str, attachment_paths: list[str], message_id: str | None=..., source: str=...)`: Log user message to console and UI; return its log item. Used by message API and queue processing.
-- `send_selected(context: 'AgentContext', item_id: str | None=...)`: Pop and admit a selected message, or the first item when no ID is supplied.
-- `send_next(context: 'AgentContext') -> bool`: Send next queued message. Returns True if sent, False if queue empty.
-- `send_all_aggregated(context: 'AgentContext') -> int`: Aggregate and send all queued messages as one. Returns count of items sent.
+- `send_selected(context: 'AgentContext', item_id: str | None=...)`: Pop and admit a selected message, or the first item when no ID is supplied. Returns the item only when it was dispatched; an unusable entry is consumed and reported as not sent.
+- `send_next(context: 'AgentContext') -> bool`: Send exactly one usable queued message, dropping unusable heads under one locked queue read. Returns True only when a message was dispatched; False means nothing was sent. Entries added after the call started are not drained by it, and a reset between admission and dispatch aborts instead of admitting a post-reset item.
+- `send_all_aggregated(context: 'AgentContext') -> int`: Aggregate and send all queued messages as one. Returns the number of usable entries that produced content, or 0 when the batch had no usable text or attachments and was dropped without a turn. Malformed entries are never counted as sent.
 - Notable constants/configuration names: `QUEUE_KEY`, `QUEUE_SEQ_KEY`, `UPLOAD_FOLDER`.
 
 ## Runtime Contracts
 
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Queue mutations, reset clearing, and output mirror publication share the queue lock. Both send modes take a chat admission receipt and a queue clear generation. A pre-admission failure requeues at the front only in the same uncleared queue; reset, replacement, or a post-admission error never resurrects the popped items. Send-all remains one aggregated message.
+- Drain honesty: a drain call reports success only when a message was dispatched. Entries that cannot form a message (`None`/non-dicts, whitespace/empty text with no attachments, structured text) are **permanently removed from the queue** (never requeued) and each removal is logged with a warning, including inside a mixed or all-unusable batch, rather than dispatched as a blank turn or counted as sent. Recoverable legacy shapes are preserved: a numeric `text` is sent as its string form and a single string `attachments` value is treated as one filename. A dispatched entry that lacked an id is returned with the generated id written back, so HTTP/connector responses report the effective id. Valid queued items keep their producer id; aggregated batches mint one id for the combined message and report only the entries that produced content.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: filesystem reads, filesystem deletion, settings/state persistence.
 - Imported dependency areas include: `helpers`, `helpers.print_style`, `os`, `typing`, `uuid`.

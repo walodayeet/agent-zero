@@ -238,29 +238,68 @@ def log_user_message(
     )
 
 
+def _entry_payload(item) -> tuple[str, list[str]] | None:
+    """Return the sendable payload of a queued entry, or None when unusable.
+
+    The only shape `add()` has ever written is a dict with a string ``text`` and
+    a list of string ``attachments`` (checked against the file's whole history).
+    A missing ``id``/``seq`` is tolerated; a missing/blank text with at least one
+    attachment is a legitimate attachment-only message and stays sendable.
+    A numeric ``text`` is recovered as its string form (older writers dispatched
+    it with ``str()``), and a single string ``attachments`` value is recovered as
+    a one-element list. Structured text (dict/list) is not a user message and is
+    not invented into one.
+    """
+    if not isinstance(item, dict):
+        return None
+    text = item.get("text")
+    if isinstance(text, str):
+        message = text
+    elif isinstance(text, (int, float)) and not isinstance(text, bool):
+        message = str(text)
+    else:
+        message = ""
+    raw_attachments = item.get("attachments")
+    if isinstance(raw_attachments, list):
+        attachments = [a for a in raw_attachments if isinstance(a, str) and a]
+    elif isinstance(raw_attachments, str) and raw_attachments:
+        attachments = [raw_attachments]
+    else:
+        attachments = []
+    if not message.strip() and not attachments:
+        return None
+    return message, attachments
+
+
 def _send_queued_item(context: "AgentContext", item: dict, admission: MessageAdmission,
-                      clear_generation: int | None) -> None:
-    """Send one previously popped item."""
+                      clear_generation: int | None) -> bool:
+    """Send one previously popped item. Returns True when a message dispatched.
+
+    The caller has already popped this entry, so a malformed payload cannot be
+    put back without making the drain loop spin on it forever. Drop it instead
+    and report False: a caller that says "sent" for an entry nobody ever
+    received turns queue corruption into a silent lost message.
+    """
     from agent import UserMessage  # Import here to avoid circular import
 
-    # The caller has already popped this entry, so a malformed payload must not
-    # raise here: it would abort the drain loop with the message silently gone.
-    if not isinstance(item, dict):
-        return
-    message = item.get("text", "")
-    message = message if isinstance(message, str) else str(message or "")
-    attachments = item.get("attachments")
-    attachments = (
-        [a for a in attachments if isinstance(a, str)]
-        if isinstance(attachments, list)
-        else []
-    )
+    payload = _entry_payload(item)
+    if payload is None:
+        PrintStyle.warning("message_queue: dropping unusable queued entry")
+        return False
+    message, attachments = payload
     # The queued item already has a stable id. Minting a fresh uuid here discarded
     # it, so a queue drain that retried the same item produced a second log row and
     # a second turn instead of being recognised as the same message.
     msg_id = str(item.get("id") or uuid.uuid4())
+    # Write the effective id back into the returned entry. The caller has already
+    # popped it and reports `item["id"]` after admission; a missing id used to
+    # raise KeyError in the HTTP handler AFTER the turn was committed, while the
+    # WS handler silently returned None. The entry is no longer in the queue, so
+    # this only fixes the response, not the dispatch.
+    item["id"] = msg_id
     _dispatch_queued(context, UserMessage(message, attachments, id=msg_id), [item], " (from queue)",
                      admission, clear_generation)
+    return True
 
 
 def _dispatch_queued(context: "AgentContext", message: "UserMessage", items: list,
@@ -288,22 +327,73 @@ def _dispatch_queued(context: "AgentContext", message: "UserMessage", items: lis
 
 
 def send_selected(context: "AgentContext", item_id: str | None = None) -> dict | None:
-    """Pop and admit one item, returning it only when admission succeeds."""
+    """Pop and admit one item, returning it only when it was actually dispatched.
+
+    A `None` head is a popped entry, not an empty queue, so it gets the same
+    removal warning as every other unusable entry instead of vanishing silently.
+    """
     admission = MessageAdmission(context, context.log.guid, None)
     admission.check_current()
+    dropped_head = False
     with _queue_lock:
         if context.log.guid != admission.guid:
             raise RuntimeError("Chat changed before message admission")
         clear_generation = context.get_data(_QUEUE_CLEAR_GENERATION)
-        item = pop_item(context, item_id) if item_id else pop_first(context)
+        if item_id:
+            item = pop_item(context, item_id)
+        else:
+            queue = list(context.get_data(QUEUE_KEY) or [])
+            if not queue:
+                return None
+            item = queue.pop(0)
+            context.set_data(QUEUE_KEY, queue)
+            dropped_head = item is None
+    if not item_id:
+        _sync_output(context)
+    if dropped_head:
+        PrintStyle.warning("message_queue: dropping unusable queued entry")
+        return None
     if item is not None:
-        _send_queued_item(context, item, admission, clear_generation)
+        if not _send_queued_item(context, item, admission, clear_generation):
+            return None
     return item
 
 
 def send_next(context: "AgentContext") -> bool:
-    """Send next queued message. Returns True if sent, False if queue empty."""
-    return send_selected(context) is not None
+    """Send exactly one usable queued message, dropping unusable heads.
+
+    Returns True only when a message was dispatched. The queue is read once under
+    the lock: entries added after this call started are not drained by it, and a
+    reset between admission and dispatch aborts instead of admitting a post-reset
+    item. At most one message is sent per call, so the drain cannot spin.
+    """
+    admission = MessageAdmission(context, context.log.guid, None)
+    admission.check_current()
+    dropped = 0
+    item = None
+    with _queue_lock:
+        if context.log.guid != admission.guid:
+            raise RuntimeError("Chat changed before message admission")
+        clear_generation = context.get_data(_QUEUE_CLEAR_GENERATION)
+        queue = list(context.get_data(QUEUE_KEY) or [])
+        while queue:
+            candidate = queue.pop(0)
+            if _entry_payload(candidate) is not None:
+                item = candidate
+                break
+            dropped += 1
+        if dropped or item is not None:
+            context.set_data(QUEUE_KEY, queue)
+    if dropped or item is not None:
+        _sync_output(context)
+    if dropped:
+        PrintStyle.warning(
+            f"message_queue: dropped {dropped} unusable queued entr"
+            f"{'y' if dropped == 1 else 'ies'}"
+        )
+    if item is None:
+        return False
+    return _send_queued_item(context, item, admission, clear_generation)
 
 
 def send_all_aggregated(context: "AgentContext") -> int:
@@ -325,37 +415,47 @@ def send_all_aggregated(context: "AgentContext") -> int:
         items = list(context.get_data(QUEUE_KEY) or [])
         context.set_data(QUEUE_KEY, [])
     _sync_output(context)
-    items = [i for i in items if i is not None]
+    # `items` is kept exactly as popped (including `None`) so a failed dispatch
+    # requeues the batch losslessly and the drop count can report every removed
+    # entry. `_entry_payload` treats None as unusable below.
     
-    # Combine texts with separator
-    # The items were ALREADY popped from storage, so a KeyError here would lose
-    # every queued message permanently. Skip non-dicts and missing text.
-    text = "\n\n---\n\n".join(
-        i["text"] for i in items
-        if isinstance(i, dict) and isinstance(i.get("text"), str) and i["text"]
-    )
-    # De-duplicate: the same file attached to several queued messages was passed to
-    # the model twice (two identical attachments on one turn). Non-list attachments
-    # used to iterate the raw value (a str split into characters) and unhashable
-    # values raised TypeError; both lost the whole already-popped batch.
+    # Combine texts with separator. Only payloads the producer could have written
+    # are counted; the items were ALREADY popped, so nothing here may raise.
+    texts: list[str] = []
     attachments: list = []
+    usable = 0
     for i in items:
-        if not isinstance(i, dict):
+        payload = _entry_payload(i)
+        if payload is None:
             continue
-        cached = i.get("attachments")
-        if not isinstance(cached, list):
-            continue
+        usable += 1
+        message, cached = payload
+        if message:
+            texts.append(message)
+        # De-duplicate: the same file attached to several queued messages was
+        # passed to the model twice (two identical attachments on one turn).
         for a in cached:
-            # `log_user_message` calls os.path.basename(path) on each entry, so a
-            # dict/number reaching this list raised TypeError after the pop.
-            if isinstance(a, str) and a and a not in attachments:
+            if a not in attachments:
                 attachments.append(a)
+    text = "\n\n---\n\n".join(texts)
+
+    dropped = len(items) - usable
+    if dropped:
+        # Warn for every dropped entry, even when the batch also carries usable
+        # content. Mixed batches used to drop malformed entries silently.
+        PrintStyle.warning(
+            f"message_queue: dropped {dropped} unusable queued entr"
+            f"{'y' if dropped == 1 else 'ies'}"
+        )
 
     if not text.strip() and not attachments:
-        # Nothing to send: the items were popped already, so returning the count
-        # without a turn avoids an empty message that the model has to interpret.
-        return len(items)
+        # The items were popped already, so there is nothing to put back. Report
+        # zero: the old `len(items)` claimed a batch was sent while no turn ran,
+        # surfacing a phantom "sent" for messages nobody received.
+        return 0
 
     message = UserMessage(text, attachments, id=str(uuid.uuid4()))
     _dispatch_queued(context, message, items, " (queued batch)", admission, clear_generation)
-    return len(items)
+    # Report the items that actually produced content. Malformed entries were
+    # dropped above and must not appear as phantom sent messages.
+    return usable

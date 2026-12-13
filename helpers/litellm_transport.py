@@ -791,7 +791,13 @@ class ChatCompletionsTransport:
             return {}
         raw_arguments = _get_value(function, "arguments")
         if raw_arguments is None:
-            raw_arguments = _get_value(tool_call, "arguments") or "{}"
+            # A missing payload is NOT a no-argument call: the protocol shape is
+            # "{}", and an absent prefix is indistinguishable from a stream cut
+            # before the arguments arrived. Leave it empty instead of
+            # synthesizing an object here; the dispatch guard fails closed.
+            raw_arguments = _get_value(tool_call, "arguments")
+        if raw_arguments is None:
+            raw_arguments = ""
         call_id = str(_get_value(tool_call, "id") or f"call_{fallback_index}")
         return {
             "type": "function_call",
@@ -972,7 +978,7 @@ class ChatCompletionsStreamParser:
             arguments = str(function.get("arguments") or "").strip() or "{}"
             previews.append(
                 '{"tool_name":' + json.dumps(name, ensure_ascii=False)
-                + ',"tool_args":' + arguments + "}"
+                + ',"tool_args":' + arguments
             )
         if not previews:
             return ""

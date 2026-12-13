@@ -1336,6 +1336,17 @@ class Agent:
                                                 )
                                             )
                                     if display:
+                                        kind = "answer" if self.loop_data.params_temporary["_native_answer_preview"] else "commentary"
+                                        previous = self.loop_data.params_temporary.get("_native_segment_kind")
+                                        if kind == "answer" and previous != "answer":
+                                            commentary = self.loop_data.params_temporary["_native_commentary"]
+                                            if previous is None and commentary.strip():
+                                                await self._native_bubble_write(commentary)
+                                                previous = "commentary"
+                                            if previous == "commentary" and commentary.strip():
+                                                seal_response_item(self.loop_data)
+                                                self.loop_data.params_temporary["_native_new_segment"] = True
+                                        self.loop_data.params_temporary["_native_segment_kind"] = kind
                                         await self._native_bubble_write(display)
                                         await extension.call_extensions_async(
                                             "response_stream",
@@ -3478,7 +3489,7 @@ class Agent:
                 item = self.context.log.log(
                     type="response",
                     heading=f"{self.agent_name}: Working…",
-                    id=(gen_item.id if gen_item and gen_item.id else ""),
+                    id=(gen_item.id if gen_item and gen_item.id and not self.loop_data.params_temporary.get("_native_new_segment") else ""),
                 )
                 set_response_item(self.loop_data, item)
             item.update(content=value, kvps={**(item.kvps or {}), "finished": False})
