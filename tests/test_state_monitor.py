@@ -477,3 +477,166 @@ async def test_reset_snapshot_does_not_emit_after_projection_changes(monkeypatch
     resume.set()
     await task
     assert emissions == []
+
+
+def _synthetic_snapshot_contexts(monkeypatch):
+    from types import SimpleNamespace
+    from helpers import state_snapshot
+    from helpers.log import Log
+
+    contexts = {}
+    for name in ("old", "latest"):
+        log = Log()
+        log.log(type="info", content=f"{name} row")
+        contexts[name] = SimpleNamespace(id=name, log=log, paused=False, _turn_state="ended")
+    monkeypatch.setattr(state_snapshot.AgentContext, "get", staticmethod(contexts.get))
+    monkeypatch.setattr(state_snapshot.AgentContext, "all", staticmethod(lambda: []))
+    monkeypatch.setattr(state_snapshot, "_prune_missing_saved_contexts", lambda: None)
+    return contexts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race,fail", [(False, False), (True, False), (True, True)])
+async def test_state_request_during_snapshot_build_delivers_latest_snapshot(monkeypatch, race, fail):
+    import asyncio
+    from helpers import state_monitor as module
+    from tests.test_state_sync_handler import _create_manager_with_socketio, NAMESPACE
+
+    manager, handler, socketio = await _create_manager_with_socketio()
+    _synthetic_snapshot_contexts(monkeypatch)
+    monitor = module.get_state_monitor()
+    monitor.debounce_seconds = 0
+    started, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_build = module.build_snapshot_from_request
+
+    async def held_build(**kwargs):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            if fail:
+                raise ValueError("synthetic build failure")
+        return await real_build(**kwargs)
+
+    monkeypatch.setattr(module, "build_snapshot_from_request", held_build)
+    envelopes = []
+
+    async def emit(event_type, envelope, **kwargs):
+        if event_type == "state_push":
+            envelopes.append(envelope)
+            delivered.set()
+
+    socketio.emit.side_effect = emit
+    payload = {"context": "old", "log_from": 0, "notifications_from": 0, "timezone": "UTC"}
+    try:
+        await handler.process("state_request", payload, "sid-1")
+        await asyncio.wait_for(started.wait(), 2)
+        old_task = monitor._push_tasks[(NAMESPACE, "sid-1")]
+        if race:
+            await handler.process("state_request", {**payload, "context": "latest"}, "sid-1")
+        release.set()
+        if fail:
+            with pytest.raises(ValueError, match="synthetic build failure"):
+                await old_task
+        await asyncio.wait_for(delivered.wait(), 1)
+        await asyncio.sleep(0.05)
+        assert [envelope["data"]["seq"] for envelope in envelopes] == [2]
+        snapshot = envelopes[0]["data"]["snapshot"]
+        expected = "latest" if race else "old"
+        assert snapshot["context"] == expected
+        assert [row["content"] for row in snapshot["logs"]] == [f"{expected} row"]
+    finally:
+        release.set()
+        await handler.on_disconnect("sid-1")
+        await manager.handle_disconnect(NAMESPACE, "sid-1")
+
+
+@pytest.mark.asyncio
+async def test_failed_current_generation_is_not_retried(monkeypatch):
+    import asyncio
+    from helpers import state_monitor as module
+    from tests.test_state_sync_handler import _create_manager_with_socketio, NAMESPACE
+
+    manager, handler, _ = await _create_manager_with_socketio()
+    monitor = module.get_state_monitor()
+    monitor.debounce_seconds = 0
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def failing_build(**kwargs):
+        calls.append(1)
+        started.set()
+        await release.wait()
+        raise ValueError("synthetic build failure")
+
+    monkeypatch.setattr(module, "build_snapshot_from_request", failing_build)
+    payload = {"context": None, "log_from": 0, "notifications_from": 0, "timezone": "UTC"}
+    try:
+        await handler.process("state_request", payload, "sid-1")
+        await asyncio.wait_for(started.wait(), 2)
+        task = monitor._push_tasks[(NAMESPACE, "sid-1")]
+        release.set()
+        with pytest.raises(ValueError, match="synthetic build failure"):
+            await task
+        await asyncio.sleep(0.05)
+        assert calls == [1]
+    finally:
+        release.set()
+        await handler.on_disconnect("sid-1")
+        await manager.handle_disconnect(NAMESPACE, "sid-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+async def test_inflight_disconnect_does_not_corrupt_new_projection(monkeypatch, replace):
+    import asyncio
+    from helpers import state_monitor as module
+    from tests.test_state_sync_handler import _create_manager_with_socketio, NAMESPACE
+
+    manager, handler, socketio = await _create_manager_with_socketio()
+    _synthetic_snapshot_contexts(monkeypatch)
+    monitor = module.get_state_monitor()
+    monitor.debounce_seconds = 0
+    started, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_build = module.build_snapshot_from_request
+
+    async def held_build(**kwargs):
+        if not started.is_set():
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+        return await real_build(**kwargs)
+
+    monkeypatch.setattr(module, "build_snapshot_from_request", held_build)
+    envelopes = []
+
+    async def emit(event_type, envelope, **kwargs):
+        if event_type == "state_push":
+            envelopes.append(envelope)
+            delivered.set()
+
+    socketio.emit.side_effect = emit
+    payload = {"context": "old", "log_from": 0, "notifications_from": 0, "timezone": "UTC"}
+    try:
+        await handler.process("state_request", payload, "sid-1")
+        await asyncio.wait_for(started.wait(), 2)
+        await handler.on_disconnect("sid-1")
+        await manager.handle_disconnect(NAMESPACE, "sid-1")
+        if replace:
+            await manager.handle_connect(NAMESPACE, "sid-1")
+            await handler.on_connect("sid-1")
+            await handler.process("state_request", {**payload, "context": "latest"}, "sid-1")
+            await asyncio.wait_for(delivered.wait(), 2)
+        release.set()
+        await asyncio.sleep(0.05)
+        assert [envelope["data"]["seq"] for envelope in envelopes] == ([2] if replace else [])
+        if replace:
+            snapshot = envelopes[0]["data"]["snapshot"]
+            assert snapshot["context"] == "latest"
+            assert [row["content"] for row in snapshot["logs"]] == ["latest row"]
+    finally:
+        release.set()
+        if replace:
+            await handler.on_disconnect("sid-1")
+            await manager.handle_disconnect(NAMESPACE, "sid-1")

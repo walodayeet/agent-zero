@@ -146,8 +146,9 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     def message_dependencies(self):
         self.module("helpers.files", get_abs_path=lambda *parts: str(Path(*parts)))
         self.extension = self.module("helpers.extension", call_extensions_async=AsyncMock())
-        def log_message(context, text, attachments, message_id):
-            row = types.SimpleNamespace(type="user", id=message_id, content=text, kvps={"attachments": attachments})
+        def log_message(context, text, attachments, message_id, *, expected_guid=None, admission_pending=False):
+            row = types.SimpleNamespace(type="user", id=message_id, content=text, kvps={"attachments": attachments},
+                                        log=context.log, _admission_pending=admission_pending)
             context.log.logs.append(row)
             return row
 
@@ -155,7 +156,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.module("helpers.security", safe_filename=lambda name: Path(name).name)
         self.module("helpers.defer", DeferredTask=object)
         self.module("helpers.task_runtime", resume_wakes=Mock())
-        lifecycle = types.SimpleNamespace(operation=None)
+        lifecycle = types.SimpleNamespace(operation=None, generation=0)
         self.module("helpers.persist_chat", _lifecycle_state=lambda _id: lifecycle)
         return self.load("api/message.py")
 

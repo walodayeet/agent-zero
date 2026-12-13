@@ -238,7 +238,7 @@ class Log:
         kvps: dict | None = None,
         update_progress: ProgressUpdate | None = None,
         id: Optional[str] = None,
-        *, expected_guid: str | None = None,
+        *, expected_guid: str | None = None, admission_pending: bool = False,
         **kwargs,
     ) -> LogItem:
         with self._lock:
@@ -257,6 +257,8 @@ class Log:
                 agentno=agentno,
             )
 
+            if admission_pending:
+                item._admission_pending = True
             self.logs.append(item)
 
         # Update outside the lock - the heavy masking/truncation work should not hold

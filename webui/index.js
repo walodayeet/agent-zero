@@ -142,12 +142,14 @@ export async function sendMessage(options = {}) {
         adjustTextareaHeight();
       }
 
-      // Render immediately; the backend log reuses messageId and merges into this row.
-      const heading = hasAttachments ? "Uploading attachments..." : "";
-      // Do not await the optimistic render: it may wait on lazily loaded
-      // plugin components, delaying the actual POST and wedging the composer.
-      void setMessages([{ id: messageId, type: "user", heading, content: message, kvps: {} }])
-        .catch((e) => toastFetchError("Error rendering message", e));
+      // A reused attachment ID may already have an accepted row. Keep it intact
+      // until the server confirms the send instead of replacing it optimistically.
+      if (!options.messageId || !hasAttachments) {
+        const heading = hasAttachments ? "Uploading attachments..." : "";
+        // Do not await rendering; lazy plugin components can delay the POST.
+        void setMessages([{ id: messageId, type: "user", heading, content: message, kvps: {} }])
+          .catch((e) => toastFetchError("Error rendering message", e));
+      }
 
       // Include attachments in the user message
       if (hasAttachments) {
@@ -185,6 +187,10 @@ export async function sendMessage(options = {}) {
 
       // Handle response
       const jsonResponse = await response.json();
+      if (response.status === 409 && jsonResponse?.code === "MESSAGE_ATTACHMENT_CONFLICT") {
+        justToast("Attachments changed. Send again as a new message.", "error");
+        return false;
+      }
       if (!jsonResponse) {
         toast("No response returned.", "error");
       } else if (jsonResponse.model_not_configured) {

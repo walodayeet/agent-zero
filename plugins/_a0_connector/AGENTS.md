@@ -96,7 +96,7 @@
   catalog rather than applying connector-specific visibility rules.
 - Computer Use receipts describe transport success unless the connector returns explicit effect evidence. Linux target-bound typing requires a verified active/focused `window_id`; window activation uses focus, never a press action on an application or window node. Do not retry an identical failed Computer Use call.
 - Accepted WebSocket user-message replay metadata may include attachment basenames only; strip paths, query strings, fragments, and bytes before logging them in `kvps`.
-- HTTP and WebSocket message sends share chat-scoped retry admission. A matching client ID, text, and attachment identity cannot start a second turn; different text may reuse the ID. Failure before admission leaves the ID retryable. Preserve existing ack/error shapes and never persist raw fingerprint inputs.
+- HTTP and WebSocket message sends share chat-scoped retry admission. A matching in-flight request waits for admission; committed matches cannot start a second turn, and failure before admission leaves the ID retryable. Matching uploads with comparable but different bytes return HTTP 409 `MESSAGE_ATTACHMENT_CONFLICT`; legacy rows and reference-only sends retain existing matching. Never persist raw fingerprint inputs.
 
 ## Work Guidance
 

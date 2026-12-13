@@ -6,7 +6,7 @@ import os
 import uuid
 
 from helpers.api import Request, Response
-from helpers.message_admission import reserve_message
+from helpers.message_admission import AttachmentConflict, attachment_conflict_response, encoded_attachment_digest, reserve_message
 from helpers.print_style import PrintStyle
 from helpers.security import safe_filename
 import plugins._a0_connector.api.v1.base as connector_base
@@ -84,7 +84,8 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
 
         incoming_id = input.get("client_message_id") or input.get("message_id")
         try:
-            with reserve_message(context, incoming_id, message, (name for name, _ in uploads)) as admission:
+            content_digest = encoded_attachment_digest(uploads) if incoming_id else None
+            async with reserve_message(context, incoming_id, message, (name for name, _ in uploads), content_digest=content_digest) as admission:
                 if admission is None:
                     return {
                         "context_id": context_id,
@@ -113,6 +114,7 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
                     content=message,
                     kvps={"attachments": [os.path.basename(path) for path in attachment_paths]},
                     id=message_id,
+                    expected_guid=admission.guid, admission_pending=True,
                 )
                 task = admission.dispatch(
                     UserMessage(message=message, attachments=attachment_paths, id=message_id),
@@ -125,6 +127,8 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
                 "status": "completed",
                 "response": result,
             }
+        except AttachmentConflict:
+            return attachment_conflict_response()
         except Exception as exc:
             PrintStyle.error(f"[a0-connector] message_send error: {exc}")
             return Response(

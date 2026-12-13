@@ -85,8 +85,10 @@ class RecordingLog:
         self.calls: list[dict[str, object]] = []
 
     def log(self, **kwargs: object) -> SimpleNamespace:
+        assert kwargs.pop("expected_guid", self.guid) == self.guid
+        pending = kwargs.pop("admission_pending", False)
         self.calls.append(dict(kwargs))
-        row = SimpleNamespace(**kwargs)
+        row = SimpleNamespace(log=self, _admission_pending=pending, **kwargs)
         self.logs.append(row)
         return row
 

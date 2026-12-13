@@ -5,7 +5,7 @@ from helpers import files, extension, message_queue as mq
 import os
 from helpers.security import safe_filename
 from helpers.defer import DeferredTask
-from helpers.message_admission import reserve_message
+from helpers.message_admission import AttachmentConflict, attachment_conflict_response, attachment_digest, reserve_message
 
 
 class EmptyMessage(Exception):
@@ -30,6 +30,8 @@ class Message(ApiHandler):
             task, context = await self.communicate(input=input, request=request)
         except EmptyMessage:
             return Response("Empty message", status=400)
+        except AttachmentConflict:
+            return attachment_conflict_response()
         except ModelNotConfigured:
             # Let the subclass decide; `MessageAsync.respond` returns the gate
             # payload so the WebUI can open the model-setup flow.
@@ -74,7 +76,8 @@ class Message(ApiHandler):
             uploads = []
 
         context = self.use_context(ctxid)
-        with reserve_message(context, message_id, text, (name for name, _ in uploads)) as admission:
+        content_digest = attachment_digest(item.stream for _, item in uploads) if message_id and uploads else None
+        async with reserve_message(context, message_id, text, (name for name, _ in uploads), content_digest=content_digest) as admission:
             if admission is None:
                 return None, context
 
@@ -101,7 +104,7 @@ class Message(ApiHandler):
                 raise EmptyMessage()
 
             admission.check_current()
-            row = mq.log_user_message(context, message, attachment_paths, message_id)
+            row = mq.log_user_message(context, message, attachment_paths, message_id, expected_guid=admission.guid, admission_pending=True)
             from agent import _loop_timing_mark
             _loop_timing_mark("api_message_received")
             task = admission.dispatch(

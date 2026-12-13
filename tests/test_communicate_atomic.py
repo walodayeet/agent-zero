@@ -237,6 +237,60 @@ def test_stale_completion_does_not_end_replacement_turn(monkeypatch):
         AgentContext.remove(ctx.id)
 
 
+def test_completed_lifecycle_between_receipt_check_and_commit_rejects_message(monkeypatch):
+    from helpers import extension, persist_chat
+    from helpers.message_admission import MessageAdmission
+
+    monkeypatch.setattr(extension, "call_extensions_sync", lambda *a, **k: None)
+    ctx = AgentContext(config=initialize_agent(), id="admission-lifecycle-race", set_current=False)
+    receipt = MessageAdmission(ctx, ctx.log.guid, None)
+    row = ctx.log.log(type="user", content="waiting", id="waiting")
+    original_get_agent = ctx.get_agent
+    started = []
+
+    def cross_lifecycle():
+        lifecycle = persist_chat.begin_lifecycle(ctx.id, ctx)
+        persist_chat.end_lifecycle(lifecycle)
+        return original_get_agent()
+
+    monkeypatch.setattr(ctx, "get_agent", cross_lifecycle)
+    monkeypatch.setattr(ctx, "run_task", lambda *a, **k: started.append(True) or _Task())
+    try:
+        with pytest.raises(RuntimeError, match="Chat changed before message admission"):
+            receipt.dispatch(UserMessage("waiting", id="waiting"), row, ctx.communicate_human)
+        assert not started
+        assert not receipt.committed
+    finally:
+        AgentContext.remove(ctx.id)
+
+
+@pytest.mark.parametrize("send_all", [False, True])
+def test_rejected_queued_message_survives_completed_lifecycle(monkeypatch, send_all):
+    from helpers import extension, message_queue, persist_chat
+
+    monkeypatch.setattr(extension, "call_extensions_sync", lambda *a, **k: None)
+    ctx = AgentContext(config=initialize_agent(), id="queue-lifecycle-race", set_current=False)
+    message_queue.add(ctx, "waiting", item_id="waiting")
+    original_get_agent = ctx.get_agent
+
+    def cross_lifecycle():
+        lifecycle = persist_chat.begin_lifecycle(ctx.id, ctx)
+        persist_chat.end_lifecycle(lifecycle)
+        return original_get_agent()
+
+    monkeypatch.setattr(ctx, "get_agent", cross_lifecycle)
+    try:
+        with pytest.raises(RuntimeError, match="Chat changed before message admission"):
+            if send_all:
+                message_queue.send_all_aggregated(ctx)
+            else:
+                message_queue.send_selected(ctx)
+        assert [item["id"] for item in message_queue.get_queue(ctx)] == ["waiting"]
+        assert ctx.task is None
+    finally:
+        AgentContext.remove(ctx.id)
+
+
 def test_new_human_turn_does_not_reuse_completed_task(monkeypatch):
     from helpers import extension
     monkeypatch.setattr(extension, "call_extensions_sync", lambda *a, **k: None)

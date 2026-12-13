@@ -543,7 +543,10 @@ class AgentContext:
             if _human and (
                 lifecycle.operation is not None
                 or AgentContext._contexts.get(self.id) is not self
-                or (receipt is not None and receipt.guid != self.log.guid)
+                or (receipt is not None and (
+                    receipt.guid != self.log.guid
+                    or receipt.generation != lifecycle.generation
+                ))
             ):
                 raise RuntimeError("Chat changed before message admission")
             running = self.task and self.task.is_alive()

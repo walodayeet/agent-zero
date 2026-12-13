@@ -182,6 +182,111 @@ def test_stale_delete_skips_reset_and_remove_hooks(monkeypatch, lifecycle_storag
 
 
 @pytest.mark.asyncio
+async def test_remove_api_reports_failed_directory_deletion(monkeypatch, lifecycle_storage):
+    from api.chat_remove import RemoveChat
+    from helpers.task_scheduler import TaskScheduler
+    from unittest.mock import AsyncMock, MagicMock
+    from agent import AgentContext
+
+    context = _context("victim", "old")
+    context.log.log(type="user", heading="User message", content="durable synthetic message")
+    persist_chat.save_tmp_chat(context)
+    from pathlib import Path
+    chat_file = Path(persist_chat._get_chat_file_path(context.id))
+    before = chat_file.read_bytes()
+    scheduler = MagicMock()
+    scheduler.reload = AsyncMock()
+    scheduler.get_tasks_by_context_id.return_value = []
+    monkeypatch.setattr(TaskScheduler, "get", lambda: scheduler)
+    from helpers import state_monitor_integration
+    monkeypatch.setattr(state_monitor_integration, "mark_dirty_all", lambda **kwargs: None)
+    purged = []
+    monkeypatch.setattr(persist_chat, "_purge_lcm_session", purged.append)
+    with monkeypatch.context() as patch:
+        patch.setattr(persist_chat.files, "delete_dir", lambda path: None)
+        with pytest.raises(OSError):
+            await RemoveChat.__new__(RemoveChat).process({"context": context.id}, None)
+    assert purged == []
+    assert persist_chat.chat_file_exists(context.id)
+    recovered = AgentContext.resolve(context.id)
+    assert recovered is not None and recovered is not context
+    assert recovered.name == "old"
+    assert any(item.content == "durable synthetic message" for item in recovered.log.logs)
+    assert chat_file.read_bytes() == before
+    assert context.id in persist_chat.refresh_chat_index()["entries"]
+    assert await RemoveChat.__new__(RemoveChat).process({"context": context.id}, None) == {"message": "Context removed."}
+    assert purged == [context.id]
+    _assert_missing(context.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True])
+async def test_remove_api_index_failure_leaves_deleted_chat_unreachable(monkeypatch, lifecycle_storage, cold):
+    from api.chat_remove import RemoveChat
+    from helpers.task_scheduler import TaskScheduler
+    from unittest.mock import AsyncMock, MagicMock
+    from agent import AgentContext
+
+    context = _context("victim", "old")
+    other = _context("other", "unrelated")
+    context.reset = lambda: None
+    persist_chat.save_tmp_chat(context)
+    persist_chat.save_tmp_chat(other)
+    scheduler = MagicMock()
+    scheduler.reload = AsyncMock()
+    scheduler.get_tasks_by_context_id.return_value = []
+    monkeypatch.setattr(TaskScheduler, "get", lambda: scheduler)
+    from helpers import state_monitor_integration
+    monkeypatch.setattr(state_monitor_integration, "mark_dirty_all", lambda **kwargs: None)
+    assert {row["id"] for row in persist_chat.indexed_chat_outputs()} == {context.id, other.id}
+    if cold:
+        monkeypatch.setattr(persist_chat, "_INDEX_META_CACHE", None)
+    with monkeypatch.context() as patch:
+        patch.setattr(persist_chat, "_write_chat_index", lambda _: (_ for _ in ()).throw(OSError("index failure")))
+        with pytest.raises(OSError, match="index failure"):
+            await RemoveChat.__new__(RemoveChat).process({"context": context.id}, None)
+    assert not persist_chat.chat_file_exists(context.id)
+    assert AgentContext.resolve(context.id) is None
+    assert AgentContext.resolve(other.id) is other
+    assert {row["id"] for row in persist_chat.indexed_chat_outputs()} == {other.id}
+    assert await RemoveChat.__new__(RemoveChat).process({"context": context.id}, None) == {"message": "Context removed."}
+    assert context.id not in persist_chat.refresh_chat_index()["entries"]
+    assert other.id in persist_chat.refresh_chat_index()["entries"]
+
+
+@pytest.mark.asyncio
+async def test_remove_api_reports_partial_directory_residue(monkeypatch, lifecycle_storage):
+    from api.chat_remove import RemoveChat
+    from helpers.task_scheduler import TaskScheduler
+    from unittest.mock import AsyncMock, MagicMock
+    from pathlib import Path
+    from agent import AgentContext
+
+    context = _context("victim", "old")
+    context.reset = lambda: None
+    persist_chat.save_tmp_chat(context)
+    scheduler = MagicMock()
+    scheduler.reload = AsyncMock()
+    scheduler.get_tasks_by_context_id.return_value = []
+    monkeypatch.setattr(TaskScheduler, "get", lambda: scheduler)
+    from helpers import state_monitor_integration
+    monkeypatch.setattr(state_monitor_integration, "mark_dirty_all", lambda **kwargs: None)
+    assert any(row["id"] == context.id for row in persist_chat.indexed_chat_outputs())
+    def partial(path):
+        Path(persist_chat._get_chat_file_path(context.id)).unlink()
+    with monkeypatch.context() as patch:
+        patch.setattr(persist_chat.files, "delete_dir", partial)
+        with pytest.raises(OSError, match="Failed to delete chat directory"):
+            await RemoveChat.__new__(RemoveChat).process({"context": context.id}, None)
+    assert not persist_chat.chat_file_exists(context.id)
+    assert AgentContext.resolve(context.id) is None
+    assert all(row["id"] != context.id for row in persist_chat.indexed_chat_outputs())
+    assert context.id not in persist_chat._read_chat_index()["entries"]
+    assert await RemoveChat.__new__(RemoveChat).process({"context": context.id}, None) == {"message": "Context removed."}
+    _assert_missing(context.id)
+
+
+@pytest.mark.asyncio
 async def test_remove_api_deletes_saved_context(monkeypatch, lifecycle_storage):
     from api.chat_remove import RemoveChat
     from helpers.task_scheduler import TaskScheduler

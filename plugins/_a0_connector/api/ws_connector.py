@@ -648,7 +648,7 @@ class WsConnector(WsHandler):
             return context.communicate_human(message)
 
         try:
-            with reserve_message(
+            async with reserve_message(
                 context, message_id, message, names, attachment_refs=attachment_keys,
             ) as admission:
                 if admission is None:
@@ -661,6 +661,7 @@ class WsConnector(WsHandler):
                 task_runtime.resume_wakes(context)
                 row = context.log.log(
                     type="user", heading="", content=message, kvps=metadata, id=message_id,
+                    expected_guid=admission.guid, admission_pending=True,
                 )
                 task = admission.dispatch(
                     UserMessage(message=message, attachments=attachments, id=message_id),

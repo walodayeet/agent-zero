@@ -480,7 +480,11 @@ def remove_chat_index_entry(ctxid: str) -> None:
         entries = index.get("entries") or {}
         if ctxid in entries:
             entries.pop(ctxid, None)
-            _write_chat_index({"version": 1, "entries": entries})
+            try:
+                _write_chat_index({"version": 1, "entries": entries})
+            except Exception:
+                _cache_index_meta(ctxid, None)
+                raise
         _cache_index_meta(ctxid, None)
 
 
@@ -777,8 +781,13 @@ def delete_chat(ctxid, expected_context, *, reset=False, lifecycle=None):
 def _delete_chat_local(ctxid: str) -> list[str]:
     """Delete local data while the caller holds the per-id lifecycle lock."""
     response_ids = _provider_response_ids_for_chat(ctxid)
+    chat_folder = get_chat_folder_path(ctxid)
+    files.delete_dir(chat_folder)
+    if os.path.exists(chat_folder):
+        if not chat_file_exists(ctxid):
+            remove_chat_index_entry(ctxid)
+        raise OSError(f"Failed to delete chat directory: {ctxid}")
     _purge_lcm_session(ctxid)
-    files.delete_dir(get_chat_folder_path(ctxid))
     remove_chat_index_entry(ctxid)
     return response_ids
 

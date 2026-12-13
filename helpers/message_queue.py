@@ -203,7 +203,7 @@ def log_user_message(
     attachment_paths: list[str],
     message_id: str | None = None,
     source: str = "",
-    *, expected_guid: str | None = None,
+    *, expected_guid: str | None = None, admission_pending: bool = False,
 ) -> "LogItem":
     """Log user message to console and UI. Used by message API and queue processing."""
     # Prepare attachment filenames for logging
@@ -226,6 +226,8 @@ def log_user_message(
     
     # Log to UI.
     log_options = {} if expected_guid is None else {"expected_guid": expected_guid}
+    if admission_pending:
+        log_options["admission_pending"] = True
     return context.log.log(
         type="user",
         heading="",

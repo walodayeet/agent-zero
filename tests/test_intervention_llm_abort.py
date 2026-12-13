@@ -1,45 +1,54 @@
+import asyncio
+import threading
 from types import SimpleNamespace
 
-from agent import AgentContext, UserMessage
+import pytest
+
+from agent import AgentConfig, AgentContext, UserMessage
+from api.nudge import Nudge
+from helpers import extension, tokens
 
 
-def test_nudge_stops_running_context_and_starts_nudge_message():
-    context = AgentContext.__new__(AgentContext)
-    context.id = "nudge-context"
-    calls = []
+@pytest.mark.asyncio
+async def test_nudge_cancels_active_turn_and_materializes_system_message(monkeypatch):
+    monkeypatch.setattr(tokens, "approximate_tokens", len)
+    monkeypatch.setattr(extension, "call_extensions_sync", lambda *args, **kwargs: None)
 
-    class _Task:
-        def is_alive(self):
-            return False
+    async def no_extensions(*args, **kwargs):
+        pass
 
-        def kill(self):
-            calls.append("kill")
+    monkeypatch.setattr(extension, "call_extensions_async", no_extensions)
+    context = AgentContext(config=AgentConfig(mcp_servers=""), id="nudge-context", paused=True)
+    started = threading.Event()
+    cancelled = threading.Event()
 
-    context.task = _Task()
-    context.paused = True
-    context.streaming_agent = None
-    context.agent0 = SimpleNamespace(
-        intervention=None,
-        data={},
-        read_prompt=lambda _name: "nudge text",
-    )
+    async def active_turn():
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
-    started = {}
+    async def monologue():
+        return context.agent0.history.output()[-1]["content"]
 
-    def fake_run_task(func, *args):
-        started["func"] = func
-        started["args"] = args
-        return "new-task"
+    monkeypatch.setattr(context.agent0, "monologue", monologue)
+    try:
+        context.run_task(active_turn)
+        assert started.wait(5)
+        assert context.is_running()
 
-    context.run_task = fake_run_task
+        response = await Nudge(None, threading.RLock()).process({"ctxid": context.id}, None)
 
-    result = context.nudge()
-
-    assert calls == ["kill"]
-    assert result == "new-task"
-    assert started["args"][0] is context.agent0
-    assert started["args"][1].system_message == ["nudge text"]
-    assert started["args"][1].message == ""
+        assert response["ctxid"] == context.id
+        assert cancelled.wait(5)
+        assert not context.paused
+        assert await context.task.result(timeout=5) == {
+            "system_message": [context.agent0.read_prompt("fw.msg_nudge.md")],
+        }
+    finally:
+        AgentContext.remove(context.id)
 
 
 def test_user_message_during_run_sets_intervention():

@@ -295,6 +295,8 @@ class StateMonitor:
         include_collections = True
         dirty_reason: str | None = None
         dirty_wave_id: str | None = None
+        projection: ConnectionProjection | None = None
+        request_generation = -1
         try:
             with self._lock:
                 projection = self._projections.get(identity)
@@ -461,10 +463,19 @@ class StateMonitor:
             collections_wait = 0.0
             dirty_version = 0
             pushed_version = 0
+            retry_new_request = False
             with self._lock:
                 if task is not None and self._push_tasks.get(identity) is task:
                     self._push_tasks.pop(identity, None)
-                projection = self._projections.get(identity)
+                current = self._projections.get(identity)
+                running = self._push_tasks.get(identity)
+                retry_new_request = (
+                    current is not None
+                    and (current is not projection or current.request_generation != request_generation)
+                    and current.dirty_version > current.pushed_version
+                    and (running is None or running.done())
+                )
+                projection = current
                 if projection is not None:
                     dirty_version = projection.dirty_version
                     pushed_version = projection.pushed_version
@@ -482,6 +493,11 @@ class StateMonitor:
                             time.time() - projection.collections_pushed_at
                         )
                         collections_wait = max(wait, 0.0)
+
+            if retry_new_request:
+                loop = self._dispatcher_loop or asyncio.get_running_loop()
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(self._schedule_debounce_on_loop, identity)
 
         # More dirties accumulated during push; schedule another coalesced push.
         # IMPORTANT: this must not run from inside the `finally` block (a `return` in

@@ -6,7 +6,7 @@ from agent import AgentContext, UserMessage, AgentContextType
 from helpers.api import ApiHandler, Request, Response
 from helpers import files, projects
 from helpers.print_style import PrintStyle
-from helpers.message_admission import reserve_message
+from helpers.message_admission import AttachmentConflict, attachment_conflict_response, encoded_attachment_digest, reserve_message
 from helpers.projects import activate_project
 from helpers.security import safe_filename
 from initialize import initialize_agent
@@ -93,7 +93,8 @@ class ApiMessage(ApiHandler):
             if isinstance(attachment, dict) and "filename" in attachment and "base64" in attachment
         ]
         try:
-            with reserve_message(context, incoming_id, message, (name for name, _ in uploads if name)) as admission:
+            content_digest = encoded_attachment_digest([(name, encoded) for name, encoded in uploads if name]) if incoming_id else None
+            async with reserve_message(context, incoming_id, message, (name for name, _ in uploads if name), content_digest=content_digest) as admission:
                 if admission is None:
                     return {"context_id": context_id, "response": "Duplicate message ignored."}
 
@@ -121,7 +122,7 @@ class ApiMessage(ApiHandler):
                 from agent import _loop_timing_mark
                 from helpers.message_queue import log_user_message
                 msg_id = str(incoming_id) if incoming_id else str(uuid.uuid4())
-                row = log_user_message(context, message, attachment_paths, msg_id, source=" (external API)")
+                row = log_user_message(context, message, attachment_paths, msg_id, source=" (external API)", expected_guid=admission.guid, admission_pending=True)
                 _loop_timing_mark("api_message_received")
                 task = admission.dispatch(
                     UserMessage(message=message, attachments=attachment_paths, id=msg_id),
@@ -135,6 +136,8 @@ class ApiMessage(ApiHandler):
                 "response": result
             }
 
+        except AttachmentConflict:
+            return attachment_conflict_response()
         except Exception as e:
             PrintStyle.error(f"External API error: {e}")
             return Response(f'{{"error": "{str(e)}"}}', status=500, mimetype="application/json")
