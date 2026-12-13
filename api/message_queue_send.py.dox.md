@@ -20,12 +20,13 @@
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `MessageQueueSend` is an `ApiHandler`.
 - `MessageQueueSend` defines `process(...)`.
+- Queue sends use the selected chat lifecycle. A send that raced with chat reset/replacement cannot start a stale turn or restore cleared queue entries.
 - Observed side-effect areas: settings/state persistence.
 - Imported dependency areas include: `agent`, `helpers`, `helpers.api`, `helpers.state_monitor_integration`.
 
 ## Key Concepts
 
-- Important called helpers/classes observed in the source: `mq.send_message`, `mark_dirty_for_context`, `Response`, `mq.has_queue`, `mq.send_all_aggregated`, `mq.pop_item`, `mq.pop_first`.
+- Important called helpers/classes observed in the source: `mq.send_selected`, `mark_dirty_for_context`, `Response`, `mq.has_queue`, `mq.send_all_aggregated`.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
 
 ## Work Guidance

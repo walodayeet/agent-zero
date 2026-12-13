@@ -1,7 +1,7 @@
 from agent import AgentContext, UserMessage
 from helpers.api import ApiHandler, Input, Output, Request, Response
 from helpers import guids, message_queue as mq
-from helpers.persist_chat import remove_chat
+from helpers.persist_chat import delete_chat
 from plugins._plugin_validator.helpers.prompt import build_prompt
 
 
@@ -26,6 +26,7 @@ class PluginValidatorRun(ApiHandler):
 
         ctxid = guids.generate_id()
         report = ""
+        context = None
         try:
             context = self.use_context(ctxid)
             prompt = build_prompt(source, target, input.get("checks"))
@@ -36,8 +37,7 @@ class PluginValidatorRun(ApiHandler):
             return Response(f"Validation failed: {e}", 500)
         finally:
             try:
-                AgentContext.remove(ctxid)
-                remove_chat(ctxid)
+                delete_chat(ctxid, context)
             except Exception:
                 pass
 

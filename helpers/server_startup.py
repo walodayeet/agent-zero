@@ -486,11 +486,10 @@ async def _warmup_turn() -> None:
             task = context.communicate(UserMessage(message="Reply with exactly OK"))
             await task.result()
         finally:
-            AgentContext.remove(context.id)
             try:
                 from helpers import persist_chat
 
-                persist_chat.remove_chat(context.id)
+                persist_chat.delete_chat(context.id, context)
             except Exception:
                 pass
     except Exception:

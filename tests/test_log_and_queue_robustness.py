@@ -1,4 +1,5 @@
 from pathlib import Path
+import threading
 
 """Log write-back, progress persistence, and queue robustness.
 
@@ -25,6 +26,32 @@ def test_stale_write_back_after_reset_does_not_raise():
     # A concurrent reset truncated the log; the pending write-back must be dropped.
     log._update_item(no=5, heading="late")
     assert len(log.logs) == 0
+
+
+def test_failed_row_update_cannot_overwrite_a_reused_slot_after_reset(monkeypatch):
+    log = Log()
+    old = log.log(type="user", content="old", id="old")
+    entered, release = threading.Event(), threading.Event()
+    mask = log._mask_recursive
+
+    def pause_failure_heading(value):
+        if value == "Message not sent":
+            entered.set()
+            assert release.wait(5)
+        return mask(value)
+
+    monkeypatch.setattr(log, "_mask_recursive", pause_failure_heading)
+    worker = threading.Thread(target=old.update, kwargs={"heading": "Message not sent", "admission_failed": True})
+    worker.start()
+    try:
+        assert entered.wait(5)
+        log.reset()
+        new = log.log(type="user", content="new", id="new")
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert new.no == old.no and new.heading == "" and not new.kvps
 
 
 def test_normal_log_still_writes():
@@ -92,6 +119,59 @@ class _Ctx:
 
     def set_output_data(self, key, value):
         self.out[key] = value
+
+
+def test_clear_waits_for_inflight_queue_write(monkeypatch):
+    ctx = _Ctx()
+    ctx.id = "queue-clear-race"
+    monkeypatch.setattr("helpers.secret_paste.stash_pasted_secrets", lambda text, _id: (text, []))
+    ctx.set_data(mq.QUEUE_KEY, [{"id": "old", "text": "old"}])
+    entered, release, cleared = threading.Event(), threading.Event(), threading.Event()
+    original = ctx.set_data
+    def set_data(key, value):
+        if key == mq.QUEUE_KEY and threading.current_thread().name == "adder":
+            entered.set()
+            assert release.wait(5)
+        original(key, value)
+    ctx.set_data = set_data
+    add = threading.Thread(target=lambda: mq.add(ctx, "new", item_id="new"), name="adder")
+    clear = threading.Thread(target=lambda: (mq.clear(ctx), cleared.set()))
+    add.start()
+    assert entered.wait(5)
+    clear.start()
+    assert not cleared.wait(0.05)
+    release.set()
+    add.join(5)
+    clear.join(5)
+    assert not add.is_alive() and not clear.is_alive() and cleared.is_set()
+    assert mq.get_queue(ctx) == []
+    assert ctx.out[mq.QUEUE_KEY] == []
+
+
+def test_clear_waits_for_inflight_output_snapshot():
+    ctx = _Ctx()
+    ctx.set_data(mq.QUEUE_KEY, [{"id": "old", "text": "old"}])
+    entered, release = threading.Event(), threading.Event()
+    original = ctx.set_output_data
+    def set_output(key, value):
+        if threading.current_thread().name == "publisher":
+            entered.set()
+            assert release.wait(5)
+        original(key, value)
+    ctx.set_output_data = set_output
+    publisher = threading.Thread(target=lambda: mq._sync_output(ctx), name="publisher")
+    cleared = threading.Event()
+    clear = threading.Thread(target=lambda: (mq.clear(ctx), cleared.set()))
+    publisher.start()
+    assert entered.wait(5)
+    clear.start()
+    assert not cleared.wait(0.05)
+    release.set()
+    publisher.join(5)
+    clear.join(5)
+    assert not publisher.is_alive() and not clear.is_alive()
+    assert mq.get_queue(ctx) == []
+    assert ctx.out[mq.QUEUE_KEY] == []
 
 
 def test_get_queue_returns_a_copy():

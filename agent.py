@@ -56,6 +56,7 @@ from helpers.responses_tools import build_responses_function_tools, original_too
 
 _NATIVE_TOOL_DESC_CHARS = 240
 _TOOL_DOC_HEADING = re.compile(r"^#{1,6}\s")
+_HUMAN_ADMISSION = contextvars.ContextVar("human_admission", default=None)
 
 
 def _compact_tool_description(description: str, *, has_parameters: bool = True) -> str:
@@ -102,6 +103,9 @@ class AgentContextType(Enum):
     BACKGROUND = "background"
 
 
+_REMOVE_ANY = object()
+
+
 class AgentContext:
 
     _contexts: dict[str, "AgentContext"] = {}
@@ -127,17 +131,23 @@ class AgentContext:
         data: dict | None = None,
         output_data: dict | None = None,
         set_current: bool = False,
+        _register: bool = True,
     ):
         # initialize context
         self.id = id or AgentContext.generate_id()
         existing = None
-        with AgentContext._contexts_lock:
-            existing = AgentContext._contexts.get(self.id, None)
-            if existing:
-                AgentContext._contexts.pop(self.id, None)
-            AgentContext._contexts[self.id] = self
-            # The id is now registered, so the reservation has done its job.
-            AgentContext._reserved_ids.discard(self.id)
+        if _register:
+            from helpers import persist_chat
+
+            state = persist_chat._lifecycle_state(self.id)
+            with state.lock:
+                if state.operation is not None:
+                    raise persist_chat.LifecycleConflict(f"Chat lifecycle is busy: {self.id}")
+                with AgentContext._contexts_lock:
+                    existing = AgentContext._contexts.get(self.id)
+                    AgentContext._contexts[self.id] = self
+                    AgentContext._reserved_ids.discard(self.id)
+                state.generation += 1
         if existing and existing.task:
             existing.task.kill()
         if set_current:
@@ -153,6 +163,11 @@ class AgentContext:
         self.paused = paused
         self.streaming_agent = streaming_agent
         self.task: DeferredTask | None = None
+        self._turn_state = "ended"
+        self._turn_token = None
+        self._human_pending = []
+        self._human_owned_task = None
+        self._non_consuming_task = None
         # Re-registering an id that is already live (hydration, scheduler, plugin
         # lookup) replaces the old instance. Stamping `now()` in that case resets a
         # chat's age to 0s even though no message was added, so inherit the old
@@ -271,11 +286,35 @@ class AgentContext:
         return cls._notification_manager
 
     @staticmethod
+    def _publish_loaded(context, state, generation, expected_context=None):
+        with state.lock:
+            with AgentContext._contexts_lock:
+                existing = AgentContext._contexts.get(context.id)
+                if state.operation is not None or existing is not expected_context or state.generation != generation:
+                    return None
+                AgentContext._contexts[context.id] = context
+                AgentContext._reserved_ids.discard(context.id)
+                state.generation += 1
+        return context
+
+    @staticmethod
     @extension.extensible
-    def remove(id: str):
-        with AgentContext._contexts_lock:
-            context = AgentContext._contexts.pop(id, None)
-            AgentContext._reserved_ids.discard(id)
+    def remove(id: str, *, expected_context=_REMOVE_ANY, delete_storage=False):
+        from helpers import persist_chat
+
+        if delete_storage and expected_context is _REMOVE_ANY:
+            raise ValueError("delete_storage requires expected_context")
+        state = persist_chat._lifecycle_state(id)
+        with state.lock:
+            with AgentContext._contexts_lock:
+                context = AgentContext._contexts.get(id)
+                if expected_context is not _REMOVE_ANY and context is not expected_context:
+                    return False if delete_storage else None
+                AgentContext._contexts.pop(id, None)
+                AgentContext._reserved_ids.discard(id)
+            state.generation += 1
+            if delete_storage:
+                provider_ids = persist_chat._delete_chat_local(id)
         if context and context.task:
             context.task.kill()
         if context:
@@ -284,7 +323,9 @@ class AgentContext:
             from helpers.task_runtime import cancel_context_tasks_sync
 
             cancel_context_tasks_sync(context)
-        return context
+        if delete_storage:
+            persist_chat._delete_provider_response_ids(provider_ids)
+        return True if delete_storage else context
 
     def get_data(self, key: str, recursive: bool = True):
         # recursive is not used now, prepared for context hierarchy
@@ -377,8 +418,16 @@ class AgentContext:
 
     @extension.extensible
     def kill_process(self):
-        if self.task:
-            self.task.kill()
+        with AgentContext._contexts_lock:
+            self._turn_token = None
+            self._turn_state = "ended"
+            self._human_pending = []
+            self._human_owned_task = None
+            self._non_consuming_task = None
+            if self.task:
+                self.task.kill()
+        from helpers.state_monitor_integration import mark_dirty_for_context
+        mark_dirty_for_context(self.id, reason="turn_stopped")
 
     @extension.extensible
     def reset(self):
@@ -464,17 +513,58 @@ class AgentContext:
     def is_running(self) -> bool:
         return (self.task and self.task.is_alive()) or False
 
+    def communicate_human(self, msg: "UserMessage"):
+        """Admit a human message without replacing another accepted message."""
+        token = _HUMAN_ADMISSION.set((self, getattr(msg, "_admission_receipt", None)))
+        try:
+            return self.communicate(msg, _human=True)
+        finally:
+            _HUMAN_ADMISSION.reset(token)
+
     @extension.extensible
-    def communicate(self, msg: "UserMessage", broadcast_level: int = 1):
-        self.paused = False  # unpause if paused
-
+    def communicate(
+        self, msg: "UserMessage", broadcast_level: int = 1, *,
+        only_if_idle: bool = False, _human: bool = False,
+    ):
+        """Start a turn, or intervene unless the sender requires an idle context."""
+        # Agent selection and the communicate start/end hooks stay outside the
+        # registry lock. Only the turn admission decision must be atomic.
         current_agent = self.get_agent()
-
-        # Atomic check-then-start: two concurrent sends both saw "not alive" and
-        # both started a monologue, which cancelled one turn and interleaved the
-        # journal. The second message must go down the intervention branch.
+        admission = _HUMAN_ADMISSION.get() if _human else None
+        receipt = admission[1] if admission and admission[0] is self else None
+        lifecycle = None
+        if _human:
+            if receipt is not None:
+                lifecycle = receipt.lifecycle
+            else:
+                from helpers import persist_chat
+                lifecycle = persist_chat._lifecycle_state(self.id)
         with AgentContext._contexts_lock:
-            if self.task and self.task.is_alive():
+            if _human and (
+                lifecycle.operation is not None
+                or AgentContext._contexts.get(self.id) is not self
+                or (receipt is not None and receipt.guid != self.log.guid)
+            ):
+                raise RuntimeError("Chat changed before message admission")
+            running = self.task and self.task.is_alive()
+            if running and only_if_idle:
+                return None
+            self.paused = False
+            if _human and running and self._human_owned_task is self.task:
+                if self._turn_state != "sealed":
+                    self._human_pending.append(msg)
+                    if receipt is not None:
+                        receipt.committed = True
+                    return self.task
+                running = False
+            predecessor = None
+            if _human and running and self._non_consuming_task is self.task:
+                predecessor = self.task
+                running = False
+            if _human and not running:
+                # Keep waiters on the old task attached to its original result.
+                self.task = None
+            if running:
                 # set intervention messages to agent(s):
                 intervention_agent = current_agent
                 while intervention_agent and broadcast_level != 0:
@@ -484,14 +574,93 @@ class AgentContext:
                         Agent.DATA_NAME_SUPERIOR, None
                     )
             else:
-                self.task = self.run_task(self._process_chain, current_agent, msg)
+                token = object()
+                self._turn_token = token
+                self._turn_state = "pending"
+                def own_started(task):
+                    if predecessor:
+                        task.add_child_task(predecessor)
+                        self._non_consuming_task = None
+                    self._human_owned_task = task
+                    def finish_turn(_future):
+                        with AgentContext._contexts_lock:
+                            if self._turn_token is not token:
+                                return
+                            self._turn_state = "ended"
+                            self._turn_token = None
+                            self._human_owned_task = None
+                            self._human_pending = []
+                        from helpers.state_monitor_integration import mark_dirty_for_context
+                        mark_dirty_for_context(self.id, reason="turn_complete")
+                    task.add_done_callback(finish_turn)
+                    if receipt is not None:
+                        receipt.committed = True
+                previous_task = self.task
+                previous_future = previous_task._future if previous_task else None
+                try:
+                    async def run_chain(agent, message):
+                        if predecessor:
+                            try:
+                                await asyncio.wrap_future(predecessor._future)
+                            except asyncio.CancelledError:
+                                current = asyncio.current_task()
+                                with AgentContext._contexts_lock:
+                                    active = self._turn_token is token
+                                if not predecessor._future.cancelled() or not active or (current and current.cancelling()):
+                                    raise
+                            except Exception:
+                                pass
+                            return await self._process_human_chain(agent, message, token, after_external=True)
+                        return await self._process_human_chain(agent, message, token)
+                    self.task = self.run_task(run_chain, current_agent, msg)
+                except BaseException:
+                    if self._turn_token is token:
+                        started = (
+                            self.task is not None
+                            and self.task._future is not None
+                            and (
+                                self.task is not previous_task
+                                or self.task._future is not previous_future
+                            )
+                        )
+                        if started:
+                            own_started(self.task)
+                        else:
+                            self._turn_state = "ended"
+                            self._turn_token = None
+                            if predecessor:
+                                self.task = predecessor
+                                self._non_consuming_task = predecessor
+                    raise
+                own_started(self.task)
+            task = self.task
+            if receipt is not None:
+                receipt.committed = True
 
-        return self.task
+        return task
 
     @extension.extensible
     def run_task(
-        self, func: Callable[..., Coroutine[Any, Any, Any]], *args: Any, **kwargs: Any
+        self, func: Callable[..., Coroutine[Any, Any, Any]], *args: Any,
+        _non_consuming: bool = False, _lifecycle_snapshot=None, **kwargs: Any
     ):
+        if _non_consuming:
+            with AgentContext._contexts_lock:
+                if _lifecycle_snapshot is not None:
+                    lifecycle, generation, guid = _lifecycle_snapshot
+                    if (lifecycle.operation is not None
+                        or lifecycle.generation != generation
+                        or AgentContext._contexts.get(self.id) is not self
+                        or self.log.guid != guid):
+                        return None
+                if self.task and self.task.is_alive():
+                    return None
+                self.task = DeferredTask(thread_name=self.__class__.__name__)
+                self.task.start_task(func, *args, **kwargs)
+                self._non_consuming_task = self.task
+                return self.task
+        if self.task is self._non_consuming_task:
+            self._non_consuming_task = None
         if not self.task:
             self.task = DeferredTask(
                 thread_name=self.__class__.__name__,
@@ -499,9 +668,45 @@ class AgentContext:
         self.task.start_task(func, *args, **kwargs)
         return self.task
 
+    async def _process_human_chain(self, agent: "Agent", msg: "UserMessage", token, after_external=False):
+        try:
+            if after_external:
+                response = await self._process_chain(agent, msg, _drain_humans=True)
+            else:
+                response = await self._process_chain(agent, msg)
+            failure = None
+        except Exception as exc:
+            response = None
+            failure = exc
+        while True:
+            with AgentContext._contexts_lock:
+                if self._turn_token is not token:
+                    if failure is not None:
+                        raise failure
+                    return response
+                pending = self._human_pending
+                self._human_pending = []
+                if not pending:
+                    self._turn_state = "sealed"
+                    if failure is not None:
+                        raise failure
+                    return response
+                agent = self.agent0
+            for message in pending:
+                agent.hist_add_user_message(message, intervention=True)
+            with AgentContext._contexts_lock:
+                if self._turn_token is not token:
+                    return response
+            try:
+                response = await agent.monologue()
+                await extension.call_extensions_async("process_chain_end", agent=self.get_agent(), data={})
+                failure = None
+            except Exception as exc:
+                failure = exc
+
     # this wrapper ensures that superior agents are called back if the chat was loaded from file and original callstack is gone
     @extension.extensible
-    async def _process_chain(self, agent: "Agent", msg: "UserMessage|str", user=True):
+    async def _process_chain(self, agent: "Agent", msg: "UserMessage|str", user=True, *, _drain_humans=False):
         try:
             msg_template = (
                 agent.hist_add_user_message(msg)  # type: ignore
@@ -510,6 +715,12 @@ class AgentContext:
                     tool_name="call_subordinate", tool_result=msg  # type: ignore
                 )
             )
+            if _drain_humans:
+                with AgentContext._contexts_lock:
+                    pending = self._human_pending
+                    self._human_pending = []
+                for message in pending:
+                    agent.hist_add_user_message(message, intervention=True)
             response = await agent.monologue()  # type: ignore
             superior = agent.data.get(Agent.DATA_NAME_SUPERIOR, None)
             if superior:
@@ -652,6 +863,18 @@ def set_response_item(loop_data, item):
     """Store the answer-bubble log item for the rest of the turn."""
     _response_item_slot(loop_data)["log_item_response"] = item
     loop_data.params_temporary["log_item_response"] = item
+
+
+def seal_response_item(loop_data):
+    """Finish the current response segment before a later segment starts."""
+    item = get_response_item(loop_data)
+    if item is None:
+        return
+    kvps = item.kvps or {}
+    if kvps.get("finished") is False:
+        item.update(kvps={**kvps, "finished": True})
+    _response_item_slot(loop_data).pop("log_item_response", None)
+    loop_data.params_temporary.pop("log_item_response", None)
 
 
 # Extras values that are stable across calls, and may therefore move into the
@@ -812,6 +1035,25 @@ class Agent:
 
     @extension.extensible
     async def monologue(self):
+        context = self.context
+        token = None
+        with AgentContext._contexts_lock:
+            if getattr(context, "_turn_state", None) == "ended":
+                token = object()
+                context._turn_token = token
+                context._turn_state = "active"
+        try:
+            return await self._monologue_impl()
+        finally:
+            if token is not None:
+                with AgentContext._contexts_lock:
+                    if context._turn_token is token:
+                        context._turn_token = None
+                        context._turn_state = "ended"
+                from helpers.state_monitor_integration import mark_dirty_for_context
+                mark_dirty_for_context(context.id, reason="turn_complete")
+
+    async def _monologue_impl(self):
         # The static system prompt is stable for the duration of ONE turn.
         # Do NOT carry it across turns: `system_prompt` extensions also write
         # `loop_data.protocol_persistent` (project instructions, AGENTS.md) and
@@ -822,6 +1064,8 @@ class Agent:
         self._prompt_token_ratio = None
         self._turn_started = time.perf_counter()
         self._turn_active = True
+        if getattr(self.context, "_turn_state", None) == "pending":
+            self.context._turn_state = "active"
         self._reset_turn_counters()
         # Log index at the start of this monologue (not of each retry attempt):
         # cleanup must still see rows minted by an attempt that failed and was
@@ -877,6 +1121,7 @@ class Agent:
                     self.loop_data.iteration += 1
                     _loop_timing_mark(f"iter_start it={self.loop_data.iteration}")
                     self.loop_data.params_temporary = {}  # clear temporary params
+                    seal_response_item(self.loop_data)
                     last_response_stream_full = ""
                     last_response_stream_chars = 0
                     last_response_stream_at = time.monotonic()
@@ -2183,11 +2428,15 @@ class Agent:
     @extension.extensible
     async def handle_intervention(self, progress: str = ""):
         await self.wait_if_paused()
-        if (
-            self.intervention
-        ):  # if there is an intervention message, but not yet processed
+        with AgentContext._contexts_lock:
+            if getattr(self.context, "streaming_agent", None) in (None, self):
+                messages = getattr(self.context, "_human_pending", [])
+                self.context._human_pending = []
+            else:
+                messages = []
             msg = self.intervention
-            self.intervention = None  # reset the intervention message
+            self.intervention = None
+        if messages or msg:
             # If a tool was running, save its progress to history
             last_tool = self.loop_data.current_tool
             if last_tool:
@@ -2197,9 +2446,11 @@ class Agent:
                     last_tool.set_progress(None)
             if progress.strip():
                 self.hist_add_ai_response(progress, llm_result=LLMResult.non_llm())
-            # append the intervention message
-            self.hist_add_user_message(msg, intervention=True)
-            raise InterventionException(msg)
+            for human in messages:
+                self.hist_add_user_message(human, intervention=True)
+            if msg:
+                self.hist_add_user_message(msg, intervention=True)
+            raise InterventionException(msg or messages[-1])
 
     async def wait_if_paused(self):
         while self.context.paused:
@@ -2248,9 +2499,9 @@ class Agent:
             # per-(context, session) lock for the whole call, so same-session calls
             # serialise on that lock while different sessions run concurrently.
             # Keeping it here forced the entire batch to the sequential loop, which
-            # blocked 75 % of real native batches. `response` must stay (it ends the
-            # loop) and `scheduler` mutates global task state.
-            sequential_tools = {
+            # blocked 75 % of real native batches. `response` can end the loop
+            # and must stay sequential regardless of environment overrides.
+            sequential_tools = {"response"} | {
                 item.strip()
                 for item in _os.environ.get(
                     "A0_SEQUENTIAL_TOOLS", "response,scheduler"
@@ -2292,6 +2543,20 @@ class Agent:
                     ),
                 )
                 if result:
+                    if index + 1 < len(calls):
+                        detail = "Skipped because an earlier call ended the turn."
+                        for pending in range(index + 1, len(calls)):
+                            self.hist_add_tool_result(
+                                calls[pending]["tool_name"], detail,
+                                _responses_output_item=function_call_output_item(
+                                    function_calls[pending].call_id, detail
+                                ),
+                            )
+                        count = len(calls) - index - 1
+                        self.context.log.log(
+                            type="warning",
+                            content=f"Skipped {count} tool call(s) after the turn ended.",
+                        )
                     return result
             return None
         if (

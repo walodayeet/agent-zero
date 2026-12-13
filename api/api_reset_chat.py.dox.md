@@ -24,6 +24,7 @@
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `ApiResetChat` is an `ApiHandler`.
 - `ApiResetChat` defines `process(...)`.
+- Reset holds lifecycle admission across callbacks and message-file cleanup; a conflicting lifecycle operation returns HTTP 409.
 - `ApiResetChat` defines `get_methods(...)`.
 - `ApiResetChat` defines `requires_auth(...)`.
 - `ApiResetChat` defines `requires_csrf(...)`.

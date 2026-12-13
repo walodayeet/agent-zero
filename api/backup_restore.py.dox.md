@@ -24,6 +24,7 @@
 - `BackupRestore` defines `process(...)`.
 - `BackupRestore` defines `requires_auth(...)`.
 - `BackupRestore` defines `requires_loopback(...)`.
+- Restore reloads only chat files actually changed; skipped and unrelated resident chats retain their identity.
 - Observed side-effect areas: filesystem writes, filesystem deletion, settings/state persistence.
 - Imported dependency areas include: `helpers.api`, `helpers.backup`, `helpers.persist_chat`, `json`, `werkzeug.datastructures`.
 

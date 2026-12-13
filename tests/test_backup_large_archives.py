@@ -477,3 +477,562 @@ async def test_restore_preserves_logical_paths_for_contained_symlinks(
     assert result["errors"] == []
     if not exclude_file:
         assert result["restored_files"][0]["target_path"] == str(root / relative_path)
+import asyncio
+import json
+import shutil
+import threading
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent import AgentContext
+from initialize import initialize_agent
+from helpers import persist_chat, extension, dotenv
+from helpers.backup import BackupService
+from api import backup_restore
+
+
+@pytest.fixture
+def setup_restore(tmp_path, monkeypatch):
+    root = tmp_path / 'root'
+    chats = root / 'usr' / 'chats'
+    (root / 'usr').mkdir(parents=True)
+    monkeypatch.setattr(extension, 'call_extensions_sync', lambda *a, **kw: None)
+    from helpers import files
+    original_get_abs_path = files.get_abs_path
+    def resolve_path(*parts):
+        if not parts or parts == ('',):
+            return str(root)
+        return original_get_abs_path(*parts)
+    monkeypatch.setattr(files, 'get_abs_path', resolve_path)
+    monkeypatch.setattr(persist_chat, 'CHATS_FOLDER', str(chats))
+    monkeypatch.setattr(persist_chat, '_chat_index_path', lambda: str(root / 'usr' / '.a0_chat_index.json'))
+    monkeypatch.setattr(persist_chat, '_INDEX_META_CACHE', None)
+    monkeypatch.setattr(persist_chat, '_convert_v080_chats', lambda: None)
+    monkeypatch.setattr(dotenv, 'get_dotenv_file_path', lambda: str(root / 'usr' / '.env'))
+    ctx = AgentContext(config=initialize_agent(), id='victim', name='old')
+    persist_chat.save_tmp_chat(ctx)
+    target = Path(persist_chat._get_chat_file_path('victim'))
+    data = json.loads(target.read_text())
+    data['name'] = 'restored'
+    archive = tmp_path / 'archive.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('metadata.json', json.dumps({'environment_info': {'agent_zero_root': '/old-a0'}}))
+        z.writestr('old-a0/usr/chats/victim/chat.json', json.dumps(data))
+    service = BackupService()
+    service.agent_zero_root = str(root)
+    service.base_paths = {str(root): str(root)}
+    monkeypatch.setattr(backup_restore, 'BackupService', lambda: service)
+    class Upload:
+        filename = 'archive.zip'
+        def save(self, target):
+            shutil.copyfile(archive, target)
+    request = SimpleNamespace(files={'backup_file': Upload()}, form={})
+    def restore(policy='overwrite', clean=False):
+        request.form['overwrite_policy'] = policy
+        if clean:
+            request.form['clean_before_restore'] = 'true'
+            request.form['metadata'] = json.dumps({'include_patterns': ['/old-a0/usr/chats/**']})
+        return asyncio.run(backup_restore.BackupRestore.__new__(backup_restore.BackupRestore).process({}, request))
+    yield ctx, target, restore, data
+    with AgentContext._contexts_lock:
+        AgentContext._contexts.pop('victim', None)
+
+
+def test_control(setup_restore):
+    ctx, target, restore, data = setup_restore
+    result = restore()
+    assert result['success'], result
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert AgentContext.get('victim').name == 'restored'
+    assert persist_chat.refresh_chat_index()['entries']['victim']['meta']['name'] == 'restored'
+
+
+def test_skip_preserves_resident(setup_restore):
+    ctx, target, restore, data = setup_restore
+    result = restore('skip')
+    assert result['success'], result
+    assert json.loads(target.read_text())['name'] == 'old'
+    assert AgentContext.get('victim') is ctx
+
+
+def test_skip_rechecks_disappeared_target_under_lock(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    original = persist_chat.begin_lifecycle
+    removed = []
+    def begin(ctxid, expected):
+        if ctxid == 'victim' and not removed:
+            target.unlink()
+            removed.append(True)
+        return original(ctxid, expected)
+    monkeypatch.setattr(persist_chat, 'begin_lifecycle', begin)
+    result = restore('skip')
+    assert result['success'], result
+    assert removed
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert AgentContext.get('victim').name == 'restored'
+
+
+def test_backup_policy_saves_original(setup_restore):
+    ctx, target, restore, data = setup_restore
+    result = restore('backup')
+    assert result['success'], result
+    backups = list(target.parent.glob('chat.json.backup.*'))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text())['name'] == 'old'
+    assert json.loads(target.read_text())['name'] == 'restored'
+
+
+def test_failed_extraction_preserves_resident_and_retry(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    original = zipfile.ZipFile.open
+    def failed(archive, name, *args, **kwargs):
+        if getattr(name, 'filename', name).endswith('/chat.json'):
+            raise OSError('synthetic extract failure')
+        return original(archive, name, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(zipfile.ZipFile, 'open', failed)
+        result = restore()
+    assert result['partial'] and not result['success']
+    assert AgentContext.get('victim') is ctx
+    assert json.loads(target.read_text())['name'] == 'old'
+    assert restore()['success']
+    assert json.loads(target.read_text())['name'] == 'restored'
+
+
+def test_index_failure_reports_partial_and_allows_retry(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    original = persist_chat.remove_chat_index_entry
+    attempts = []
+    def fail_once(ctxid):
+        if not attempts:
+            attempts.append(ctxid)
+            raise OSError('synthetic index failure')
+        return original(ctxid)
+    monkeypatch.setattr(persist_chat, 'remove_chat_index_entry', fail_once)
+    result = restore(clean=True)
+    assert result['partial'] and not result['success'], result
+    assert len(result['restored_files']) == 1
+    assert len(result['deleted_files']) == 1
+    assert len(result['errors']) == 1
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert AgentContext.resolve('victim').name == 'restored'
+    assert restore(clean=True)['success']
+    assert persist_chat.refresh_chat_index()['entries']['victim']['meta']['name'] == 'restored'
+
+
+def test_index_refresh_failure_retains_commit_receipt_and_retry(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    original = persist_chat.refresh_chat_index
+    attempts = []
+    def fail_once():
+        if not attempts:
+            attempts.append(True)
+            raise OSError('synthetic refresh failure')
+        return original()
+    monkeypatch.setattr(persist_chat, 'refresh_chat_index', fail_once)
+    result = restore(clean=True)
+    assert result['partial'] and not result['success'], result
+    assert len(result['restored_files']) == 1 and len(result['deleted_files']) == 1
+    assert 'Failed to refresh chat index' in result['errors'][0]['error']
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert AgentContext.get('victim').name == 'restored'
+    assert restore(clean=True)['success']
+    assert persist_chat.indexed_chat_outputs()[0]['name'] == 'restored'
+
+
+def test_clean_staging_failure_preserves_chat_and_retry(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    original = zipfile.ZipFile.open
+    def failed(archive, name, *args, **kwargs):
+        if getattr(name, 'filename', name).endswith('/chat.json'):
+            raise OSError('synthetic extract failure')
+        return original(archive, name, *args, **kwargs)
+    with monkeypatch.context() as m:
+        m.setattr(zipfile.ZipFile, 'open', failed)
+        result = restore(clean=True)
+    assert result['partial'] and not result['success'], result
+    assert AgentContext.get('victim') is ctx
+    assert json.loads(target.read_text())['name'] == 'old'
+    assert restore(clean=True)['success']
+    assert json.loads(target.read_text())['name'] == 'restored'
+
+
+@pytest.mark.parametrize('policy', ['overwrite', 'skip', 'backup'])
+def test_clean_replace_failure_preserves_original_and_retry(setup_restore, monkeypatch, policy):
+    ctx, target, restore, data = setup_restore
+    original = persist_chat.os.replace
+    def fail(src, dst):
+        if str(dst) == str(target) and Path(src).name.startswith('.restore-'):
+            raise OSError('synthetic commit failure')
+        return original(src, dst)
+    with monkeypatch.context() as m:
+        m.setattr(persist_chat.os, 'replace', fail)
+        result = restore(policy, clean=True)
+    assert result['partial'] and not result['success'], result
+    assert json.loads(target.read_text())['name'] == 'old'
+    assert AgentContext.get('victim') is ctx
+    result = restore(policy, clean=True)
+    assert result['success'], result
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert not list(target.parent.glob('chat.json.backup.*'))
+
+
+@pytest.mark.parametrize(('policy', 'expected'), [('overwrite', 'second'), ('skip', 'first')])
+def test_clean_duplicate_chat_members_preserve_order(setup_restore, tmp_path, monkeypatch, policy, expected):
+    ctx, target, restore, data = setup_restore
+    archive = tmp_path / 'duplicate.zip'
+    first, second = dict(data, name='first'), dict(data, name='second')
+    with pytest.warns(UserWarning, match='Duplicate name'):
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('metadata.json', json.dumps({'environment_info': {'agent_zero_root': '/old-a0'}}))
+            z.writestr('old-a0/usr/chats/victim/chat.json', json.dumps(first))
+            z.writestr('old-a0/usr/chats/victim/chat.json', json.dumps(second))
+    service = backup_restore.BackupService()
+    result = asyncio.run(service.restore_backup(UploadedBackup(archive),
+        clean_before_restore=True, overwrite_policy=policy,
+        user_edited_metadata={'include_patterns': ['/old-a0/usr/chats/**']}))
+    assert not result['errors'], result
+    assert json.loads(target.read_text())['name'] == expected
+
+
+def test_inflight_save_must_not_overwrite_restore(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    entered, release, written = threading.Event(), threading.Event(), threading.Event()
+    original = persist_chat._serialize_context
+    def serialize(context):
+        if context is ctx:
+            entered.set()
+            assert release.wait(10)
+        return original(context)
+    monkeypatch.setattr(persist_chat, '_serialize_context', serialize)
+    original_replace = persist_chat.os.replace
+    def replace(src, dst):
+        result = original_replace(src, dst)
+        if str(dst) == str(target) and Path(src).name.startswith('.restore-'):
+            written.set()
+        return result
+    monkeypatch.setattr(persist_chat.os, 'replace', replace)
+    saver = threading.Thread(target=persist_chat.save_tmp_chat, args=(ctx,))
+    saver.start()
+    assert entered.wait(10)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(restore()))
+    thread.start()
+    try:
+        assert not written.wait(0.2), 'restore bypassed held lifecycle lock'
+    finally:
+        release.set()
+        saver.join(10)
+        thread.join(10)
+    assert written.is_set()
+    assert not saver.is_alive() and not thread.is_alive()
+    assert results[0]['success'], results
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert AgentContext.get('victim').name == 'restored'
+    assert persist_chat.refresh_chat_index()['entries']['victim']['meta']['name'] == 'restored'
+
+
+def test_detached_load_must_not_publish_pre_restore(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    with AgentContext._contexts_lock:
+        AgentContext._contexts.pop('victim')
+    entered, release, written, allow_restore = (threading.Event() for _ in range(4))
+    published = []
+    original_publish = AgentContext._publish_loaded
+    def publish(context, state, generation, expected_context=None):
+        result = original_publish(context, state, generation, expected_context)
+        if result is context:
+            published.append(context.name)
+        return result
+    monkeypatch.setattr(AgentContext, '_publish_loaded', staticmethod(publish))
+    original_deserialize = persist_chat._deserialize_context
+    def deserialize(data, *, register):
+        if threading.current_thread().name == 'detached':
+            entered.set()
+            assert release.wait(10)
+        return original_deserialize(data, register=register)
+    monkeypatch.setattr(persist_chat, '_deserialize_context', deserialize)
+    original_replace = persist_chat.os.replace
+    def replace(src, dst):
+        result = original_replace(src, dst)
+        if str(dst) == str(target) and Path(src).name.startswith('.restore-'):
+            written.set()
+            assert allow_restore.wait(10)
+        return result
+    monkeypatch.setattr(persist_chat.os, 'replace', replace)
+    hydration = threading.Thread(name='detached', target=lambda: AgentContext.resolve('victim'))
+    hydration.start()
+    assert entered.wait(10)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(restore()))
+    thread.start()
+    try:
+        assert written.wait(10)
+        release.set()
+        allow_restore.set()
+        hydration.join(10)
+        thread.join(10)
+    finally:
+        release.set()
+        allow_restore.set()
+        hydration.join(10)
+        thread.join(10)
+    assert not thread.is_alive()
+    assert results[0]['success'], results
+    assert 'old' not in published
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert AgentContext.get('victim').name == 'restored'
+    assert persist_chat.refresh_chat_index()['entries']['victim']['meta']['name'] == 'restored'
+
+
+
+def test_unrelated_resident_identity_survives_restore(setup_restore):
+    ctx, target, restore, data = setup_restore
+    other = AgentContext(config=initialize_agent(), id='other', name='other')
+    persist_chat.save_tmp_chat(other)
+    try:
+        assert restore()['success']
+        assert AgentContext.get('other') is other
+        assert json.loads(Path(persist_chat._get_chat_file_path('other')).read_text())['name'] == 'other'
+    finally:
+        with AgentContext._contexts_lock:
+            AgentContext._contexts.pop('other', None)
+
+
+def test_constructor_during_restore_cannot_save_stale_bytes(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    entered, release = threading.Event(), threading.Event()
+    original = persist_chat.os.replace
+    def replace(src, dst):
+        if str(dst) == str(target) and Path(src).name.startswith('.restore-'):
+            entered.set()
+            assert release.wait(10)
+        return original(src, dst)
+    monkeypatch.setattr(persist_chat.os, 'replace', replace)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(restore()))
+    thread.start()
+    errors = []
+    def create():
+        try:
+            AgentContext(config=initialize_agent(), id='victim', name='stale')
+        except persist_chat.LifecycleConflict as exc:
+            errors.append(exc)
+    constructor = threading.Thread(target=create)
+    try:
+        assert entered.wait(10)
+        constructor.start()
+    finally:
+        release.set()
+        constructor.join(10)
+        thread.join(10)
+    assert results[0]['success'], results
+    assert json.loads(target.read_text())['name'] == 'restored'
+
+
+def test_clean_restore_blocks_old_saver_but_unrelated_id_progresses(setup_restore, monkeypatch):
+    ctx, target, restore, data = setup_restore
+    other = AgentContext(config=initialize_agent(), id='other', name='other')
+    entered, release = threading.Event(), threading.Event()
+    original = persist_chat.os.replace
+    def replace(src, dst):
+        if str(dst) == str(target) and Path(src).name.startswith('.restore-'):
+            entered.set()
+            assert release.wait(10)
+        return original(src, dst)
+    monkeypatch.setattr(persist_chat.os, 'replace', replace)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(restore(clean=True)))
+    thread.start()
+    try:
+        assert entered.wait(10)
+        # Other ID remains outside lifecycle lock even while victim cleanup is paused.
+        persist_chat.save_tmp_chat(other)
+        assert persist_chat.chat_file_exists('other')
+    finally:
+        release.set()
+        thread.join(10)
+        with AgentContext._contexts_lock:
+            AgentContext._contexts.pop('other', None)
+    assert not thread.is_alive()
+    assert results[0]['success'], results
+    assert json.loads(target.read_text())['name'] == 'restored'
+    assert AgentContext.get('victim').name == 'restored'
+    persist_chat.save_tmp_chat(ctx)
+    assert json.loads(target.read_text())['name'] == 'restored'
+
+
+def test_clean_removes_unarchived_chat_without_touching_unrelated(setup_restore):
+    ctx, target, restore, data = setup_restore
+    other = AgentContext(config=initialize_agent(), id='other', name='other')
+    persist_chat.save_tmp_chat(other)
+    try:
+        result = restore(clean=True)
+        assert result['success'], result
+        assert not persist_chat.chat_file_exists('other')
+        assert AgentContext.get('other') is None
+        assert AgentContext.get('victim').name == 'restored'
+        assert 'other' not in persist_chat.refresh_chat_index()['entries']
+    finally:
+        with AgentContext._contexts_lock:
+            AgentContext._contexts.pop('other', None)
+import asyncio
+import json
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from agent import AgentContext
+from api import backup_restore
+from helpers import persist_chat
+@pytest.mark.asyncio
+async def test_cancel_queued_worker_cleans_staged_upload(setup_restore, monkeypatch, tmp_path):
+    import concurrent.futures
+    import io
+    import tempfile
+    from werkzeug.datastructures import FileStorage
+    ctx, target, unused, data = setup_restore
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('metadata.json', json.dumps({'environment_info': {'agent_zero_root': '/old-a0'}}))
+        z.writestr('old-a0/usr/chats/victim/chat.json', json.dumps(data))
+    archive.seek(0)
+    upload = FileStorage(stream=archive, filename='backup.zip')
+    staged = []
+    original_mkdtemp = tempfile.mkdtemp
+    def mkdtemp(*args, **kwargs):
+        path = original_mkdtemp(*args, dir=tmp_path, **kwargs)
+        staged.append(Path(path))
+        return path
+    monkeypatch.setattr(tempfile, 'mkdtemp', mkdtemp)
+    entered, release = threading.Event(), threading.Event()
+    def occupy():
+        entered.set()
+        assert release.wait(10)
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    busy = loop.run_in_executor(None, occupy)
+    try:
+        assert entered.wait(5)
+        request = SimpleNamespace(files={'backup_file': upload}, form={})
+        task = asyncio.create_task(backup_restore.BackupRestore.__new__(backup_restore.BackupRestore).process({}, request))
+        await asyncio.sleep(0)
+        assert len(staged) == 1 and (staged[0] / 'backup.zip').is_file()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        upload.close()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        await busy
+        await loop.run_in_executor(None, lambda: None)
+        executor.shutdown(wait=True)
+    assert not staged[0].exists()
+    assert json.loads(target.read_text())['name'] == 'restored'
+
+@pytest.mark.asyncio
+async def test_cancel_queued_invalid_backup_preserves_cancellation(setup_restore, tmp_path, monkeypatch):
+    import concurrent.futures
+    import io
+    import tempfile
+    from werkzeug.datastructures import FileStorage
+    staged = []
+    original_mkdtemp = tempfile.mkdtemp
+    def mkdtemp(*args, **kwargs):
+        path = original_mkdtemp(*args, dir=tmp_path, **kwargs)
+        staged.append(Path(path))
+        return path
+    monkeypatch.setattr(tempfile, 'mkdtemp', mkdtemp)
+    entered, release = threading.Event(), threading.Event()
+    def occupy():
+        entered.set()
+        assert release.wait(10)
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    busy = loop.run_in_executor(None, occupy)
+    try:
+        assert entered.wait(5)
+        upload = FileStorage(stream=io.BytesIO(b'invalid zip'), filename='bad.zip')
+        request = SimpleNamespace(files={'backup_file': upload}, form={})
+        task = asyncio.create_task(backup_restore.BackupRestore.__new__(backup_restore.BackupRestore).process({}, request))
+        await asyncio.sleep(0)
+        assert len(staged) == 1
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not staged[0].exists()
+        ordinary = FileStorage(stream=io.BytesIO(b'invalid zip'), filename='bad.zip')
+        result = await backup_restore.BackupRestore.__new__(backup_restore.BackupRestore).process({},
+            SimpleNamespace(files={'backup_file': ordinary}, form={}))
+        assert not result['success'] and 'valid zip' in result['error']
+    finally:
+        release.set()
+        await busy
+        executor.shutdown(wait=True)
+
+@pytest.mark.asyncio
+async def test_actual_backup_api_cancel_during_replace(setup_restore, monkeypatch):
+    ctx, target, unused, data = setup_restore
+    entered = threading.Event()
+    release = threading.Event()
+    original = persist_chat.os.replace
+    def replace(src, dst):
+        if str(dst) == str(target) and Path(src).name.startswith('.restore-'):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('barrier')
+        return original(src, dst)
+    monkeypatch.setattr(persist_chat.os, 'replace', replace)
+    service = backup_restore.BackupService()
+    import io
+    import zipfile
+    from werkzeug.datastructures import FileStorage
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as z:
+        z.writestr('metadata.json', json.dumps({'environment_info': {'agent_zero_root': '/old-a0'}}))
+        z.writestr('old-a0/usr/chats/victim/chat.json', json.dumps(data))
+    stream.seek(0)
+    upload = FileStorage(stream=stream, filename='archive.zip')
+    request = SimpleNamespace(files={'backup_file': upload}, form={})
+    task = asyncio.create_task(backup_restore.BackupRestore.__new__(backup_restore.BackupRestore).process({}, request))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        upload.close()
+        assert stream.closed
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+    # Worker must finish and leave hydrated latest state, or report cancellation without committing.
+    for _ in range(100):
+        await asyncio.sleep(.01)
+        if json.loads(target.read_text())['name'] == 'restored':
+            break
+    assert json.loads(target.read_text())['name'] == 'restored'
+    for _ in range(100):
+        await asyncio.sleep(.01)
+        rows = persist_chat.indexed_chat_outputs()
+        if any(row['id'] == 'victim' and row['name'] == 'restored' for row in rows):
+            break
+    assert any(row['id'] == 'victim' and row['name'] == 'restored' for row in rows)
+    assert AgentContext.resolve('victim').name == 'restored'

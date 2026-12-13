@@ -16,6 +16,7 @@
 - `delete_context_data(key: str)`: Delete a key from the current async/task context.
 - `get_context_data(key: Optional[str]=..., default: T=...) -> T`: Get a key from the current context, or the full dict if key is None.
 - `clear_context_data()`: Completely clear the context dict.
+- `fork_context()`: Copy context variables while isolating the mutable context-data dictionary.
 - Notable constants/configuration names: `T`.
 
 ## Runtime Contracts

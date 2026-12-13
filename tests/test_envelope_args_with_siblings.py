@@ -122,10 +122,10 @@ def test_string_layers_decode_to_a_fixed_point():
 
 
 def test_parallel_extraction_handles_deep_wrappers():
-    """`_extract_tool_calls` recurses one wrapper per level; a 3-level cap failed."""
+    """Extraction recurses one wrapper per level; a 3-level cap failed."""
     import json
 
-    from helpers.parallel_tools import _extract_tool_calls
+    from helpers.parallel_tools import extract_tool_calls
 
     real = {
         "tool_calls": [
@@ -136,7 +136,7 @@ def test_parallel_extraction_handles_deep_wrappers():
         payload = real
         for _ in range(depth):
             payload = {"tool_args": json.dumps(payload)}
-        found = _extract_tool_calls(payload, 0)
+        found, _ = extract_tool_calls(payload)
         assert isinstance(found, list) and found, (
             f"{depth}-deep parallel payload was not extracted"
         )

@@ -10,27 +10,28 @@ class RemoveChat(ApiHandler):
         if not ctxid:
             return Response("Missing context id", status=400)
 
-        scheduler = TaskScheduler.get()
-        scheduler.cancel_tasks_by_context(ctxid, terminate_thread=True)
-
         context = AgentContext.use(ctxid)
-        if context:
-            # stop processing any tasks
-            context.reset()
+        return await self.delete_context(ctxid, context)
 
-        AgentContext.remove(ctxid)
-        persist_chat.remove_chat(ctxid)
-
-        await scheduler.reload()
-
-        tasks = scheduler.get_tasks_by_context_id(ctxid)
-        for task in tasks:
-            await scheduler.remove_task_by_uuid(task.uuid)
-
-        # Context removal affects global chat/task lists in all tabs.
-        from helpers.state_monitor_integration import mark_dirty_all
-        mark_dirty_all(reason="api.chat_remove.RemoveChat")
-
-        return {
-            "message": "Context removed.",
-        }
+    async def delete_context(self, ctxid, context, *, lifecycle=None):
+        own = lifecycle is None
+        if own:
+            try:
+                lifecycle = persist_chat.begin_lifecycle(ctxid, context)
+            except persist_chat.LifecycleConflict:
+                return Response("Context changed during deletion", status=409)
+        try:
+            scheduler = TaskScheduler.get()
+            task_ids = [task.uuid for task in scheduler.get_tasks_by_context_id(ctxid)]
+            scheduler.cancel_tasks_by_context(ctxid, terminate_thread=True)
+            if not persist_chat.delete_chat(ctxid, context, reset=True, lifecycle=lifecycle):
+                return Response("Context changed during deletion", status=409)
+            await scheduler.reload()
+            for task_id in task_ids:
+                await scheduler.remove_task_by_uuid(task_id)
+            from helpers.state_monitor_integration import mark_dirty_all
+            mark_dirty_all(reason="api.chat_remove.RemoveChat")
+            return {"message": "Context removed."}
+        finally:
+            if own:
+                persist_chat.end_lifecycle(lifecycle)

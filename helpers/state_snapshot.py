@@ -389,11 +389,17 @@ def _consume_pending_updates(
     return selected, end
 
 
+def _capture_log_window(log: Any) -> tuple[list[Any], list[int], str]:
+    with log._lock:
+        return list(log.logs), list(log.updates), log.guid
+
+
 def _windowed_log_output(
     log: Any,
     from_no: int = 0,
     limit: int = 0,
     page_from_no: int | None = None,
+    captured: tuple[list[Any], list[int], str] | None = None,
 ) -> Any:
     """Serialized log window.
 
@@ -405,9 +411,7 @@ def _windowed_log_output(
     limit_no = _coerce_non_negative_int(limit, default=0)
     start_no = _coerce_non_negative_int(from_no, default=0)
 
-    with log._lock:  # type: ignore[attr-defined]
-        items = list(log.logs)
-        updates = list(log.updates)
+    items, updates, _ = captured if captured is not None else _capture_log_window(log)
     version = len(updates)
     total = len(items)
     # A client cursor from another update space (daemon restart, log reset) can
@@ -553,12 +557,16 @@ async def build_snapshot_from_request(
 
         active_context = await asyncio.to_thread(persist_chat.load_chat, ctxid)
 
+    log_guid = ""
     if active_context:
+        captured = _capture_log_window(active_context.log)
+        log_guid = captured[2]
         log_output = _windowed_log_output(
             active_context.log,
             from_no,
             request.log_limit,
             page_from_no=request.log_page_from if request.log_page_from >= 0 else None,
+            captured=captured,
         )
         logs = log_output.items
         log_end = log_output.end
@@ -646,7 +654,7 @@ async def build_snapshot_from_request(
         "contexts": ctxs if include_collections else None,
         "tasks": tasks if include_collections else None,
         "logs": logs,
-        "log_guid": active_context.log.guid if active_context else "",
+        "log_guid": log_guid,
         "log_version": log_end,
         "log_start": log_start,
         "log_progress": active_context.log.progress if active_context else 0,

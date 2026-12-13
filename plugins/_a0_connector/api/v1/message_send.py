@@ -6,6 +6,7 @@ import os
 import uuid
 
 from helpers.api import Request, Response
+from helpers.message_admission import reserve_message
 from helpers.print_style import PrintStyle
 from helpers.security import safe_filename
 import plugins._a0_connector.api.v1.base as connector_base
@@ -43,30 +44,15 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
         agent_profile = str(input.get("agent_profile", "")).strip() or None
         attachments_data = input.get("attachments", [])
 
-        attachment_paths: list[str] = []
-        if isinstance(attachments_data, list) and attachments_data:
-            upload_folder_ext = files.get_abs_path("usr/uploads")
-            upload_folder_int = "/a0/usr/uploads"
-            os.makedirs(upload_folder_ext, exist_ok=True)
-
+        uploads = []
+        if isinstance(attachments_data, list):
             for attachment in attachments_data:
                 if not isinstance(attachment, dict):
                     continue
-                filename = str(attachment.get("filename", "")).strip()
-                b64_content = str(attachment.get("base64", "")).strip()
-                if not filename or not b64_content:
-                    continue
-
-                try:
-                    safe_name = safe_filename(filename)
-                    if not safe_name:
-                        continue
-                    save_path = os.path.join(upload_folder_ext, safe_name)
-                    with open(save_path, "wb") as handle:
-                        handle.write(base64.b64decode(b64_content))
-                    attachment_paths.append(os.path.join(upload_folder_int, safe_name))
-                except Exception as exc:
-                    PrintStyle.error(f"[a0-connector] attachment error: {exc}")
+                filename = safe_filename(str(attachment.get("filename", "")).strip())
+                encoded = str(attachment.get("base64", "")).strip()
+                if filename and encoded:
+                    uploads.append((filename, encoded))
 
         try:
             if context_id:
@@ -97,34 +83,42 @@ class MessageSend(connector_base.ProtectedConnectorApiHandler):
             )
 
         incoming_id = input.get("client_message_id") or input.get("message_id")
-        if incoming_id:
-            try:
-                if any(str(getattr(item, "id", "")) == str(incoming_id) for item in context.log.logs):
+        try:
+            with reserve_message(context, incoming_id, message, (name for name, _ in uploads)) as admission:
+                if admission is None:
                     return {
                         "context_id": context_id,
                         "status": "completed",
                         "response": "Duplicate message ignored.",
                     }
-            except Exception:
-                pass
 
-        attachment_names = [os.path.basename(path) for path in attachment_paths]
-        message_id = str(incoming_id) if incoming_id else str(uuid.uuid4())
-        from helpers import task_runtime
-        task_runtime.resume_wakes(context)
+                attachment_paths = []
+                if uploads:
+                    upload_folder = files.get_abs_path("usr/uploads")
+                    os.makedirs(upload_folder, exist_ok=True)
+                    for filename, encoded in uploads:
+                        try:
+                            with open(os.path.join(upload_folder, filename), "wb") as handle:
+                                handle.write(base64.b64decode(encoded))
+                            attachment_paths.append(os.path.join("/a0/usr/uploads", filename))
+                        except Exception as exc:
+                            PrintStyle.error(f"[a0-connector] attachment error: {exc}")
 
-        context.log.log(
-            type="user",
-            heading="",
-            content=message,
-            kvps={"attachments": attachment_names},
-            id=message_id,
-        )
-
-        try:
-            task = context.communicate(
-                UserMessage(message=message, attachments=attachment_paths, id=message_id)
-            )
+                from helpers import task_runtime
+                task_runtime.resume_wakes(context)
+                message_id = str(incoming_id) if incoming_id else str(uuid.uuid4())
+                row = context.log.log(
+                    type="user",
+                    heading="",
+                    content=message,
+                    kvps={"attachments": [os.path.basename(path) for path in attachment_paths]},
+                    id=message_id,
+                )
+                task = admission.dispatch(
+                    UserMessage(message=message, attachments=attachment_paths, id=message_id),
+                    row,
+                    context.communicate_human,
+                )
             result = await task.result()
             return {
                 "context_id": context_id,

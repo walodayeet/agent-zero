@@ -9,7 +9,7 @@ from fastmcp import FastMCP
 import contextvars
 
 from agent import AgentContext, AgentContextType, UserMessage
-from helpers.persist_chat import remove_chat
+from helpers.persist_chat import delete_chat
 from initialize import initialize_agent
 from helpers.print_style import PrintStyle
 from helpers import settings, projects
@@ -174,9 +174,7 @@ async def send_message(
     try:
         response = await _run_chat(context, message, attachments)
         if not persistent_chat:
-            context.reset()
-            AgentContext.remove(context.id)
-            remove_chat(context.id)
+            delete_chat(context.id, context, reset=True)
         return ToolResponse(
             response=response, chat_id=context.id if persistent_chat else ""
         )
@@ -237,9 +235,8 @@ async def finish_chat(
     if not context:
         return ToolError(error="Chat not found", chat_id=chat_id)
     else:
-        context.reset()
-        AgentContext.remove(context.id)
-        remove_chat(context.id)
+        if not delete_chat(context.id, context, reset=True):
+            return ToolError(error="Chat changed during deletion", chat_id=chat_id)
         return ToolResponse(response="Chat finished", chat_id=chat_id)
 
 

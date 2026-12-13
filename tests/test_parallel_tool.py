@@ -342,11 +342,26 @@ async def test_parallel_remove_context_deletes_persisted_worker_chat(monkeypatch
 
     from helpers import persist_chat
 
-    monkeypatch.setattr(persist_chat, "remove_chat", removed.append)
+    monkeypatch.setattr(persist_chat, "delete_chat", lambda context_id, *, expected_context: removed.append((context_id, expected_context)))
 
     await parallel_tools._remove_context("missing-worker")
 
-    assert removed == ["missing-worker"]
+    assert removed == [("missing-worker", None)]
+
+
+@pytest.mark.asyncio
+async def test_parallel_remove_context_passes_registered_identity(monkeypatch) -> None:
+    from agent import AgentContext
+    from helpers import persist_chat
+
+    context = SimpleNamespace(id="worker", reset=lambda: None)
+    removed = []
+    monkeypatch.setattr(AgentContext, "current", lambda: None)
+    monkeypatch.setattr(AgentContext, "use", lambda context_id: context)
+    monkeypatch.setattr(AgentContext, "get", lambda context_id: context)
+    monkeypatch.setattr(persist_chat, "delete_chat", lambda context_id, *, expected_context: removed.append((context_id, expected_context)))
+    await parallel_tools._remove_context("worker")
+    assert removed == [("worker", context)]
 
 
 @pytest.mark.asyncio
@@ -371,7 +386,7 @@ async def test_direct_parallel_worker_inherits_chat_model_override(monkeypatch) 
         observed["last_user_message"] = agent.last_user_message
         return "done"
 
-    async def remove_context(context_id):
+    async def remove_context(context_id, *, job=None):
         AgentContext.remove(context_id)
 
     monkeypatch.setattr(parallel_tools, "execute_tool_call", fake_execute_tool_call)
@@ -1081,6 +1096,64 @@ async def test_parallel_tool_keeps_wrapper_out_of_visible_log() -> None:
 
 
 @pytest.mark.asyncio
+async def test_batch_with_one_disallowed_child_runs_the_rest_and_shows_the_skip(
+    monkeypatch,
+) -> None:
+    """The refused-batch case this replaced: valid siblings must still run.
+
+    A batch of `task` + `code_execution_tool` used to raise before any child
+    started, so the shell command silently never ran and nothing rendered. Now
+    the shell job starts and the skipped child gets its own visible row.
+    """
+    from tools.parallel import ParallelTool
+
+    agent = _FakeAgent()
+    tool = ParallelTool(
+        agent,
+        "parallel",
+        None,
+        {
+            "tool_calls": [
+                {"tool_name": "task", "tool_args": {"action": "list"}},
+                {
+                    "tool_name": "code_execution_tool",
+                    "tool_args": {"runtime": "terminal", "session": 0, "code": "echo hi"},
+                },
+            ],
+            # Start-only: with a stubbed DeferredTask the job never runs, so a
+            # waiting call would sit until its timeout. Acceptance is what this
+            # test asserts, not job completion.
+            "wait": False,
+        },
+        "",
+        None,
+    )  # type: ignore[arg-type]
+
+    # Do not spawn a real terminal job: this test is about ACCEPTANCE, and a real
+    # `echo hi` job waited the full 300 s timeout before returning. The job runs
+    # through a DeferredTask thread, so stub BOTH that and the tool call.
+    monkeypatch.setattr(parallel_tools, "DeferredTask", _FakeDeferredTask)
+
+    async def fake_execute(_agent, name, args, **_kwargs):
+        return f"ran {name}"
+
+    monkeypatch.setattr(parallel_tools, "execute_tool_call", fake_execute)
+
+    await tool.before_execution()
+    result = await tool.execute()
+
+    assert "Skipped" in result.message
+    assert "tool_calls[0] task" in result.message
+    visible = [
+        item for item in agent.context.log.items
+        if str(item.heading).startswith("parallel: skipped")
+    ]
+    assert len(visible) == 1
+    assert "task" in visible[0].heading
+    assert "cannot be used inside `parallel`" in visible[0].content
+
+
+@pytest.mark.asyncio
 async def test_parallel_collect_promotes_history_after_wrapper_result() -> None:
     from tools.parallel import ParallelTool
 
@@ -1194,7 +1267,10 @@ def test_chats_sidebar_projects_parallel_children_as_indented_accordion() -> Non
     assert "expandAncestors" not in store
     assert "...this.expandedParents," in store
     assert "toggleChildren(parentId)" in store
-    assert "topLevelContexts()" in html
+    # The list iterates the materialized row array and refreshes it from an effect;
+    # calling `topLevelContexts()` per row was the O(rows^2) sidebar jank.
+    assert "$store.chats.topContexts" in html
+    assert "$store.chats.refreshChatRows()" in html
     assert "childContexts(context.id)" in html
     assert "chat-child-container" in html
     assert "keyboard_arrow_right" in html
@@ -1230,3 +1306,307 @@ async def test_parallel_rejects_context_owned_tools_before_starting_any_job():
     assert not agent.context.get_data(parallel_tools.PARALLEL_JOBS_KEY)
     with pytest.raises(ValueError, match="goal.*sequentially"):
         await parallel_tools.execute_tool_call(agent, "goal", {"action": "get"})
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_malformed_child_preserves_sibling_and_skip_identity(bad_first) -> None:
+    valid = {"tool_name": "wait", "tool_args": {}}
+    invalid = {"id": "bad", "tool_args": {}}
+    raw = [invalid, valid] if bad_first else [valid, invalid]
+    skipped = []
+    calls = parallel_tools.normalize_parallel_tool_calls(raw, skip_disallowed=skipped)
+    assert [call.tool_name for call in calls] == ["wait"]
+    assert skipped[0][0:2] == (0 if bad_first else 1, "?")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_transitive_skips_with_mixed_refs(reverse) -> None:
+    bad = {"tool_name": "task", "tool_args": {}, "id": "bad"}
+    middle = {"tool_name": "wait", "tool_args": {}, "id": "middle", "depends_on": ["bad"]}
+    last = {"tool_name": "wait", "tool_args": {}, "depends_on": [1 if not reverse else 2]}
+    independent = {"tool_name": "wait", "tool_args": {}}
+    raw = [bad, middle, last, independent] if not reverse else [last, independent, middle, bad]
+    skipped = []
+    calls = parallel_tools.normalize_parallel_tool_calls(raw, skip_disallowed=skipped)
+    assert [call.index for call in calls] == [3 if not reverse else 1]
+    assert {entry[0] for entry in skipped} == ({0, 1, 2} if not reverse else {0, 2, 3})
+
+
+@pytest.mark.asyncio
+async def test_partial_schedule_keeps_original_indices(monkeypatch) -> None:
+    monkeypatch.setattr(parallel_tools, "DeferredTask", _FakeDeferredTask)
+    agent = _FakeAgent()
+    skipped = []
+    calls = parallel_tools.normalize_parallel_tool_calls([
+        {"tool_name": "task", "tool_args": {}},
+        {"tool_name": "wait", "tool_args": {}, "depends_on": [3]},
+        {"tool_name": "wait", "tool_args": {}},
+        {"tool_name": "wait", "tool_args": {}},
+    ], skip_disallowed=skipped)
+    jobs = await parallel_tools.start_parallel_jobs(agent, calls)
+    by_index = {job.index: job for job in jobs}
+    assert by_index[1].depends_on == (by_index[3].id,)
+
+
+def test_disallowed_child_is_skipped_not_fatal_for_its_siblings() -> None:
+    """One unrunnable child must not discard the valid work beside it.
+
+    Row 63 of a real chat sent `task await` + `code_execution_tool`; the whole
+    batch was refused, the shell command never ran, and the model had to redo it
+    sequentially. Partial acceptance keeps the sibling and reports the skip.
+    """
+    skipped: list[tuple[int, str, str]] = []
+    calls = parallel_tools.normalize_parallel_tool_calls(
+        [
+            {"tool_name": "task", "tool_args": {"action": "list"}},
+            {
+                "tool_name": "code_execution_tool",
+                "tool_args": {"runtime": "terminal", "session": 0, "code": "echo hi"},
+            },
+        ],
+        skip_disallowed=skipped,
+    )
+
+    assert [c.tool_name for c in calls] == ["code_execution_tool"]
+    assert len(skipped) == 1
+    index, name, reason = skipped[0]
+    assert index == 0 and name == "task"
+    assert "cannot be used inside `parallel`" in reason
+
+
+def test_strict_default_still_raises_without_opt_in() -> None:
+    """`tools/task.py` relies on the raising contract; it must not change."""
+    with pytest.raises(ValueError, match="cannot be used inside `parallel`"):
+        parallel_tools.normalize_parallel_tool_calls(
+            [{"tool_name": "task", "tool_args": {"action": "list"}}]
+        )
+
+
+def test_child_depending_on_a_skipped_call_is_also_skipped() -> None:
+    """A dependency on a dropped child can never resolve, so it must not run."""
+    skipped: list[tuple[int, str, str]] = []
+    calls = parallel_tools.normalize_parallel_tool_calls(
+        [
+            {"tool_name": "task", "tool_args": {"action": "list"}},
+            {
+                "tool_name": "code_execution_tool",
+                "tool_args": {
+                    "runtime": "terminal",
+                    "session": 0,
+                    "code": "echo hi",
+                    "depends_on": [0],
+                },
+            },
+        ],
+        skip_disallowed=skipped,
+    )
+
+    assert calls == []
+    reasons = [(i, n, r) for i, n, r in skipped]
+    assert any("depends on skipped tool_calls[0]" in r for _, _, r in reasons)
+
+
+def test_skipped_child_keeps_original_depends_on_index_space() -> None:
+    """Filtering children must not shrink the integer ref space.
+
+    `depends_on: [1]` addresses ORIGINAL position 1. When index 0 is skipped and
+    the survivor sits at original index 3, the resolver must still accept refs up
+    to the original total -- not up to the survivor count.
+    """
+    skipped: list[tuple[int, str, str]] = []
+    src = [{"tool_name": "task", "tool_args": {"action": "list"}}]
+    for i in range(3):
+        src.append(
+            {
+                "tool_name": "code_execution_tool",
+                "tool_args": {"runtime": "terminal", "session": 0, "code": f"echo {i}"},
+            }
+        )
+    # Original index 3 must be REFERENCEABLE even though only 3 children survive:
+    # a ref to the last original position is in range only if the pre-filter
+    # total is preserved.
+    src[2]["tool_args"]["depends_on"] = [3]
+
+    calls = parallel_tools.normalize_parallel_tool_calls(src, skip_disallowed=skipped)
+
+    assert [c.index for c in calls] == [1, 2, 3]
+    assert calls[1].depends_on == (3,)
+    assert [i for i, _, _ in skipped] == [0]
+
+
+def test_id_dependency_on_a_skipped_child_is_detected() -> None:
+    """The dropped-dependency guard must cover string ids, not just integers.
+
+    `depends_on: ["gone"]` where `gone` is the skipped call would otherwise reach
+    the resolver as an "unknown id" error, which blames the model for a reference
+    that was valid in what it sent.
+    """
+    skipped: list[tuple[int, str, str]] = []
+    calls = parallel_tools.normalize_parallel_tool_calls(
+        [
+            {"tool_name": "task", "tool_args": {"action": "list"}, "id": "gone"},
+            {
+                "tool_name": "code_execution_tool",
+                "tool_args": {
+                    "runtime": "terminal",
+                    "session": 0,
+                    "code": "echo b",
+                    "depends_on": ["gone"],
+                },
+                "id": "keep",
+            },
+        ],
+        skip_disallowed=skipped,
+    )
+
+    assert calls == []
+    reasons = {name: reason for _, name, reason in skipped}
+    assert "depends on skipped tool_calls[0]" in reasons["code_execution_tool"]
+    assert "'gone'" in reasons["code_execution_tool"]
+
+
+def test_id_dependency_on_a_kept_child_still_resolves() -> None:
+    """Skipping a sibling must not break ids that DO survive."""
+    skipped: list[tuple[int, str, str]] = []
+    calls = parallel_tools.normalize_parallel_tool_calls(
+        [
+            {"tool_name": "task", "tool_args": {"action": "list"}, "id": "gone"},
+            {
+                "tool_name": "code_execution_tool",
+                "tool_args": {"runtime": "terminal", "session": 0, "code": "echo a"},
+                "id": "a",
+            },
+            {
+                "tool_name": "code_execution_tool",
+                "tool_args": {
+                    "runtime": "terminal",
+                    "session": 0,
+                    "code": "echo b",
+                    "depends_on": ["a"],
+                },
+                "id": "b",
+            },
+        ],
+        skip_disallowed=skipped,
+    )
+
+    assert [c.index for c in calls] == [1, 2]
+    assert calls[1].depends_on == (1,)
+
+
+def test_background_job_is_not_registered_as_a_turn_child(monkeypatch):
+    """`wait:false` jobs must survive their spawning turn.
+
+    `DeferredTask._on_task_done` calls `kill_children()` on ANY parent completion,
+    so registering every job kind killed background work the moment the turn that
+    spawned it ended. Only subordinates -- whose lifetime IS bounded by the turn --
+    may register.
+    """
+    from helpers import parallel_tools
+    import inspect
+
+    source = inspect.getsource(parallel_tools.start_parallel_jobs)
+    assert '_parallel_worker_kind(agent) == "subordinate"' in source, (
+        "only subordinate jobs may register as turn children"
+    )
+    assert source.count("add_child_task(task)") == 1
+
+
+def test_stop_cancels_running_jobs_and_preserves_finished_ones(monkeypatch):
+    """Behavioural: Stop cancels live work but keeps already-finished results.
+
+    A source-text assertion cannot catch either regression. `clear=True` on the
+    Stop path wiped finished jobs, so a later `task action:"await"` failed with
+    "not found" after the user pressed Stop.
+    """
+    from unittest.mock import MagicMock
+
+    from api.stop import stop_context
+    from helpers import parallel_tools
+    from helpers.task_runtime import ParallelJob
+
+    context = MagicMock()
+    context.id = "ctx-stop"
+    context.is_running.return_value = True
+    context.log = MagicMock()
+    cancelled = []
+
+    def make(job_id, kind="tool"):
+        return ParallelJob(
+            id=job_id,
+            parent_context_id="ctx-stop",
+            index=0,
+            tool_name="code_execution_tool",
+            tool_args={},
+            kind=kind,
+        )
+
+    running = make("t-run")
+    running.state = "running"
+    running.sync_canceller = lambda job: cancelled.append(job.id)
+
+    finished = make("t-done")
+    finished.state = "success"
+    finished.result = "the answer"
+
+    store = {"t-run": running, "t-done": finished}
+    context.get_data.side_effect = lambda key, default=None: (
+        store if key == parallel_tools.PARALLEL_JOBS_KEY else default
+    )
+
+    monkeypatch.setattr("helpers.task_runtime.clear_pending_wakes", lambda *a, **k: None)
+    monkeypatch.setattr("helpers.task_runtime.suppress_wakes", lambda *a, **k: None)
+
+    stop_context(context)
+
+    assert cancelled == ["t-run"], "Stop must cancel live work"
+    assert "t-done" in store, "a finished result must survive Stop for a later await"
+    assert store["t-done"].result == "the answer"
+    assert running.state == "cancelled"
+
+
+
+
+def test_native_batch_gate_opens_for_shell_and_read_only_tools():
+    """The native multi-call gate must actually open.
+
+    `A0_SEQUENTIAL_TOOLS` used to default to `response,scheduler,code_execution_tool`,
+    which rejected the whole batch before `concurrency_safe` was consulted — 75 % of
+    real native batches never reached the concurrent path. `code_execution_tool` is
+    now safe because its execute wrapper holds a per-session lock.
+    """
+    import os
+    from helpers import tool_runtime
+
+    seq = {
+        s.strip()
+        for s in os.environ.get("A0_SEQUENTIAL_TOOLS", "response,scheduler").split(",")
+        if s.strip()
+    }
+    assert "code_execution_tool" not in seq, (
+        "a shell call must not be able to block the whole native batch"
+    )
+
+    from initialize import initialize_agent
+    from agent import AgentContext, AgentContextType
+
+    cfg = initialize_agent()
+    ctx = AgentContext(config=cfg, type=AgentContextType.USER)
+    agent = ctx.agent0
+
+    cases = [
+        ("code_execution_tool", {"runtime": "terminal", "session": 0, "code": "echo A"}),
+        ("code_execution_tool", {"runtime": "terminal", "session": 1, "code": "echo B"}),
+        ("text_editor", {"action": "read", "path": "/tmp/x"}),
+        ("search_engine", {"query": "x"}),
+    ]
+    for name, args in cases:
+        tool = agent._resolve_tool_for_call(name, args, "")
+        assert tool is not None, f"{name} must resolve"
+        assert tool_runtime.can_run_concurrently(tool, **args) is True, (
+            f"{name} must be declared concurrency-safe"
+        )
+
+    # A mutating editor action must still serialise the batch.
+    tool = agent._resolve_tool_for_call("text_editor", {"action": "write"}, "")
+    assert tool_runtime.can_run_concurrently(tool, action="write") is False

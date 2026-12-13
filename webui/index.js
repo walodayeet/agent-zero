@@ -358,6 +358,9 @@ let lastLogVersion = 0;
 let lastLogStart = 0;
 let lastLogGuid = "";
 let lastSpokenNo = 0;
+let messageSyncEpoch = 0;
+let logStartInitialized = false;
+let olderLogRecovery = null;
 
 /**
  * Forget the log cursor without touching what is on screen.
@@ -368,6 +371,8 @@ let lastSpokenNo = 0;
  * Recovery paths use this; only a real log/chat reset clears the window.
  */
 export function resetLogCursor() {
+  messageSyncEpoch++;
+  logStartInitialized = false;
   lastLogVersion = -1;
   lastLogStart = 0;
   lastLogGuid = "";
@@ -376,6 +381,8 @@ export function resetLogCursor() {
 /** Drop the client's render cursor AND the painted window (chat switch, log reset).
  */
 export function resetMessageSyncState() {
+  messageSyncEpoch++;
+  logStartInitialized = false;
   try {
     msgs.resetMessageRenderState();
   } catch (_error) {}
@@ -441,14 +448,17 @@ export async function applySnapshot(snapshot, options = {}) {
     skip: false,
   };
   const applyingContext = context;
+  const applyingEpoch = messageSyncEpoch;
   await callJsExtensions("apply_snapshot_before", snapCtx);
-  if (snapCtx.skip || context !== applyingContext) return { updated: false, skipped: true };
+  if (snapCtx.skip || context !== applyingContext || messageSyncEpoch !== applyingEpoch) return { updated: false, skipped: true };
 
   // If the chat has been reset, reset cursors and request a resync from the caller.
   // Note: on first snapshot after a context switch, lastLogGuid is intentionally empty,
   // so the mismatch is expected and should not trigger a second state_request/poll.
   if (lastLogGuid != snapshot.log_guid) {
     if (lastLogGuid) {
+      messageSyncEpoch++;
+      logStartInitialized = false;
       modelGateStore.resetContext(snapshot.context);
       msgs.resetMessageRenderState();
       lastLogVersion = 0;
@@ -477,6 +487,13 @@ export async function applySnapshot(snapshot, options = {}) {
     typeof snapshot.turn_active === "boolean"
       ? snapshot.turn_active
       : Boolean(snapshot.log_progress_active);
+  // Rendering consults this flag, so publish the incoming state before any
+  // rows are drawn rather than using the preceding snapshot's state.
+  const historyEl = document.getElementById("chat-history");
+  if (historyEl) {
+    if (snapshotTurnActive) historyEl.dataset.turnActive = "1";
+    else delete historyEl.dataset.turnActive;
+  }
   if (!snapshotTurnActive && Array.isArray(snapshot.logs)) {
     for (const row of snapshot.logs) {
       if (row?.type !== "response") continue;
@@ -500,14 +517,17 @@ export async function applySnapshot(snapshot, options = {}) {
     // above) or through `resetMessageSyncState()` on a forced resync.
     const _merged = modelGateStore.mergeSyntheticMessages(snapshot.logs, context);
     await setMessages(_merged);
-    if (context !== applyingContext) return { updated: false, skipped: true };
+    if (context !== applyingContext || messageSyncEpoch !== applyingEpoch) return { updated: false, skipped: true };
     afterMessagesUpdate(snapshot.logs);
   }
 
   lastLogVersion = snapshot.log_version;
-  lastLogStart = Number.isFinite(Number(snapshot.log_start))
-    ? Number(snapshot.log_start)
-    : 0;
+  if (!logStartInitialized && snapshot.logs?.length) {
+    lastLogStart = Number.isFinite(Number(snapshot.log_start))
+      ? Number(snapshot.log_start)
+      : 0;
+    logStartInitialized = true;
+  }
   msgs.setOlderLogAvailability(lastLogStart > 0);
   lastLogGuid = snapshot.log_guid;
 
@@ -578,11 +598,13 @@ export async function applySnapshot(snapshot, options = {}) {
   return { updated };
 }
 
-export async function poll() {
+export async function poll({ forceFull = false } = {}) {
   try {
     const timezone = getUserTimezone();
 
-    const log_from = lastLogVersion;
+    const log_from = forceFull ? 0 : lastLogVersion;
+    const requestContext = context;
+    const requestEpoch = messageSyncEpoch;
     const response = await sendJsonData("/poll", {
       log_from: log_from,
       notifications_from: notificationStore.lastNotificationVersion || 0,
@@ -590,6 +612,9 @@ export async function poll() {
       timezone: timezone,
     });
 
+    if (context !== requestContext || messageSyncEpoch !== requestEpoch) {
+      return { ok: true, updated: false };
+    }
     const result = await applySnapshot(response, {
       touchConnectionStatus: true,
       onLogGuidReset: poll,
@@ -608,6 +633,9 @@ globalThis.poll = poll;
 export async function loadOlderLogs(limit = 40) {
   if (!context || lastLogStart <= 0) return false;
   const pageSize = Math.max(1, Number(limit) || 40);
+  const requestContext = context;
+  const requestGuid = lastLogGuid;
+  const requestEpoch = messageSyncEpoch;
   const from = Math.max(0, lastLogStart - pageSize);
   try {
     const response = await sendJsonData("/poll", {
@@ -618,6 +646,24 @@ export async function loadOlderLogs(limit = 40) {
       log_limit: lastLogStart - from,
       log_page_from: from,
     });
+    if (context !== requestContext || lastLogGuid !== requestGuid || messageSyncEpoch !== requestEpoch) return false;
+    if (requestGuid && response?.log_guid && response.log_guid !== requestGuid) {
+      if (!olderLogRecovery || olderLogRecovery.context !== requestContext || olderLogRecovery.epoch !== requestEpoch) {
+        const recovery = { context: requestContext, epoch: requestEpoch };
+        olderLogRecovery = recovery;
+        // The loader runs inside the render queue; polling must start after it returns.
+        setTimeout(async () => {
+          try {
+            if (context === requestContext && messageSyncEpoch === requestEpoch && lastLogGuid === requestGuid) {
+              await poll({ forceFull: true });
+            }
+          } finally {
+            if (olderLogRecovery === recovery) olderLogRecovery = null;
+          }
+        }, 0);
+      }
+      return false;
+    }
     if (!Array.isArray(response?.logs) || !response.logs.length) {
       // Nothing older on the server: leave the window head alone.
       lastLogStart = 0;
@@ -785,6 +831,8 @@ globalThis.newContext = newContext;
 
 export const setContext = function (id) {
   if (id == context) return;
+  messageSyncEpoch++;
+  logStartInitialized = false;
   inputStore.setDraftContext(id);
   context = id;
   if (id) beginChatLoading(id);

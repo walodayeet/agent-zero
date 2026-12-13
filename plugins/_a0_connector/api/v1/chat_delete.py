@@ -28,13 +28,23 @@ class ChatDelete(connector_base.ProtectedConnectorApiHandler):
                 mimetype="application/json",
             )
 
+        from helpers import persist_chat
         try:
-            await abort_transfers_for_context(
-                context_id,
-                reason="chat deleted during transfer",
-            )
-            handler = RemoveChat(self.app, self.thread_lock)
-            await handler.process({"context": context_id}, request)
+            lifecycle = persist_chat.begin_lifecycle(context_id, context)
+        except persist_chat.LifecycleConflict:
+            return Response("Context changed during deletion", status=409)
+        try:
+            try:
+                await abort_transfers_for_context(
+                    context_id,
+                    reason="chat deleted during transfer",
+                )
+                handler = RemoveChat(self.app, self.thread_lock)
+                result = await handler.delete_context(context_id, context, lifecycle=lifecycle)
+                if isinstance(result, Response):
+                    return result
+            finally:
+                persist_chat.end_lifecycle(lifecycle)
         except Exception as exc:
             return Response(
                 response=f'{{"error": "{str(exc)}"}}',

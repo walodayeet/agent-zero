@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import os
 import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -144,32 +145,62 @@ def finish_task(
 ) -> ParallelJob:
     """Finish a task, offloading oversized results before anyone reads them."""
 
+    was_terminal = job.state in TERMINAL_STATES
     _finish_job(job, state, result=result, error=error)  # type: ignore[arg-type]
     ensure_offload(job)
-
-    # When the agent loop is idle waiting for user input, wake it so it
-    # sees the finished task in its prompt extras and continues on its own.
-    parent = getattr(job, "parent_agent", None)
-    ctx = getattr(parent, "context", None) if parent else None
-    # A registered subagent is announced by its own batch digest (one wake for the
-    # whole fan-out); waking per job here would inject N notices and defeat it.
-    tracked_subagent = _tracked_subagent(job)
-    if state not in {"cancelled"} and ctx is not None and not tracked_subagent:
-        if _context_idle(ctx):
-            if not _wake_for_tasks(ctx, [job.id]):
-                # Capped or suppressed: keep it queued and retry after the window.
-                _queue_pending_wake(ctx, job.id)
-                _schedule_wake_retry(ctx)
-        else:
-            # The turn is still running: a wake now would be lost with the turn.
-            # Queue the id and let the turn-end hook flush it once idle.
-            _queue_pending_wake(ctx, job.id)
-
+    if not was_terminal:
+        notify_job_completion(job)
     return job
 
 
+def notify_job_completion(job: ParallelJob) -> None:
+    with job.wake_lock:
+        if job.wake_notified or job.delivered or job.state not in TERMINAL_STATES:
+            return
+        job.wake_notified = True
+        job.announced = True
+        parent = getattr(job, "parent_agent", None)
+        ctx = getattr(parent, "context", None) if parent else None
+        if job.state != "cancelled" and ctx is not None and not _tracked_subagent(job):
+            with _wake_lock(ctx):
+                if not _context_idle(ctx) or not _wake_for_tasks(ctx, [job.id]):
+                    _queue_pending_wake(ctx, job.id)
+                    if _context_idle(ctx):
+                        _schedule_wake_retry(ctx)
+
+
+def mark_job_delivered(context: Any, job: ParallelJob) -> None:
+    with job.wake_lock:
+        job.delivered = True
+        drop_pending_wake(context, job.id)
+
 
 PENDING_WAKES_KEY = "_pending_task_wakes"
+ACTIVE_WAKES_KEY = "_active_completion_wakes"
+_WAKE_LOCK_INIT = threading.Lock()
+
+
+def _wake_lock(context: Any) -> Any:
+    with _WAKE_LOCK_INIT:
+        lock = getattr(context, "_completion_wake_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            setattr(context, "_completion_wake_lock", lock)
+        return lock
+
+
+def parallel_work_counts(context: Any) -> dict[str, int]:
+    """Best-effort snapshot; does not initialize or mutate context state."""
+    jobs = context.get_data("_parallel_jobs")
+    pending = context.get_data(PENDING_WAKES_KEY)
+    active = context.get_data(ACTIVE_WAKES_KEY)
+    return {
+        "active_background_jobs": sum(
+            job.state not in TERMINAL_STATES for job in jobs.copy().values()
+        ) if isinstance(jobs, dict) else 0,
+        "pending_completion_wakes": len(pending) if isinstance(pending, list) else 0,
+        "active_completion_wakes": len(active) if isinstance(active, set) else 0,
+    }
 
 
 def _tracked_subagent(job: ParallelJob) -> bool:
@@ -190,19 +221,20 @@ def _context_idle(context: Any) -> bool:
 
 
 def _queue_pending_wake(context: Any, task_id: str) -> None:
-    if wakes_suppressed(context):
-        return
-    try:
-        getter = getattr(context, "get_data", None)
-        setter = getattr(context, "set_data", None)
-        if not callable(getter) or not callable(setter):
+    with _wake_lock(context):
+        if wakes_suppressed(context):
             return
-        pending = list(getter(PENDING_WAKES_KEY) or [])
-        if task_id not in pending:
-            pending.append(task_id)
-        setter(PENDING_WAKES_KEY, pending)
-    except Exception:
-        pass
+        try:
+            getter = getattr(context, "get_data", None)
+            setter = getattr(context, "set_data", None)
+            if not callable(getter) or not callable(setter):
+                return
+            pending = list(getter(PENDING_WAKES_KEY) or [])
+            if task_id not in pending:
+                pending.append(task_id)
+            setter(PENDING_WAKES_KEY, pending)
+        except Exception:
+            pass
 
 
 SUPPRESS_WAKES_KEY = "_task_wakes_suppressed"
@@ -210,21 +242,23 @@ SUPPRESS_WAKES_KEY = "_task_wakes_suppressed"
 
 def suppress_wakes(context: Any) -> None:
     """User hit Stop: background completions must not start an unprompted turn."""
-    try:
-        setter = getattr(context, "set_data", None)
-        if callable(setter):
-            setter(SUPPRESS_WAKES_KEY, True)
-    except Exception:
-        pass
+    with _wake_lock(context):
+        try:
+            setter = getattr(context, "set_data", None)
+            if callable(setter):
+                setter(SUPPRESS_WAKES_KEY, True)
+        except Exception:
+            pass
 
 
 def resume_wakes(context: Any) -> None:
-    try:
-        setter = getattr(context, "set_data", None)
-        if callable(setter):
-            setter(SUPPRESS_WAKES_KEY, False)
-    except Exception:
-        pass
+    with _wake_lock(context):
+        try:
+            setter = getattr(context, "set_data", None)
+            if callable(setter):
+                setter(SUPPRESS_WAKES_KEY, False)
+        except Exception:
+            pass
 
 
 def wakes_suppressed(context: Any) -> bool:
@@ -237,40 +271,43 @@ def wakes_suppressed(context: Any) -> bool:
 
 def drop_pending_wake(context: Any, task_id: str) -> None:
     """A task delivered in-turn must not wake the agent again when it finishes."""
-    try:
-        getter = getattr(context, "get_data", None)
-        setter = getattr(context, "set_data", None)
-        if not callable(getter) or not callable(setter):
-            return
-        pending = list(getter(PENDING_WAKES_KEY) or [])
-        if task_id in pending:
-            pending = [item for item in pending if item != task_id]
-            setter(PENDING_WAKES_KEY, pending)
-    except Exception:
-        pass
+    with _wake_lock(context):
+        try:
+            getter = getattr(context, "get_data", None)
+            setter = getattr(context, "set_data", None)
+            if not callable(getter) or not callable(setter):
+                return
+            pending = list(getter(PENDING_WAKES_KEY) or [])
+            if task_id in pending:
+                pending = [item for item in pending if item != task_id]
+                setter(PENDING_WAKES_KEY, pending)
+        except Exception:
+            pass
 
 
 def clear_pending_wakes(context: Any) -> None:
-    try:
-        setter = getattr(context, "set_data", None)
-        if callable(setter):
-            setter(PENDING_WAKES_KEY, [])
-    except Exception:
-        pass
+    with _wake_lock(context):
+        try:
+            setter = getattr(context, "set_data", None)
+            if callable(setter):
+                setter(PENDING_WAKES_KEY, [])
+        except Exception:
+            pass
 
 
 def pop_pending_wakes(context: Any) -> list[str]:
-    try:
-        getter = getattr(context, "get_data", None)
-        setter = getattr(context, "set_data", None)
-        if not callable(getter) or not callable(setter):
+    with _wake_lock(context):
+        try:
+            getter = getattr(context, "get_data", None)
+            setter = getattr(context, "set_data", None)
+            if not callable(getter) or not callable(setter):
+                return []
+            pending = list(getter(PENDING_WAKES_KEY) or [])
+            if pending:
+                setter(PENDING_WAKES_KEY, [])
+            return pending
+        except Exception:
             return []
-        pending = list(getter(PENDING_WAKES_KEY) or [])
-        if pending:
-            setter(PENDING_WAKES_KEY, [])
-        return pending
-    except Exception:
-        return []
 
 
 WAKE_CHAIN_KEY = "_task_wake_chain"
@@ -329,7 +366,12 @@ def _schedule_wake_retry(context: Any) -> None:
 
 def _wake_for_tasks(context: Any, task_ids: list[str]) -> bool:
     ids = [task_id for task_id in dict.fromkeys(task_ids) if task_id]
-    if not ids or wakes_suppressed(context) or not _wake_chain_allows(context):
+    if not ids or wakes_suppressed(context):
+        return False
+    getter = getattr(context, "get_data", None)
+    setter = getattr(context, "set_data", None)
+    previous_chain = getter(WAKE_CHAIN_KEY) if callable(getter) else None
+    if not _wake_chain_allows(context):
         return False
     try:
         from agent import UserMessage
@@ -339,30 +381,57 @@ def _wake_for_tasks(context: Any, task_ids: list[str]) -> bool:
             f"Background task(s) {listed} finished. Collect or inspect the results "
             "with the `task` tool and continue the user's request."
         )
-        context.communicate(UserMessage("", system_message=[wake_text]))
+        getter = getattr(context, "get_data", None)
+        setter = getattr(context, "set_data", None)
+        active = getter(ACTIVE_WAKES_KEY) if callable(getter) else None
+        if not isinstance(active, set):
+            active = set()
+            if callable(setter):
+                setter(ACTIVE_WAKES_KEY, active)
+        token = object()
+        active.add(token)
+        try:
+            task = context.communicate(
+                UserMessage("", system_message=[wake_text]), only_if_idle=True
+            )
+            if task is None:
+                active.discard(token)
+                if callable(setter):
+                    setter(WAKE_CHAIN_KEY, previous_chain)
+                return False
+            callback = getattr(task, "add_done_callback", None)
+            if callable(callback):
+                callback(lambda _future: active.discard(token))
+            else:
+                active.discard(token)
+        except BaseException:
+            active.discard(token)
+            raise
         return True
     except Exception:
+        if callable(setter):
+            setter(WAKE_CHAIN_KEY, previous_chain)
         return False
 
 
 async def flush_pending_wakes(context: Any) -> bool:
     """Wake an idle context for tasks that finished during a running turn."""
-    if not _context_idle(context):
+    with _wake_lock(context):
+        if not _context_idle(context):
+            return False
+        if wakes_suppressed(context):
+            clear_pending_wakes(context)
+            return False
+        pending = pop_pending_wakes(context)
+        if not pending:
+            return False
+        if _wake_for_tasks(context, pending):
+            return True
+        for task_id in pending:
+            _queue_pending_wake(context, task_id)
+        if _context_idle(context):
+            _schedule_wake_retry(context)
         return False
-    if wakes_suppressed(context):
-        clear_pending_wakes(context)
-        return False
-    pending = pop_pending_wakes(context)
-    if not pending:
-        return False
-    if _wake_for_tasks(context, pending):
-        return True
-    # Wake chain is capped right now: keep the ids queued, or the completion is
-    # dropped forever (nothing else would announce it).
-    for task_id in pending:
-        _queue_pending_wake(context, task_id)
-    _schedule_wake_retry(context)
-    return False
 
 
 def result_file_path(task_id: str) -> str:
@@ -523,7 +592,7 @@ async def await_tasks(
         elif job.state in TERMINAL_STATES:
             # Its result is in this response; a later detached refresh must not
             # tell the model to collect work it already has.
-            job.delivered = True
+            mark_job_delivered(agent.context, job)
         snapshots.append(snapshot)
 
     if collect:
@@ -568,6 +637,7 @@ async def cancel_tasks(agent: "Agent", ids: Any) -> list[dict[str, Any]]:
             await _cancel(job)
         snapshot = task_snapshot(job, include_result=True)
         snapshots.append(snapshot)
+        mark_job_delivered(agent.context, job)
         await cleanup_parallel_job(agent, job)
         store.pop(task_id, None)
     return snapshots
@@ -634,10 +704,7 @@ async def _drop_finished(
         job = store.get(task_id)
         if not job or job.state not in TERMINAL_STATES:
             continue
-        job.delivered = True
-        # The result reached the model in this turn; a queued wake for it would
-        # start an unprompted "already collected" turn on the next idle flush.
-        drop_pending_wake(getattr(agent, "context", None), task_id)
+        mark_job_delivered(agent.context, job)
         await cleanup_parallel_job(agent, job)
         store.pop(task_id, None)
 
@@ -655,8 +722,17 @@ async def _cancel(job: ParallelJob) -> None:
     finish_task(job, "cancelled", error=job.error or "Task was cancelled.")
 
 
-def cancel_context_tasks_sync(context: "AgentContext") -> None:
-    """Cancel leftover tasks when a context is removed (sync, best effort)."""
+def cancel_context_tasks_sync(
+    context: "AgentContext", *, clear: bool = True, reason: str = "Context was removed."
+) -> None:
+    """Cancel a context's non-terminal parallel jobs (sync, best effort).
+
+    `clear=True` also drops every record, which is right when the context itself
+    is going away (`AgentContext.remove`) or being reset. A user **Stop** passes
+    `clear=False`: the chat survives, so any job that already finished carries a
+    result the model was told to collect with `task action:"await"`, and wiping
+    the store made that await fail with "not found".
+    """
 
     from helpers.parallel_tools import PARALLEL_JOBS_KEY
 
@@ -678,8 +754,9 @@ def cancel_context_tasks_sync(context: "AgentContext") -> None:
                 task.kill()
         except Exception:  # noqa: BLE001 - removal must not raise
             pass
-        finish_task(job, "cancelled", error="Context was removed.")
-    store.clear()
+        finish_task(job, "cancelled", error=reason)
+    if clear:
+        store.clear()
 
 
 # ---------------------------------------------------------------------------

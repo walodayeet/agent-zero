@@ -11,7 +11,7 @@ def _ctx():
     return SimpleNamespace(
         get_data=lambda key: data.get(key),
         set_data=lambda key, value: data.__setitem__(key, value),
-        communicate=lambda msg: sent.append(msg),
+        communicate=lambda msg, only_if_idle=False: (sent.append(msg), True)[1],
         sent=sent,
         _data=data,
     ), data

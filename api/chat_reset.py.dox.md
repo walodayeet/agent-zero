@@ -20,7 +20,7 @@
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `Reset` is an `ApiHandler`.
 - `Reset` defines `process(...)`.
-- Reset cancels context-bound scheduler work, recreates the agent with empty conversation history, clears the pending message queue, persists the cleared chat, and removes its saved message files. The changed log GUID causes WebUI clients to discard their render caches and request a fresh snapshot.
+- Reset cancels context-bound scheduler work, recreates the agent with empty conversation history, clears the pending message queue, persists the cleared chat, and removes its saved message files. The changed log GUID causes WebUI clients to discard their render caches and request a fresh snapshot. A conflicting lifecycle operation returns HTTP 409.
 - Observed side-effect areas: filesystem writes, filesystem deletion, settings/state persistence, scheduler state.
 - Imported dependency areas include: `helpers`, `helpers.api`, `helpers.task_scheduler`.
 

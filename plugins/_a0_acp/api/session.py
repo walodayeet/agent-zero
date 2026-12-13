@@ -190,8 +190,8 @@ class Session(ProtectedConnectorApiHandler):
         if error:
             return error
         context.kill_process()
-        AgentContext.remove(context.id)
-        persist_chat.remove_chat(context.id)
+        if not persist_chat.delete_chat(context.id, context):
+            return {"error": "Session changed during deletion"}
         return {"ok": True}
 
     def _set_value(self, input: dict, key: str, value: object) -> dict | Response:

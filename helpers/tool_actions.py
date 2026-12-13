@@ -75,7 +75,7 @@ def requested_actions(tool_id: str, args: dict[str, Any]) -> list[str]:
         from helpers.tool import coerce_bool
 
         result = []
-        if extract_tool_calls(args) is not None:
+        if extract_tool_calls(args)[0] is not None:
             result.append("start")
         wait = coerce_bool(args.get("wait"), action not in {"start", "collect"})
         if action == "await" or wait:

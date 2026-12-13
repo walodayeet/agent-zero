@@ -15,7 +15,7 @@ from starlette.requests import Request
 from helpers.print_style import PrintStyle
 from agent import AgentContext, UserMessage, AgentContextType
 from initialize import initialize_agent
-from helpers.persist_chat import remove_chat
+from helpers.persist_chat import delete_chat
 
 # Import FastA2A
 try:
@@ -142,11 +142,8 @@ class AgentZeroWorker(Worker):  # type: ignore[misc]
             )
 
             # Clean up context like non-persistent MCP chats
-            context.reset()
-            AgentContext.remove(context.id)
-            remove_chat(context.id)
-
-            _PRINTER.print(f"[A2A] Completed task {task_id} and cleaned up context")
+            if delete_chat(context.id, context, reset=True):
+                _PRINTER.print(f"[A2A] Completed task {task_id} and cleaned up context")
 
         except Exception as e:
             _PRINTER.print(f"[A2A] Error processing task {params.get('id', 'unknown')}: {e}")
@@ -157,10 +154,8 @@ class AgentZeroWorker(Worker):  # type: ignore[misc]
 
             # Clean up context even on failure to prevent resource leaks
             if context:
-                context.reset()
-                AgentContext.remove(context.id)
-                remove_chat(context.id)
-                _PRINTER.print(f"[A2A] Cleaned up failed context {context.id}")
+                if delete_chat(context.id, context, reset=True):
+                    _PRINTER.print(f"[A2A] Cleaned up failed context {context.id}")
 
     async def cancel_task(self, params: Any) -> None:  # params: TaskIdParams
         """Cancel a running task."""

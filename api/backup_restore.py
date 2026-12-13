@@ -1,7 +1,7 @@
 from helpers.api import ApiHandler, Request, Response
 from werkzeug.datastructures import FileStorage
 from helpers.backup import BackupService
-from helpers.persist_chat import load_tmp_chats
+from helpers.persist_chat import load_chat
 import json
 
 
@@ -46,15 +46,23 @@ class BackupRestore(ApiHandler):
                 user_edited_metadata=metadata
             )
 
-            # Load all chats from the chats folder
-            load_tmp_chats()
+            # Reload only files changed by this restore; leave unrelated residents alone.
+            for ctxid in result.get("changed_chats", []):
+                load_chat(ctxid)
 
+            # A partial restore must not report success. Per-file failures are
+            # collected in `result["errors"]` and the extract loop continues, and
+            # `clean_before_restore` already deleted the old tree before this
+            # point -- so `success: True` let a caller treat a half-written
+            # restore as complete.
+            errors = list(result.get("errors") or [])
             return {
-                "success": True,
+                "success": not errors,
+                "partial": bool(errors),
                 "restored_files": result["restored_files"],
                 "deleted_files": result.get("deleted_files", []),
                 "skipped_files": result["skipped_files"],
-                "errors": result["errors"],
+                "errors": errors,
                 "backup_metadata": result["backup_metadata"],
                 "clean_before_restore": result.get("clean_before_restore", False)
             }

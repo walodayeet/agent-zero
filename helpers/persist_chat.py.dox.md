@@ -23,7 +23,8 @@
 - `_convert_v080_chats()`
 - `load_json_chats(jsons: list[str])`: Load contexts from JSON strings
 - `export_json_chat(context: AgentContext)`: Export context as JSON string
-- `remove_chat(ctxid)`: Remove a chat or task context
+- `remove_chat(ctxid)`: Remove orphan storage only if no context is registered.
+- `delete_chat(ctxid, expected_context, *, reset=False)`: Delete the expected lifecycle, or orphan storage when expected context is `None`.
 - `remove_msg_files(ctxid)`: Remove all message files for a chat or task context
 - `mark_chat_saved(context: AgentContext) -> None`
 - `saved_chat_ids() -> set[str]`
@@ -48,7 +49,11 @@
 - Imported dependency areas include: `agent`, `collections`, `datetime`, `helpers`, `helpers.localization`, `helpers.log`, `initialize`, `json`, `typing`, `uuid`.
 - Serialized chats store `agent_profile` both at the context level for the main chat and on each serialized agent so subordinate profiles survive server restart.
 - Deserialization must rebuild each agent with its serialized profile when present, falling back to the context profile for older chat files.
-- Chat loading skips directories that do not contain `chat.json`; malformed existing chat files still report load errors.
+- Chat loading skips directories without `chat.json`, malformed data, and files whose embedded id differs from their folder. Bulk loading replaces resident contexts only when their lifecycle remains unchanged during hydration.
+- Saves and deletion serialize per context id; lazy hydration publishes only if its lifecycle did not change while it initialized. The registry lock is not held across storage I/O.
+- Lifecycle admission uses a per-ID token, rejects stale owners or overlapping operations, and is released on success, errors, and cancellation. It fences context publication and non-owner saves without holding the registry lock across callbacks, I/O, or awaits.
+- Delete rejects a stale expected context. Local folder, index and LCM cleanup use the per-ID lock; callbacks and provider deletion run outside that lock while lifecycle admission remains held.
+- Restore stages content before committing under the per-ID lock; a successful commit evicts the resident context and invalidates stale hydration and sidebar metadata. `RestoreIndexError.changed` reports a committed file even when index removal fails.
 - `load_tmp_chats()` reuses one Git version through `settings.version_cache_scope()` for its per-file restoration loop. Each agent still receives normal settings/credential reads and initialization hooks; the scope expires after the load, including failures.
 - Chat saves write and fsync a same-directory temporary file, atomically replace `chat.json`, and fsync the directory so an interrupted save cannot truncate the previous chat.
 - Contexts are marked with private `SAVED_CHAT_CONTEXT_DATA_KEY` only after a successful save or load from disk so snapshot code can detect deleted chat files without hiding fresh unsaved chats.

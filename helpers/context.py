@@ -1,4 +1,4 @@
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from typing import Any, TypeVar, cast, Optional, Dict
 
 T = TypeVar("T")
@@ -44,3 +44,10 @@ def get_context_data(key: Optional[str] = None, default: T = None) -> T:
 def clear_context_data():
     """Completely clear the context dict."""
     _context_data.set({})
+
+
+def fork_context():
+    """Copy context variables and isolate the mutable context-data dictionary."""
+    scope = copy_context()
+    scope.run(_context_data.set, dict(_context_data.get() or {}))
+    return scope

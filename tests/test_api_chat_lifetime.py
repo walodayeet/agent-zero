@@ -24,7 +24,7 @@ async def test_api_message_persists_lifetime_hours_in_context_data(monkeypatch):
     from api.api_message import ApiMessage
     from helpers import persist_chat
 
-    monkeypatch.setattr(AgentContext, "communicate", lambda self, msg: _CompletedTask())
+    monkeypatch.setattr(AgentContext, "communicate_human", lambda self, msg: _CompletedTask())
 
     handler = ApiMessage(app=None, thread_lock=threading.RLock())  # type: ignore[arg-type]
     output = await handler.process(
@@ -55,15 +55,17 @@ async def test_api_message_persists_lifetime_hours_in_context_data(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_job_loop_removes_expired_lifetime_chat(monkeypatch):
+async def test_job_loop_removes_expired_lifetime_chat(monkeypatch, tmp_path):
     from extensions.python.job_loop._20_cleanup_expired_api_chats import (
         CleanupExpiredApiChats,
     )
     import extensions.python.job_loop._20_cleanup_expired_api_chats as cleanup_module
 
-    removed_chats = []
     dirty_reasons = []
-    monkeypatch.setattr(cleanup_module.persist_chat, "remove_chat", removed_chats.append)
+    monkeypatch.setattr(cleanup_module.persist_chat, "CHATS_FOLDER", str(tmp_path / "chats"))
+    monkeypatch.setattr(cleanup_module.persist_chat, "_chat_index_path", lambda: str(tmp_path / "index.json"))
+    monkeypatch.setattr(cleanup_module.persist_chat, "_purge_lcm_session", lambda *_: None)
+    monkeypatch.setattr(cleanup_module.persist_chat, "_delete_provider_response_ids", lambda *_: None)
     monkeypatch.setattr(
         cleanup_module,
         "mark_dirty_all",
@@ -75,10 +77,12 @@ async def test_job_loop_removes_expired_lifetime_chat(monkeypatch):
         last_message=datetime.now(timezone.utc) - timedelta(hours=2),
     )
     context.set_data("lifetime_hours", 1)
+    cleanup_module.persist_chat.save_tmp_chat(context)
+    assert cleanup_module.persist_chat.chat_file_exists(context.id)
     CleanupExpiredApiChats._last_check = None
 
     await CleanupExpiredApiChats(agent=None).execute()
 
     assert AgentContext.get(context.id) is None
-    assert removed_chats == [context.id]
+    assert not cleanup_module.persist_chat.chat_file_exists(context.id)
     assert dirty_reasons == ["job_loop.CleanupExpiredApiChats"]

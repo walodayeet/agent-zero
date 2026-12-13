@@ -290,3 +290,190 @@ async def test_log_reset_forces_a_full_window_push(monkeypatch) -> None:
     assert requests[-1] == 0
     assert emitted[-1]["logs"], "reset push must carry a full window"
     assert monitor._projections[identity].log_guid == "guid-next"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replace", "remove", "request", "same_request"])
+async def test_flush_push_retries_when_projection_changes_while_guid_is_captured(monkeypatch, change) -> None:
+    from helpers import state_monitor as monitor_module
+    from helpers.state_monitor import ConnectionProjection, StateMonitor
+    from helpers.state_snapshot import StateRequestV1
+
+    monitor = StateMonitor(debounce_seconds=10.0)
+    monitor.register_sid("/ws", "race")
+    identity = ("/ws", "race")
+    old_request = StateRequestV1("ctx", 0, 0, "UTC", collections_delta=True)
+    monitor.update_projection("/ws", "race", request=old_request, seq_base=7)
+    projection = monitor._projections[identity]
+    projection.log_guid = "guid-old"
+    emitted: list[dict] = []
+    built: list[StateRequestV1] = []
+
+    class Manager:
+        _dispatcher_loop = None
+
+        async def emit_to(self, namespace, sid, event, payload, **kwargs):
+            emitted.append(payload)
+
+    monitor.bind_manager(Manager())
+    original_capture = monitor._log_guid_for_context_id
+    replaced = {"done": False}
+
+    def racing_capture(context_id):
+        if not replaced["done"]:
+            replaced["done"] = True
+            if change == "replace":
+                monitor._projections[identity] = ConnectionProjection(
+                    namespace="/ws", sid="race"
+                )
+            elif change == "remove":
+                monitor._projections.pop(identity)
+            elif change == "same_request":
+                monitor.update_projection(*identity, request=old_request, seq_base=8)
+            else:
+                monitor.update_projection("/ws", "race", request=StateRequestV1("new", 0, 0, "UTC"), seq_base=8)
+        return original_capture(context_id)
+
+    async def fake_build_snapshot(request, include_collections=False):
+        built.append(request)
+        return {"log_guid": "guid-new"}
+
+    monkeypatch.setattr(monitor, "_log_guid_for_context_id", racing_capture)
+    monkeypatch.setattr(
+        monitor_module, "build_snapshot_from_request", fake_build_snapshot
+    )
+
+    await monitor._flush_push(identity)
+    assert replaced["done"]
+    assert built == []
+    assert emitted == []
+
+
+@pytest.mark.asyncio
+async def test_flush_push_tracks_reset_before_await_and_normal_push(monkeypatch) -> None:
+    from helpers import state_monitor as monitor_module
+    from helpers.state_monitor import StateMonitor
+    from helpers.state_snapshot import StateRequestV1
+
+    monitor = StateMonitor(debounce_seconds=10.0)
+    monitor.register_sid("/ws", "reset")
+    identity = ("/ws", "reset")
+    request = StateRequestV1("ctx", 5, 0, "UTC", collections_delta=True)
+    monitor.update_projection("/ws", "reset", request=request, seq_base=3)
+    projection = monitor._projections[identity]
+    projection.log_guid = "guid-old"
+    emitted: list[dict] = []
+    requests: list[StateRequestV1] = []
+
+    class Manager:
+        _dispatcher_loop = None
+
+        async def emit_to(self, namespace, sid, event, payload, **kwargs):
+            emitted.append(payload)
+
+    async def fake_build_snapshot(request, include_collections=False):
+        requests.append(request)
+        return {"log_guid": "guid-next", "logs": []}
+
+    monitor.bind_manager(Manager())
+    monkeypatch.setattr(monitor, "_log_guid_for_context_id", lambda _context_id: "guid-next")
+    monkeypatch.setattr(
+        monitor_module, "build_snapshot_from_request", fake_build_snapshot
+    )
+
+    await monitor._flush_push(identity)
+    assert requests and requests[0].log_from == 0
+    assert projection.log_guid == "guid-next"
+    assert projection.request is not None and projection.request.log_from == 0
+    assert emitted and emitted[0]["seq"] == 4
+
+    # A normal push after the reset must not be bounced by the stale original cursor.
+    requests.clear()
+    emitted.clear()
+    monkeypatch.setattr(monitor, "_log_guid_for_context_id", lambda _context_id: "guid-next")
+
+    async def normal_snapshot(request, include_collections=False):
+        requests.append(request)
+        return {"log_guid": "guid-next", "logs": []}
+
+    monkeypatch.setattr(monitor_module, "build_snapshot_from_request", normal_snapshot)
+    await monitor._flush_push(identity)
+    assert requests and requests[0].log_from == 0
+    assert emitted and emitted[0]["seq"] == 5
+
+
+@pytest.mark.asyncio
+async def test_flush_preserves_collection_dirty_during_snapshot(monkeypatch):
+    import asyncio
+    from helpers import state_monitor as module
+    from helpers.state_monitor import StateMonitor
+    from helpers.state_snapshot import StateRequestV1
+
+    monitor = StateMonitor(debounce_seconds=30)
+    identity = ("/ws", "race")
+    monitor.register_sid(*identity)
+    monitor.update_projection(*identity, request=StateRequestV1(None, 0, 0, "UTC", collections_delta=True), seq_base=1)
+    projection = monitor._projections[identity]
+    projection.dirty_version = projection.collections_dirty_version = 1
+    started, resume = asyncio.Event(), asyncio.Event()
+    class Manager:
+        _dispatcher_loop = None
+        async def emit_to(self, *args, **kwargs):
+            pass
+    async def build(*, request, include_collections):
+        assert include_collections
+        started.set()
+        await resume.wait()
+        return {"logs": [], "contexts": ["old"], "tasks": []}
+    monitor.bind_manager(Manager())
+    monkeypatch.setattr(module, "build_snapshot_from_request", build)
+    task = asyncio.create_task(monitor._flush_push(identity))
+    await started.wait()
+    monitor._mark_dirty_on_loop(identity, include_collections=True)
+    resume.set()
+    await task
+    assert projection.collections_dirty_version == 2
+    assert projection.collections_pushed_version == 1
+    monitor.unregister_sid(*identity)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replace", "remove", "request", "same_request"])
+async def test_reset_snapshot_does_not_emit_after_projection_changes(monkeypatch, change):
+    import asyncio
+    from helpers import state_monitor as module
+    from helpers.state_monitor import ConnectionProjection, StateMonitor
+    from helpers.state_snapshot import StateRequestV1
+
+    monitor = StateMonitor()
+    identity = ("/ws", "sid")
+    monitor.register_sid(*identity)
+    monitor.update_projection(*identity, request=StateRequestV1("ctx", 10, 0, "UTC"), seq_base=1)
+    monitor._projections[identity].log_guid = "old"
+    started, resume = asyncio.Event(), asyncio.Event()
+    emissions = []
+    class Manager:
+        _dispatcher_loop = None
+        async def emit_to(self, *args, **kwargs):
+            emissions.append(args)
+    async def build(*, request, include_collections):
+        assert request.log_from == 0
+        started.set()
+        await resume.wait()
+        return {"log_guid": "new", "logs": []}
+    monitor.bind_manager(Manager())
+    monkeypatch.setattr(monitor, "_log_guid_for_context_id", lambda _: "new")
+    monkeypatch.setattr(module, "build_snapshot_from_request", build)
+    task = asyncio.create_task(monitor._flush_push(identity))
+    await started.wait()
+    if change == "replace":
+        monitor._projections[identity] = ConnectionProjection(*identity)
+    elif change == "remove":
+        monitor.unregister_sid(*identity)
+    elif change == "same_request":
+        monitor.update_projection(*identity, request=StateRequestV1("ctx", 10, 0, "UTC"), seq_base=5)
+    else:
+        monitor.update_projection(*identity, request=StateRequestV1("new-context", 4, 0, "UTC"), seq_base=5)
+    resume.set()
+    await task
+    assert emissions == []

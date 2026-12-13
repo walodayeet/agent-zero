@@ -5,6 +5,7 @@ from helpers import files, extension, message_queue as mq
 import os
 from helpers.security import safe_filename
 from helpers.defer import DeferredTask
+from helpers.message_admission import reserve_message
 
 
 class EmptyMessage(Exception):
@@ -60,93 +61,52 @@ class Message(ApiHandler):
             text = request.form.get("text", "")
             ctxid = request.form.get("context", "")
             message_id = request.form.get("message_id", None)
-            attachments = request.files.getlist("attachments")
-            attachment_paths = []
-
-            upload_folder_int = "/a0/usr/uploads"
-            upload_folder_ext = files.get_abs_path("usr/uploads") # for development environment
-
-            if attachments:
-                os.makedirs(upload_folder_ext, exist_ok=True)
-                for attachment in attachments:
-                    if attachment.filename is None:
-                        continue
-                    filename = safe_filename(attachment.filename)
-                    if not filename:
-                        continue
-                    save_path = files.get_abs_path(upload_folder_ext, filename)
-                    attachment.save(save_path)
-                    attachment_paths.append(os.path.join(upload_folder_int, filename))
+            uploads = []
+            for attachment in request.files.getlist("attachments"):
+                if attachment.filename and (filename := safe_filename(attachment.filename)):
+                    uploads.append((filename, attachment))
         else:
             # Handle JSON request as before
             input_data = input if request is None else request.get_json()
             text = input_data.get("text", "")
             ctxid = input_data.get("context", "")
             message_id = input_data.get("message_id", None)
-            attachment_paths = []
+            uploads = []
 
-        # Now process the message
-        message = text
-
-        # Obtain agent context
         context = self.use_context(ctxid)
-        from helpers import task_runtime
-
-        task_runtime.resume_wakes(context)
-
-        # A client retry (dropped connection, mobile reconnect) must not create a
-        # second row or a second turn for the same message id.
-        if message_id:
-            try:
-                # Only a USER row with the SAME text is a retry. Matching any row
-                # type dropped a real message whenever its id happened to collide
-                # with a response row or a queue drain's reused temp id, and the
-                # user was told "duplicate" with a 200 while their text vanished.
-                incoming = (message or "").strip()
-                existing = any(
-                    str(getattr(item, "id", "")) == str(message_id)
-                    and str(getattr(item, "type", "")) == "user"
-                    and str(getattr(item, "content", "") or "").strip() == incoming
-                    for item in context.log.logs
-                )
-            except Exception:
-                existing = False
-            if existing:
+        with reserve_message(context, message_id, text, (name for name, _ in uploads)) as admission:
+            if admission is None:
                 return None, context
 
-        # A pasted credential must never reach chat.json or the turn journal. Move
-        # each one into a 0600 file outside every served directory and leave the
-        # path in the transcript, so the agent can `cat` it but the log cannot
-        # leak the value. Runs before the extension point so extensions see the
-        # already-redacted message.
-        from helpers import secret_paste
+            attachment_paths = []
+            if uploads:
+                upload_folder_ext = files.get_abs_path("usr/uploads")
+                os.makedirs(upload_folder_ext, exist_ok=True)
+                for filename, attachment in uploads:
+                    attachment.save(files.get_abs_path(upload_folder_ext, filename))
+                    attachment_paths.append(os.path.join("/a0/usr/uploads", filename))
 
-        message, _stashed = secret_paste.stash_pasted_secrets(
-            message, getattr(context, "id", "") or ""
-        )
+            from helpers import task_runtime, secret_paste
+            task_runtime.resume_wakes(context)
 
-        # call extension point, alow it to modify data
-        data = { "message": message, "attachment_paths": attachment_paths }
-        await extension.call_extensions_async("user_message_ui", agent=context.get_agent(), data=data)
-        message = data.get("message", "")
-        attachment_paths = data.get("attachment_paths", [])
-        if data.get("model_not_configured"):
-            raise ModelNotConfigured()
-
-        # An empty text with no attachments used to start a real turn: the model
-        # received an empty user message, burned a call, and answered with a
-        # greeting while the chat showed a blank user row (a double-send or an
-        # empty Enter looked like the app ignored the question).
-        if not isinstance(message, str) or not message.strip():
-            if not attachment_paths:
+            # Stash pasted credentials before hooks, logging, or dispatch.
+            message, _stashed = secret_paste.stash_pasted_secrets(text, context.id)
+            data = {"message": message, "attachment_paths": attachment_paths}
+            await extension.call_extensions_async("user_message_ui", agent=context.get_agent(), data=data)
+            message = data.get("message", "")
+            attachment_paths = data.get("attachment_paths", [])
+            if data.get("model_not_configured"):
+                raise ModelNotConfigured()
+            if (not isinstance(message, str) or not message.strip()) and not attachment_paths:
                 raise EmptyMessage()
 
-        # Store attachments in agent data
-        # context.agent0.set_data("attachments", attachment_paths)
-
-        # Log to console and UI using helper function
-        mq.log_user_message(context, message, attachment_paths, message_id)
-
-        from agent import _loop_timing_mark
-        _loop_timing_mark("api_message_received")
-        return context.communicate(UserMessage(message=message, attachments=attachment_paths, id=message_id or "")), context
+            admission.check_current()
+            row = mq.log_user_message(context, message, attachment_paths, message_id)
+            from agent import _loop_timing_mark
+            _loop_timing_mark("api_message_received")
+            task = admission.dispatch(
+                UserMessage(message=message, attachments=attachment_paths, id=message_id or ""),
+                row,
+                context.communicate_human,
+            )
+            return task, context

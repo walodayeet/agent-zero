@@ -27,6 +27,8 @@
 - Wrapped tool-call items must use the same shape as normal tool calls: a tool name plus arguments.
 - Normalization accepts full agent-reply-shaped objects when `tool_name` and `tool_args` are present; non-contract planning fields such as `thoughts` or `headline` are ignored.
 - `tool_calls` should be an array, but normalization also accepts a valid JSON string encoding of that array to recover provider/model stringification.
+- `extract_tool_calls` returns calls and per-invocation recovery-byte metadata; callers must not share recovery state between requests.
+- Partial normalization reports invalid or disallowed children and transitively skips their dependents. Integer references retain original batch positions; strict normalization still rejects invalid children.
 - Shared validation rejects `document_query`, `response`, `input`, `input_remote`, and `goal` inside direct `parallel` workers: document parsing stays sequential, `response` ends the parent loop, and goals belong to the calling context. Local and remote execution output/reset follow-ups also stay sequential. Validate the whole batch before registering jobs and recheck at direct dispatch. Retained subordinates keep their own state.
 - `call_subordinate` jobs first enforce the actual calling agent's delegation policy, then call the same creation and execution functions as direct delegation in `tools/call_subordinate.py`; this helper does not construct or prompt a second kind of subordinate.
 - Fresh parallel sibling calls create distinct `parent.number + 1` child agents. Their job snapshots expose stable `context_id` values that direct or parallel `reset=false` calls can continue after success or failure.

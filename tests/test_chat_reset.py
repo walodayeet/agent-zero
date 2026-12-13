@@ -15,13 +15,16 @@ class ChatResetTests(unittest.TestCase):
         use_context = Mock(return_value=context)
         cancel = Mock(side_effect=lambda *_args, **_kwargs: events.append("cancel"))
         remove = Mock(side_effect=lambda _: events.append("queue"))
-        save = Mock(side_effect=lambda _: events.append("save"))
+        save = Mock(side_effect=lambda *_, **__: events.append("save"))
+        lifecycle = object()
         remove_files = Mock(side_effect=lambda _: events.append("files"))
         dirty = Mock(side_effect=lambda **_: events.append("notify"))
         dependencies = {
             "helpers": {
                 "message_queue": SimpleNamespace(remove=remove),
-                "persist_chat": SimpleNamespace(save_tmp_chat=save, remove_msg_files=remove_files),
+                "persist_chat": SimpleNamespace(save_tmp_chat=save, remove_msg_files=remove_files,
+                    begin_lifecycle=lambda *_: lifecycle, end_lifecycle=lambda _: None,
+                    LifecycleConflict=RuntimeError),
             },
             "helpers.api": {
                 "ApiHandler": type("ApiHandler", (), {}),
@@ -51,7 +54,7 @@ class ChatResetTests(unittest.TestCase):
         # This fork never creates a context while resetting an unknown chat.
         use_context.assert_called_once_with("chat-a", create_if_not_exists=False)
         remove.assert_called_once_with(context)
-        save.assert_called_once_with(context)
+        save.assert_called_once_with(context, lifecycle=lifecycle)
         remove_files.assert_called_once_with("chat-a")
         dirty.assert_called_once_with(reason="api.chat_reset.Reset")
 

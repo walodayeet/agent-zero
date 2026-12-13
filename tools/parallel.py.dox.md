@@ -39,7 +39,7 @@
 - `tool_calls`, `calls`, and `items` are accepted aliases for the wrapped call list; a valid JSON string encoding of the list is tolerated for provider/model recovery.
 - Wrapped call items can use the same `tool_name`/`tool_args` shape as top-level agent replies; extra planning fields are ignored by normalization.
 - `job_ids` can be supplied as a string or list when awaiting, collecting, or canceling existing jobs.
-- The response is compact JSON intended for the model to read and continue with.
+- The response is compact JSON intended for the model to read and continue with. Skipped children and recovered truncated payloads are reported after the JSON; recovery notices describe only this invocation's accepted jobs, including background starts.
 - Visible child rows are emitted by `helpers/parallel_tools.py` before each background job starts.
 
 ## Work Guidance

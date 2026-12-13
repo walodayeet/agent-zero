@@ -5,6 +5,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import unquote, urlsplit
 
+from helpers.message_admission import reserve_message
 from helpers.print_style import PrintStyle
 from helpers.ws import WsHandler
 from helpers.ws_limits import A0_WS_MAX_PAYLOAD_BYTES
@@ -631,38 +632,48 @@ class WsConnector(WsHandler):
             )
 
         message_id = client_message_id or data.get("correlationId") or ""
-        if message_id:
-            try:
-                if any(str(getattr(item, "id", "")) == str(message_id) for item in context.log.logs):
+        metadata = _attachment_log_metadata(attachments)
+        names = metadata.get("attachments", ())
+        upload_prefix = "/a0/usr/uploads/"
+        attachment_keys = (
+            ref[len(upload_prefix):] if ref.startswith(upload_prefix) and ref[len(upload_prefix):] in names else ref
+            for ref in attachments
+        )
+        from agent import AgentContext, UserMessage
+        from helpers import context as context_helper, task_runtime
+
+        def admit(message):
+            if AgentContext.use(context_id) is not context:
+                raise RuntimeError("Chat context changed before admission")
+            return context.communicate_human(message)
+
+        try:
+            with reserve_message(
+                context, message_id, message, names, attachment_refs=attachment_keys,
+            ) as admission:
+                if admission is None:
                     return {
                         "context_id": context_id,
                         "status": "accepted",
                         "duplicate": True,
                         "correlationId": data.get("correlationId"),
                     }
-            except Exception:
-                pass
-
-        from helpers import task_runtime
-        task_runtime.resume_wakes(context)
-
-        context.log.log(
-            type="user",
-            heading="",
-            content=message,
-            kvps=_attachment_log_metadata(attachments),
-            id=message_id,
-        )
-
-        asyncio.create_task(
-            self._run_message(
-                context=context,
-                context_id=context_id,
-                message=message,
-                attachments=attachments,
-                message_id=message_id,
+                task_runtime.resume_wakes(context)
+                row = context.log.log(
+                    type="user", heading="", content=message, kvps=metadata, id=message_id,
+                )
+                task = admission.dispatch(
+                    UserMessage(message=message, attachments=attachments, id=message_id),
+                    row,
+                    lambda msg: context_helper.fork_context().run(admit, msg),
+                )
+        except Exception as exc:
+            await self._message_error(context_id, exc)
+            return WsResult.error(
+                code="AGENT_ERROR", message=str(exc),
+                correlation_id=data.get("correlationId"),
             )
-        )
+        asyncio.create_task(self._run_message(context_id=context_id, task=task))
 
         return {
             "context_id": context_id,
@@ -804,7 +815,7 @@ class WsConnector(WsHandler):
             sent_count = mq.send_all_aggregated(context)
             sent_item_id = None
         else:
-            item = mq.pop_item(context, item_id) if item_id else mq.pop_first(context)
+            item = mq.send_selected(context, item_id)
             if not item:
                 return WsResult.error(
                     code="QUEUE_ITEM_NOT_FOUND",
@@ -812,7 +823,6 @@ class WsConnector(WsHandler):
                     correlation_id=data.get("correlationId"),
                 )
             sent_item_id = item.get("id")
-            mq.send_message(context, item)
             sent_count = 1
 
         mark_dirty_for_context(context_id, reason="connector_message_queue_send")
@@ -1096,39 +1106,25 @@ class WsConnector(WsHandler):
         context_id = context.id
         return context, context_id
 
-    async def _run_message(
-        self,
-        *,
-        context: AgentContext,
-        context_id: str,
-        message: str,
-        attachments: list[Any],
-        message_id: str = "",
-    ) -> None:
-        from agent import AgentContext, UserMessage
-
+    async def _run_message(self, *, context_id: str, task) -> None:
         try:
-            AgentContext.use(context_id)
-            task = context.communicate(
-                UserMessage(message=message, attachments=attachments, id=message_id or None)
-            )
             result = await task.result()
         except Exception as exc:
-            PrintStyle.error(f"[a0-connector] connector_send_message error: {exc}")
-            await self._emit_context_error(
-                context_id=context_id,
-                code="AGENT_ERROR",
-                message=str(exc),
-            )
-            await self._emit_context_complete(
-                context_id=context_id,
-                payload={"status": "error", "error": str(exc)},
-            )
+            await self._message_error(context_id, exc)
             return
 
         await self._emit_context_complete(
             context_id=context_id,
             payload={"status": "completed", "response": result},
+        )
+
+    async def _message_error(self, context_id: str, exc: Exception) -> None:
+        PrintStyle.error(f"[a0-connector] connector_send_message error: {exc}")
+        await self._emit_context_error(
+            context_id=context_id, code="AGENT_ERROR", message=str(exc),
+        )
+        await self._emit_context_complete(
+            context_id=context_id, payload={"status": "error", "error": str(exc)},
         )
 
     async def _emit_context_error(

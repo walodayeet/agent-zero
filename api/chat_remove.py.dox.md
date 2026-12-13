@@ -20,12 +20,13 @@
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `RemoveChat` is an `ApiHandler`.
 - `RemoveChat` defines `process(...)`.
+- A concurrent replacement or active lifecycle operation returns HTTP 409. Deletion holds lifecycle admission through callback and scheduler cleanup; scheduler removal targets task IDs captured for the selected lifecycle.
 - Observed side-effect areas: filesystem writes, filesystem deletion, settings/state persistence, scheduler state.
 - Imported dependency areas include: `agent`, `helpers`, `helpers.api`, `helpers.task_scheduler`.
 
 ## Key Concepts
 
-- Important called helpers/classes observed in the source: `scheduler.cancel_tasks_by_context`, `AgentContext.use`, `AgentContext.remove`, `persist_chat.remove_chat`, `scheduler.get_tasks_by_context_id`, `mark_dirty_all`, `context.reset`, `scheduler.reload`, `scheduler.remove_task_by_uuid`.
+- Important helpers include `AgentContext.use`, `persist_chat.delete_chat`, scheduler task cleanup, and `mark_dirty_all`.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
 
 ## Work Guidance

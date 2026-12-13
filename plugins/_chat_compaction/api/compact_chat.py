@@ -1,5 +1,6 @@
 """API handler for chat compaction."""
 from helpers.api import ApiHandler, Input, Output, Request, Response
+from helpers import persist_chat
 from agent import AgentContext
 from plugins._chat_compaction.helpers.compactor import (
     MIN_COMPACTION_TOKENS,
@@ -30,6 +31,8 @@ class CompactChat(ApiHandler):
             return Response("Not enough messages to compact", 400)
 
         # Gate both stats and compact — no point opening the modal for tiny chats
+        lifecycle = persist_chat._lifecycle_state(context.id)
+        lifecycle_snapshot = (lifecycle, lifecycle.generation, context.log.guid)
         stats = await get_compaction_stats(context)
         if stats["token_count"] < MIN_COMPACTION_TOKENS:
             return {
@@ -44,9 +47,12 @@ class CompactChat(ApiHandler):
             use_chat_model = input.get("use_chat_model", True)
             preset_name = input.get("preset_name") or None
 
-            context.run_task(
-                _run_compaction_task, context, use_chat_model, preset_name
+            task = context.run_task(
+                _run_compaction_task, context, use_chat_model, preset_name,
+                _non_consuming=True, _lifecycle_snapshot=lifecycle_snapshot,
             )
+            if task is None:
+                return Response("Cannot compact while agent is running", 409)
 
             return {"ok": True, "message": "Compaction started"}
 

@@ -22,12 +22,15 @@
 
 ## Runtime Contracts
 
+- Human messages admitted during an owned active chat turn retain their order, IDs, and attachments.
+
 - HTTP handlers must derive from `helpers.api.ApiHandler`; WebSocket handlers must derive from `helpers.ws.WsHandler`.
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `Message` is an `ApiHandler`.
 - `Message` defines `process(...)`. Internal socket adapters may pass `request=None` to use the supplied JSON `input`; HTTP still parses JSON or multipart from its real request. Both paths retain extension, logging, dispatch and response behavior. Socket adapters require an existing explicit context before invoking this operation.
 - The `user_message_ui` extension point runs before logging and dispatch; when extension data carries `model_not_configured`, `communicate` raises `ModelNotConfigured` (it used to return no task, which `process` could not distinguish from a duplicate-id retry).
-- A duplicate send is idempotent ONLY when an existing row has the same `message_id`, `type == "user"`, AND the same stripped content; `process` then answers `"Duplicate message ignored."` without a second turn. An id that collides with a response row, or with different text, still dispatches.
+- An in-flight or accepted send with the same client ID, stripped input, and attachment names is a duplicate. It returns `"Duplicate message ignored."` without logging, rewriting, or uploading again. Different text, another chat, and sends with no client ID are independent.
+- An admission failure releases the retry reservation. If logged, the failed attempt is marked `Message not sent` and does not suppress the retry. A request held in a UI hook cannot resume admission into the chat after its reset completed.
 - `secret_paste.stash_pasted_secrets` runs before the extension point: a pasted credential is moved to a 0600 file outside every served directory and the transcript keeps the path plus a `cat` hint.
 - Empty text with no attachments raises `EmptyMessage` -> 400 instead of starting a turn with an empty user message.
 - Observed side-effect areas: filesystem reads, filesystem writes, settings/state persistence, scheduler state.

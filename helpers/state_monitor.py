@@ -27,6 +27,7 @@ class ConnectionProjection:
     request: StateRequestV1 | None = None
     seq: int = 0
     seq_base: int = 0
+    request_generation: int = 0
     # Incremented on every dirty signal. Used to coalesce bursts without delaying
     # pushes indefinitely during continuous activity (throttled coalescing).
     dirty_version: int = 0
@@ -160,6 +161,7 @@ class StateMonitor:
             projection.request = request
             projection.seq_base = seq_base
             projection.seq = seq_base
+            projection.request_generation += 1
         ws_debug(
             f"[StateMonitor] update_projection namespace={namespace} sid={sid} context={request.context!r} "
             f"log_from={request.log_from} notifications_from={request.notifications_from} "
@@ -271,19 +273,20 @@ class StateMonitor:
             self._push_tasks[identity] = task
 
     @staticmethod
-    def _log_reset_pending(request, projection: "ConnectionProjection") -> bool:
-        """True when the context log was reset since the last push to this sid."""
-        ctxid = request.context if isinstance(request.context, str) else ""
-        if not ctxid or not projection.log_guid:
-            return False
+    def _log_guid_for_context_id(context_id: str) -> str:
+        """Read a context's current log guid without holding the monitor lock.
+
+        The registry lookup takes AgentContext._contexts_lock; doing it under
+        self._lock is a lock inversion with kill_process's completion callback,
+        which takes the registry lock before marking state dirty.
+        """
         try:
             from agent import AgentContext
 
-            ctx = AgentContext.get(ctxid)
+            ctx = AgentContext.get(context_id)
         except Exception:
-            return False
-        guid = getattr(getattr(ctx, "log", None), "guid", "")
-        return bool(guid) and guid != projection.log_guid
+            return ""
+        return getattr(getattr(ctx, "log", None), "guid", "") or ""
 
     async def _flush_push(self, identity: ConnectionIdentity) -> None:
         namespace, sid = identity
@@ -311,7 +314,10 @@ class StateMonitor:
                 request = projection.request
                 if request is None:
                     return
+                previous_guid = projection.log_guid
+                request_generation = projection.request_generation
                 base_version = projection.dirty_version
+                collections_version = projection.collections_dirty_version
                 collections_due = (
                     projection.collections_dirty_version
                     > projection.collections_pushed_version
@@ -326,8 +332,39 @@ class StateMonitor:
                     )
                 dirty_reason = projection.dirty_reason
                 dirty_wave_id = projection.dirty_wave_id
-                reset_cursor = self._log_reset_pending(request, projection)
 
+            # The registry lookup acquires AgentContext._contexts_lock. Do it
+            # outside the monitor lock: the cancellation callback installed by
+            # communicate() takes the registry lock, then calls mark_dirty on
+            # this monitor, so holding _lock across the lookup can deadlock a
+            # synchronous stop.
+            context_id = request.context if isinstance(request.context, str) else ""
+            current_guid = (
+                self._log_guid_for_context_id(context_id)
+                if context_id and previous_guid
+                else ""
+            )
+
+            with self._lock:
+                current = self._projections.get(identity)
+                if (
+                    current is not projection
+                    or current.request_generation != request_generation
+                    or current.request != request
+                    or current.log_guid != previous_guid
+                ):
+                    # The projection changed while the lock was released; retry
+                    # from a fresh capture instead of emitting a stale snapshot.
+                    loop = self._dispatcher_loop or asyncio.get_running_loop()
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(
+                            self._schedule_debounce_on_loop, identity
+                        )
+                    return
+                reset_cursor = bool(current_guid) and current_guid != current.log_guid
+
+            # Keep the original cursor around for the pre-emit request check.
+            expected_request = request
             if reset_cursor:
                 request = replace(request, log_from=0)
 
@@ -337,10 +374,11 @@ class StateMonitor:
             )
 
             with self._lock:
-                projection = self._projections.get(identity)
-                if projection is None:
-                    return
-                if projection.request != request and not reset_cursor:
+                current = self._projections.get(identity)
+                if (current is not projection
+                        or current.request_generation != request_generation
+                        or current.request != expected_request
+                        or current.log_guid != previous_guid):
                     return
                 if reset_cursor:
                     # The client has not seen this guid yet: hand it the fresh
@@ -367,7 +405,7 @@ class StateMonitor:
                     projection.collections_pushed_at = time.time()
                     projection.collections_pushed_version = max(
                         projection.collections_pushed_version,
-                        projection.collections_dirty_version,
+                        collections_version,
                     )
 
             payload = {

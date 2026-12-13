@@ -21,6 +21,9 @@
 
 ## Runtime Contracts
 
+- Active chat restores stage archive bytes and serialize per-chat cleanup and replacement with persistence lifecycle admission; unrelated chats remain available. The sidebar index is derived locally rather than restored from the archive. Other destination roots retain ordinary archive semantics.
+- Upload bytes are copied to private storage before worker dispatch; the worker owns cleanup even if the caller is cancelled.
+
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion, settings/state persistence, secret handling.

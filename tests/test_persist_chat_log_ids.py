@@ -50,8 +50,8 @@ def test_load_tmp_chats_skips_directories_without_chat_json(monkeypatch, capsys)
     )
     monkeypatch.setattr(
         persist_chat,
-        "_deserialize_context",
-        lambda data: SimpleNamespace(id=data["id"], data={}),
+        "_load_chat",
+        lambda ctxid, *, replace: SimpleNamespace(id=ctxid, data={}),
     )
 
     assert persist_chat.load_tmp_chats() == ["valid"]
@@ -72,15 +72,19 @@ def test_load_tmp_chats_reuses_only_version_and_isolates_bad_files(
         version_reads.append(len(version_reads))
         return str(len(version_reads))
 
-    def deserialize(data):
+    def load(ctxid, *, replace):
+        try:
+            json.loads((tmp_path / ctxid / "chat.json").read_text())
+        except ValueError:
+            return None
         versions.append(settings.get_settings()["version"])
-        return SimpleNamespace(id=data["id"], data={})
+        return SimpleNamespace(id=ctxid, data={})
 
     monkeypatch.setattr(settings, "_settings", configured)
     monkeypatch.setattr(settings.git, "get_version", get_version)
     monkeypatch.setattr(settings, "_load_sensitive_settings", sensitive_reads.append)
     monkeypatch.setattr(persist_chat, "CHATS_FOLDER", str(tmp_path))
-    monkeypatch.setattr(persist_chat, "_deserialize_context", deserialize)
+    monkeypatch.setattr(persist_chat, "_load_chat", load)
     monkeypatch.setattr(persist_chat.files, "list_files", lambda *_: ["first", "bad", "last"])
     monkeypatch.setattr(persist_chat, "_convert_v080_chats", lambda: None)
     for name in ("first", "bad", "last"):
@@ -91,7 +95,7 @@ def test_load_tmp_chats_reuses_only_version_and_isolates_bad_files(
     assert persist_chat.load_tmp_chats() == ["first", "last"]
     assert versions == ["1", "1"]
     assert len(sensitive_reads) == 2
-    assert "Error loading chat" in capsys.readouterr().out
+    assert "Error loading chat" not in capsys.readouterr().out
     assert settings._get_version() == "2"
 
     assert persist_chat.load_tmp_chats() == ["first", "last"]

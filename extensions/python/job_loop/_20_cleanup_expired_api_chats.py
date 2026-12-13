@@ -43,11 +43,9 @@ class CleanupExpiredApiChats(Extension):
                 continue
 
             try:
-                context.reset()
-                AgentContext.remove(context.id)
-                persist_chat.remove_chat(context.id)
-                removed += 1
-                PrintStyle().print(f"Cleaned up expired API chat: {context.id}")
+                if persist_chat.delete_chat(context.id, context, reset=True):
+                    removed += 1
+                    PrintStyle().print(f"Cleaned up expired API chat: {context.id}")
             except Exception as e:
                 PrintStyle.error(f"Failed to cleanup expired API chat {context.id}: {e}")
 

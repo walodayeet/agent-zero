@@ -4,6 +4,7 @@ import os
 import tempfile
 import datetime
 import platform
+import asyncio
 from typing import List, Dict, Any, Optional
 
 from pathspec import PathSpec
@@ -553,7 +554,6 @@ class BackupService:
                             pattern_lines.append(f"!{pattern.replace(os.sep, '/').lstrip('/')}")
 
                     if pattern_lines:
-                        from pathspec import PathSpec
                         restore_spec = PathSpec.from_lines("gitignore", pattern_lines)
 
                 # Process each file in archive
@@ -641,23 +641,97 @@ class BackupService:
         clean_before_restore: bool = False,
         user_edited_metadata: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
+        """Transfer upload ownership before dispatching the restore worker."""
+        temp_dir = tempfile.mkdtemp()
+        temp_file = os.path.join(temp_dir, "backup.zip")
+        try:
+            backup_file.save(temp_file)
+        except BaseException:
+            import shutil
+            shutil.rmtree(temp_dir)
+            raise
+
+        def worker():
+            import shutil
+            try:
+                result = asyncio.run(self._restore_backup_owned(
+                    temp_file, restore_include_patterns, restore_exclude_patterns,
+                    overwrite_policy, clean_before_restore, user_edited_metadata))
+                if os.path.realpath(self.agent_zero_root) == os.path.realpath(files.get_abs_path("")):
+                    from helpers import persist_chat
+                    try:
+                        persist_chat.refresh_chat_index()
+                    except Exception as exc:
+                        result["errors"].append({"path": persist_chat._chat_index_path(),
+                                                 "error": f"Failed to refresh chat index: {exc}"})
+                return result
+            finally:
+                shutil.rmtree(temp_dir)
+
+        task = asyncio.create_task(asyncio.to_thread(worker))
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                if not cancelled:
+                    raise
+                break
+        if cancelled:
+            if not task.cancelled():
+                task.exception()
+            raise asyncio.CancelledError
+        return task.result()
+
+    async def _restore_backup_owned(
+        self, temp_file, restore_include_patterns, restore_exclude_patterns,
+        overwrite_policy, clean_before_restore, user_edited_metadata
+    ) -> Dict[str, Any]:
         """Restore files from backup archive"""
 
         allowed_origins = dotenv.get_dotenv_value("ALLOWED_ORIGINS", "")
         dotenv_path = os.path.abspath(dotenv.get_dotenv_file_path())
 
-        # Save uploaded file temporarily
-        temp_dir = tempfile.mkdtemp()
-        temp_file = os.path.join(temp_dir, "backup.zip")
-
         restored_files = []
         skipped_files = []
         errors = []
         deleted_files = []
+        changed_chats = set()
+        reservations = {}
+        conflicts = set()
+        staged_chats = {}
+        stage_errors = {}
+        deferred_clean = {}
+
+        # Only the active installation's chat store participates in its lifecycle.
+        from helpers import persist_chat
+        active_root = os.path.realpath(self.agent_zero_root) == os.path.realpath(files.get_abs_path(""))
+
+        def chat_id(path):
+            if not active_root:
+                return None
+            root = os.path.realpath(files.get_abs_path(persist_chat.CHATS_FOLDER))
+            path = os.path.realpath(path)
+            relative = os.path.relpath(path, root).split(os.sep)
+            if len(relative) == 2 and relative[0] not in ('.', '..') and relative[1] == persist_chat.CHAT_FILE_NAME:
+                return relative[0]
+            return None
+
+        async def change_chat(ctxid, commit):
+            if ctxid in conflicts:
+                raise persist_chat.LifecycleConflict(f"Chat lifecycle is busy: {ctxid}")
+            try:
+                changed = persist_chat.restore_chat_file(ctxid, commit, lifecycle=reservations[ctxid])
+            except persist_chat.RestoreIndexError:
+                changed_chats.add(ctxid)
+                raise
+            if changed:
+                changed_chats.add(ctxid)
+            return changed
 
         try:
-            backup_file.save(temp_file)
-
             with zipfile.ZipFile(temp_file, 'r') as zipf:
                 # Read backup metadata from archive
                 original_backup_metadata = {}
@@ -668,21 +742,90 @@ class BackupService:
                 # Use user-edited metadata if provided, otherwise fall back to original
                 backup_metadata = user_edited_metadata if user_edited_metadata else original_backup_metadata
 
-                archive_files = [name for name in zipf.namelist()
-                                 if name not in ["metadata.json", "checksums.json"]]
+                archive_files = [info for info in zipf.infolist()
+                                 if info.filename not in ["metadata.json", "checksums.json"]]
                 # Reject unsafe members before cleanup or extraction changes existing files.
-                for archive_path in archive_files:
-                    self._translate_restore_path(archive_path, original_backup_metadata)
+                for info in archive_files:
+                    self._translate_restore_path(info.filename, original_backup_metadata)
 
-                # Perform clean before restore if requested
+                # Determine cleanup and selected chat targets before changing files.
+                files_to_delete = []
                 if clean_before_restore:
-                    # Use user-edited metadata for clean operations so patterns from ACE editor are used
                     files_to_delete = await self._find_files_to_clean_with_user_metadata(backup_metadata, original_backup_metadata)
+                pattern_lines = []
+                for pattern in self._translate_patterns(restore_include_patterns or [], original_backup_metadata):
+                    pattern_lines.append(pattern.replace(os.sep, '/').lstrip('/'))
+                for pattern in self._translate_patterns(restore_exclude_patterns or [], original_backup_metadata):
+                    pattern_lines.append('!' + pattern.replace(os.sep, '/').lstrip('/'))
+                restore_spec = PathSpec.from_lines('gitignore', pattern_lines) if pattern_lines else None
+                selected_ids = {chat_id(item['real_path']) for item in files_to_delete}
+                for info in archive_files:
+                    target = self._translate_restore_path(info.filename, original_backup_metadata)
+                    if restore_spec and not restore_spec.match_file(target.replace(os.sep, '/').lstrip('/')):
+                        continue
+                    if overwrite_policy == 'skip' and not clean_before_restore and os.path.exists(target):
+                        continue
+                    selected_ids.add(chat_id(target))
+                selected_ids.discard(None)
+                # Validate and stage every selected chat member before clean can
+                # remove its existing file. Failed staging leaves that ID intact.
+                for info in archive_files:
+                    target = self._translate_restore_path(info.filename, original_backup_metadata)
+                    ctxid = chat_id(target)
+                    if not ctxid or (restore_spec and not restore_spec.match_file(target.replace(os.sep, '/').lstrip('/'))):
+                        continue
+                    try:
+                        fd, staged = tempfile.mkstemp(prefix='chat-', dir=os.path.dirname(temp_file))
+                        try:
+                            import shutil
+                            with os.fdopen(fd, 'wb') as dest, zipf.open(info) as source:
+                                shutil.copyfileobj(source, dest)
+                        except BaseException:
+                            os.remove(staged)
+                            raise
+                        staged_chats[info.header_offset] = staged
+                    except Exception as exc:
+                        stage_errors[ctxid] = str(exc)
+                archive_chat_ids = {
+                    chat_id(self._translate_restore_path(info.filename, original_backup_metadata))
+                    for info in archive_files
+                    if not restore_spec or restore_spec.match_file(
+                        self._translate_restore_path(info.filename, original_backup_metadata).replace(os.sep, '/').lstrip('/'))
+                }
+                for item in files_to_delete:
+                    ctxid = chat_id(item['real_path'])
+                    if ctxid and ctxid in archive_chat_ids:
+                        deferred_clean[ctxid] = item
+                from agent import AgentContext
+                for ctxid in sorted(selected_ids):
+                    try:
+                        # Admission itself is short and must not outlive cancellation.
+                        reservations[ctxid] = persist_chat.begin_lifecycle(ctxid, AgentContext.get(ctxid))
+                    except persist_chat.LifecycleConflict:
+                        conflicts.add(ctxid)
+
+                if clean_before_restore:
                     for delete_info in files_to_delete:
                         try:
                             real_path = delete_info["real_path"]
+                            if active_root and os.path.realpath(real_path) == os.path.realpath(persist_chat._chat_index_path()):
+                                continue
                             if os.path.exists(real_path) and os.path.isfile(real_path):
-                                os.remove(real_path)
+                                ctxid = chat_id(real_path)
+                                if ctxid:
+                                    if ctxid in deferred_clean:
+                                        continue
+                                    if ctxid in stage_errors:
+                                        raise OSError(f"Chat staging failed: {stage_errors[ctxid]}")
+                                    def remove():
+                                        if not os.path.isfile(real_path):
+                                            return False
+                                        os.remove(real_path)
+                                        return True
+                                    if not await change_chat(ctxid, remove):
+                                        continue
+                                else:
+                                    os.remove(real_path)
                                 deleted_files.append({
                                     "path": delete_info["path"],
                                     "real_path": real_path,
@@ -714,23 +857,14 @@ class BackupService:
                             pattern_lines.append(f"!{pattern.replace(os.sep, '/').lstrip('/')}")
 
                     if pattern_lines:
-                        from pathspec import PathSpec
                         restore_spec = PathSpec.from_lines("gitignore", pattern_lines)
 
                 # Process each file in archive
-                for archive_path in archive_files:
-                    # Archive path is already the correct relative path (e.g., "a0/tmp/settings.json")
+                for info in archive_files:
+                    archive_path = info.filename
                     original_path = archive_path
-
-                    # Translate path from backed up system to current system
-                    # Use original metadata for path translation (environment_info needed for this)
                     target_path = self._translate_restore_path(archive_path, original_backup_metadata)
-
-                    # For pattern matching, we need to use the translated path (current system)
-                    # so that patterns like "/home/rafael/a0/data/**" can match files correctly
                     translated_path_for_matching = target_path.replace(os.sep, "/").lstrip('/')
-
-                    # Check if file matches restore patterns
                     if restore_spec and not restore_spec.match_file(translated_path_for_matching):
                         skipped_files.append({
                             "archive_path": archive_path,
@@ -740,6 +874,60 @@ class BackupService:
                         continue
 
                     try:
+                        # Sidebar index is derived from chat files, not portable state.
+                        if active_root and os.path.realpath(target_path) == os.path.realpath(persist_chat._chat_index_path()):
+                            skipped_files.append({"archive_path": archive_path, "original_path": original_path,
+                                                  "reason": "derived_chat_index"})
+                            continue
+                        ctxid = chat_id(target_path)
+                        if ctxid:
+                            if ctxid in stage_errors:
+                                raise OSError(f"Chat staging failed: {stage_errors[ctxid]}")
+                            # Recheck skip only inside the per-chat lifecycle fence.
+                            if ctxid not in reservations and ctxid not in conflicts:
+                                try:
+                                    reservations[ctxid] = persist_chat.begin_lifecycle(ctxid, AgentContext.get(ctxid))
+                                except persist_chat.LifecycleConflict:
+                                    conflicts.add(ctxid)
+                            import shutil
+                            target_dir = os.path.dirname(target_path)
+                            os.makedirs(target_dir, exist_ok=True)
+                            fd, staged = tempfile.mkstemp(prefix='.restore-', dir=target_dir)
+                            try:
+                                with os.fdopen(fd, 'wb') as target, open(staged_chats[info.header_offset], 'rb') as source:
+                                    shutil.copyfileobj(source, target)
+                                def commit():
+                                    if os.path.exists(target_path) and ctxid not in deferred_clean:
+                                        if overwrite_policy == 'skip':
+                                            return False
+                                        if overwrite_policy == 'backup':
+                                            timestamp = Localization.get().now().strftime('%Y%m%d_%H%M%S')
+                                            shutil.copy2(target_path, f'{target_path}.backup.{timestamp}')
+                                    os.replace(staged, target_path)
+                                    return True
+                                index_error = None
+                                try:
+                                    changed = await change_chat(ctxid, commit)
+                                except persist_chat.RestoreIndexError as exc:
+                                    changed = True
+                                    index_error = str(exc)
+                                if not changed:
+                                    skipped_files.append({"archive_path": archive_path, "original_path": original_path,
+                                                          "reason": "file_exists_skip_policy"})
+                                    continue
+                            finally:
+                                if os.path.exists(staged):
+                                    os.remove(staged)
+                            item = deferred_clean.pop(ctxid, None)
+                            if item:
+                                deleted_files.append({"path": item["path"], "real_path": item["real_path"],
+                                                      "action": "deleted", "reason": "clean_before_restore"})
+                            restored_files.append({"archive_path": archive_path, "original_path": original_path,
+                                                   "target_path": target_path, "status": "restored"})
+                            if index_error is not None:
+                                errors.append({"path": archive_path, "original_path": original_path,
+                                               "error": index_error})
+                            continue
                         # Handle overwrite policy
                         if os.path.exists(target_path):
                             if overwrite_policy == "skip":
@@ -790,7 +978,8 @@ class BackupService:
                     "skipped_files": skipped_files,
                     "errors": errors,
                     "backup_metadata": backup_metadata,  # Return user-edited metadata
-                    "clean_before_restore": clean_before_restore
+                    "clean_before_restore": clean_before_restore,
+                    "changed_chats": list(changed_chats),
                 }
 
         except zipfile.BadZipFile:
@@ -800,11 +989,8 @@ class BackupService:
         except Exception as e:
             raise Exception(f"Error restoring backup: {str(e)}")
         finally:
-            # Cleanup
-            if os.path.exists(temp_file):
-                os.remove(temp_file)
-            if os.path.exists(temp_dir):
-                os.rmdir(temp_dir)
+            for handle in reservations.values():
+                persist_chat.end_lifecycle(handle)
 
     def _translate_restore_path(self, archive_path: str, backup_metadata: Dict[str, Any]) -> str:
         """Translate file path from backed up system to current system.

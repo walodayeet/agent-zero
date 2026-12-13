@@ -107,18 +107,22 @@ def test_set_timezone_non_string_keeps_current(capsys):
 
 
 # ------------------------------------------------------------- message_queue
-def _queue_context(queue):
-    ctx = MagicMock()
+def _queue_context(queue, monkeypatch=None):
+    from agent import AgentContext
+
+    ctx = MagicMock(id="queue-fixture")
+    if monkeypatch is not None:
+        monkeypatch.setitem(AgentContext._contexts, ctx.id, ctx)
     store = {"message_queue": queue}
     ctx.get_data.side_effect = lambda key, default=None: store.get(key, default)
     ctx.set_data.side_effect = lambda key, value: store.__setitem__(key, value)
     ctx.set_output_data.side_effect = lambda key, value: None
-    ctx.communicate = MagicMock()
+    ctx.communicate_human = MagicMock()
     ctx.log = MagicMock()
     return ctx, store
 
 
-def test_send_all_aggregated_survives_malformed_items():
+def test_send_all_aggregated_survives_malformed_items(monkeypatch):
     from helpers import message_queue as mq
 
     ctx, store = _queue_context(
@@ -126,7 +130,7 @@ def test_send_all_aggregated_survives_malformed_items():
             {"id": "1", "seq": 1, "text": "hello", "attachments": []},
             "garbage",
             {"id": "2", "seq": 2, "text": "there", "attachments": "not-a-list"},
-        ]
+        ], monkeypatch,
     )
     with patch("helpers.message_queue.log_user_message") as log_user:
         count = mq.send_all_aggregated(ctx)
@@ -135,15 +139,16 @@ def test_send_all_aggregated_survives_malformed_items():
     assert store["message_queue"] == []
     assert "hello" in log_user.call_args.args[1]
     assert "there" in log_user.call_args.args[1]
-    ctx.communicate.assert_called_once()
+    ctx.communicate_human.assert_called_once()
 
 
-def test_send_message_ignores_non_dict():
+def test_send_next_ignores_non_dict(monkeypatch):
     from helpers import message_queue as mq
 
-    ctx, _ = _queue_context([])
-    assert mq.send_message(ctx, "garbage") is None  # type: ignore[arg-type]
-    ctx.communicate.assert_not_called()
+    ctx, store = _queue_context(["garbage"], monkeypatch)
+    assert mq.send_next(ctx)
+    assert not store["message_queue"]
+    ctx.communicate_human.assert_not_called()
 
 
 def test_add_skips_non_string_attachments():
@@ -259,7 +264,7 @@ def test_bulk_and_history_from_dict_missing_keys():
 
 
 # ------------------------------------------------- review follow-ups (pass 25b)
-def test_send_all_aggregated_filters_non_string_attachments():
+def test_send_all_aggregated_filters_non_string_attachments(monkeypatch):
     from helpers import message_queue as mq
 
     ctx, store = _queue_context(
@@ -270,7 +275,7 @@ def test_send_all_aggregated_filters_non_string_attachments():
                 "text": "hi",
                 "attachments": [{"name": "x.png"}, None, 7, "/ok.png"],
             }
-        ]
+        ], monkeypatch,
     )
     with patch("helpers.message_queue.log_user_message") as log_user:
         count = mq.send_all_aggregated(ctx)
@@ -336,3 +341,37 @@ def test_load_chat_returns_none_when_deserialize_fails(tmp_path, monkeypatch):
     )
 
     assert persist_chat.load_chat("broken") is None
+
+
+def test_batch_send_restores_messages_when_dispatch_fails(monkeypatch):
+    """Pop-before-dispatch lost the whole batch on any raise.
+
+    The queue was already empty and the user row already logged, so the messages
+    were gone with no retry.
+    """
+    from helpers import message_queue as mq
+
+    ctx, store = _queue_context([], monkeypatch)
+    for text in ("m0", "m1", "m2"):
+        store.setdefault("message_queue", []).append(
+            {"id": text, "seq": 1, "text": text, "attachments": []}
+        )
+    ctx.communicate_human.side_effect = RuntimeError("dispatch died")
+
+    with pytest.raises(RuntimeError):
+        mq.send_all_aggregated(ctx)
+
+    assert [i["text"] for i in store["message_queue"]] == ["m0", "m1", "m2"]
+
+
+def test_send_next_restores_the_item_when_dispatch_fails(monkeypatch):
+    from helpers import message_queue as mq
+
+    ctx, store = _queue_context([], monkeypatch)
+    store["message_queue"] = [{"id": "a", "seq": 1, "text": "only", "attachments": []}]
+    ctx.communicate_human.side_effect = RuntimeError("nope")
+
+    with pytest.raises(RuntimeError):
+        mq.send_next(ctx)
+
+    assert [i["text"] for i in store["message_queue"]] == ["only"]

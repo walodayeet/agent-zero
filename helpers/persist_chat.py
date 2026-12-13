@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from datetime import datetime
 from typing import Any
@@ -35,6 +36,51 @@ def _parse_persisted_datetime(value: str | None) -> datetime:
     return dt
 
 
+# `agent_init/_10_initial_message` writes a synthetic `Hello!` seed turn plus its
+# greeting response on the first turn, and the seed row carries `initial_seed`
+# metadata. The greeting row's text is the `text` field of
+# `prompts/fw.initial_message.md`. On a migrated chat that hook never ran, so the
+# greeting row is a legacy artifact stamped at import time, not conversation time.
+_INITIAL_SEED_KEY = "initial_seed"
+_GREETING_MARKERS = ("**Hello!", "I'm **Agent Zero**")
+
+
+def _is_synthetic_row(item: "LogItem") -> bool:
+    kvps = item.kvps if isinstance(item.kvps, dict) else {}
+    if kvps.get(_INITIAL_SEED_KEY):
+        return True
+    content = str(item.content or "").lstrip()
+    return all(marker in content[:200] for marker in _GREETING_MARKERS)
+
+
+def _fallback_last_message(log: "Log", created_at: datetime | None) -> datetime:
+    """Stamp for a chat.json written without `last_message`.
+
+    Order matters: the newest row in a migrated chat is frequently the synthetic
+    greeting, whose timestamp is the import time. Taking it would re-encode that
+    artifact as real activity, so synthetic rows are skipped.
+    """
+    for item in reversed(getattr(log, "logs", []) or []):
+        if _is_synthetic_row(item):
+            continue
+        stamp = getattr(item, "timestamp", None)
+        if not stamp:
+            continue
+        return datetime.fromtimestamp(stamp, tz=Localization.get().get_tzinfo())
+    return created_at or Localization.get().now()
+
+
+def _resolved_last_message(data: dict[str, Any], log: "Log", created_at: datetime) -> datetime:
+    """`last_message` verbatim when present; otherwise derive from real activity."""
+    raw = data.get("last_message")
+    if raw:
+        try:
+            return _parse_persisted_datetime(raw)
+        except (TypeError, ValueError):
+            pass
+    return _fallback_last_message(log, created_at)
+
+
 def get_chat_folder_path(ctxid: str):
     """
     Get the folder path for any context (chat or task).
@@ -50,26 +96,110 @@ def get_chat_folder_path(ctxid: str):
 def get_chat_msg_files_folder(ctxid: str):
     return files.get_abs_path(get_chat_folder_path(ctxid), "messages")
 
-def save_tmp_chat(context: AgentContext):
-    """Save context to the chats folder"""
-    # Skip saving BACKGROUND contexts as they should be ephemeral
+class LifecycleConflict(RuntimeError):
+    """A different operation owns this chat lifecycle."""
+
+
+class RestoreIndexError(RuntimeError):
+    """Restore committed to disk but its sidebar index entry could not be updated."""
+
+    def __init__(self, ctxid: str, *, changed: bool = True):
+        super().__init__(f"Chat restored but index update failed: {ctxid}")
+        self.ctxid = ctxid
+        self.changed = changed
+
+
+class _LifecycleState:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.generation = 0
+        self.operation = None
+
+
+_LIFECYCLE_STATES: weakref.WeakValueDictionary[str, _LifecycleState] = weakref.WeakValueDictionary()
+_LIFECYCLE_STATES_GUARD = threading.Lock()
+
+
+def _lifecycle_state(ctxid: str) -> _LifecycleState:
+    with _LIFECYCLE_STATES_GUARD:
+        state = _LIFECYCLE_STATES.get(ctxid)
+        if state is None:
+            state = _LifecycleState()
+            _LIFECYCLE_STATES[ctxid] = state
+        return state
+
+
+def begin_lifecycle(ctxid: str, expected_context):
+    state = _lifecycle_state(ctxid)
+    with state.lock:
+        with AgentContext._contexts_lock:
+            if state.operation is not None or AgentContext._contexts.get(ctxid) is not expected_context:
+                raise LifecycleConflict(f"Chat lifecycle is busy or changed: {ctxid}")
+            token = object()
+            state.operation = token
+            state.generation += 1
+            return state, token
+
+
+def end_lifecycle(handle):
+    state, token = handle
+    with state.lock:
+        with AgentContext._contexts_lock:
+            if state.operation is not token:
+                raise RuntimeError("Chat lifecycle operation ownership lost")
+            state.operation = None
+
+
+def restore_chat_file(ctxid: str, commit, lifecycle=None):
+    state = _lifecycle_state(ctxid)
+    own = lifecycle is None
+    if own:
+        with state.lock:
+            lifecycle = begin_lifecycle(ctxid, AgentContext.get(ctxid))
+    token_state, token = lifecycle
+    removed = None
+    try:
+        with state.lock:
+            if token_state is not state or state.operation is not token:
+                raise LifecycleConflict(f"Chat lifecycle ownership lost: {ctxid}")
+            changed = commit()
+            if changed:
+                with AgentContext._contexts_lock:
+                    removed = AgentContext._contexts.pop(ctxid, None)
+                    AgentContext._reserved_ids.discard(ctxid)
+                state.generation += 1
+                try:
+                    remove_chat_index_entry(ctxid)
+                except Exception as exc:
+                    with _INDEX_LOCK:
+                        if _INDEX_META_CACHE is not None:
+                            _INDEX_META_CACHE.pop(ctxid, None)
+                    raise RestoreIndexError(ctxid, changed=True) from exc
+        return changed
+    finally:
+        try:
+            if removed and removed.task:
+                removed.task.kill()
+        finally:
+            if own:
+                end_lifecycle(lifecycle)
+
+
+def save_tmp_chat(context: AgentContext, *, lifecycle=None):
+    """Save a still-registered context without racing its deletion."""
     if context.type == AgentContextType.BACKGROUND:
         return
-
-    # A turn holds the context object for its whole run. Deleting the chat mid-turn
-    # (or resetting it) unregisters the context and removes the folder, but the
-    # next streamed step still called this and re-created the folder: the chat
-    # appeared deleted, then came back. Anything no longer registered under its own
-    # id must never be written to disk again.
-    if AgentContext.get(context.id) is not context:
-        return
-
-    path = _get_chat_file_path(context.id)
-    data = _serialize_context(context)
-    js = _safe_json_serialize(data, ensure_ascii=False)
-    _write_atomic(path, js)
-    update_chat_index(context)
-    mark_chat_saved(context)
+    state = _lifecycle_state(context.id)
+    with state.lock:
+        authorized = lifecycle is not None and lifecycle[0] is state and lifecycle[1] is state.operation
+        if (state.operation is not None and not authorized) or AgentContext.get(context.id) is not context:
+            return
+        path = _get_chat_file_path(context.id)
+        data = _serialize_context(context)
+        js = _safe_json_serialize(data, ensure_ascii=False, separators=(",", ":"))
+        _write_atomic(path, js)
+        update_chat_index(context)
+        mark_chat_saved(context)
 
 
 def save_tmp_chats():
@@ -84,7 +214,7 @@ def save_tmp_chats():
 # Per-context async save ordering. Successive iterations may submit a persistent
 # save while an earlier worker write is still running; without a guard two
 # ``os.replace`` calls can land out of order and leave an older snapshot behind.
-_SAVE_LOCKS: dict[str, Any] = {}
+_SAVE_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 _SAVE_LOCKS_GUARD = threading.Lock()
 
 
@@ -100,12 +230,7 @@ def _save_lock(ctxid: str) -> Any:
 
 
 async def save_tmp_chat_async(context: AgentContext) -> None:
-    """Save one context off the event loop, serialized per context.
-
-    Serialization reads live context state, so it stays on the calling loop; only
-    the disk write and index update move to a worker thread. The per-context lock
-    keeps successive writes in submission order.
-    """
+    """Save one context off the event loop, serialized per context."""
     import asyncio
 
     if context.type == AgentContextType.BACKGROUND:
@@ -126,30 +251,16 @@ async def save_tmp_chats_async() -> None:
 
 
 def load_tmp_chats():
-    """Load all contexts from the chats folder"""
+    """Load all contexts from the chats folder, replacing resident snapshots."""
     _convert_v080_chats()
-    folders = files.list_files(CHATS_FOLDER, "*")
-    json_files = []
-    for folder_name in folders:
-        chat_file = _get_chat_file_path(folder_name)
-        if files.exists(chat_file):
-            json_files.append(chat_file)
-
     ctxids = []
     with settings.version_cache_scope():
-        for file in json_files:
-            try:
-                js = files.read_file(file)
-                data = json.loads(js)
-                ctx = _deserialize_context(data)
-                if turn_journal.incomplete(ctx.id):
-                    ctx.data["turn_journal_incomplete"] = True
-                    if str(settings.get_settings().get("turn_journal_resume") or "report") == "report":
-                        turn_journal.append(ctx.id, "turn_resumed")
-                mark_chat_saved(ctx)
-                ctxids.append(ctx.id)
-            except Exception as e:
-                print(f"Error loading chat {file}: {e}")
+        for folder_name in files.list_files(CHATS_FOLDER, "*"):
+            if not files.exists(_get_chat_file_path(folder_name)):
+                continue
+            context = _load_chat(folder_name, replace=True)
+            if context is not None:
+                ctxids.append(context.id)
     return ctxids
 
 
@@ -373,42 +484,65 @@ def remove_chat_index_entry(ctxid: str) -> None:
         _cache_index_meta(ctxid, None)
 
 
-_HYDRATE_LOCKS: dict[str, threading.Lock] = {}
+_HYDRATE_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 _HYDRATE_LOCKS_GUARD = threading.Lock()
 
 
 def load_chat(ctxid: str) -> AgentContext | None:
     """Hydrate one saved chat on demand (single-flight, no-op if in memory)."""
+    return _load_chat(ctxid, replace=False)
+
+
+def _load_chat(ctxid: str, *, replace: bool) -> AgentContext | None:
     existing = AgentContext.get(ctxid)
-    if existing:
+    if existing and not replace:
         return existing
     with _HYDRATE_LOCKS_GUARD:
         lock = _HYDRATE_LOCKS.setdefault(ctxid, threading.Lock())
     with lock:
         existing = AgentContext.get(ctxid)
-        if existing:
+        if existing and not replace:
             return existing
-        path = _get_chat_file_path(ctxid)
-        if not files.exists(path):
+        state = _lifecycle_state(ctxid)
+        with state.lock:
+            existing = AgentContext.get(ctxid)
+            if existing and not replace:
+                return existing
+            path = _get_chat_file_path(ctxid)
+            if not files.exists(path):
+                return None
+            try:
+                data = json.loads(files.read_file(path))
+            except Exception:
+                return None
+            generation = state.generation
+        if not isinstance(data, dict) or data.get("id") != ctxid:
             return None
         try:
-            data = json.loads(files.read_file(path))
-        except Exception:
-            return None
-        try:
-            context = _deserialize_context(data)
+            context = _deserialize_context(data, register=False)
+            if existing is not None:
+                if not data.get("created_at"):
+                    context.created_at = existing.created_at
+                if not data.get("last_message"):
+                    context.last_message = existing.last_message
         except Exception as exc:
             # load_all_chats catches this per chat, but load_chat is called bare
             # from the API/plugin paths: an unmigrated chat.json used to surface
             # as an unopenable chat (500) instead of a clean "not found".
             PrintStyle.error(f"Failed to load chat {ctxid}: {exc}")
             return None
+        with state.lock:
+            published = AgentContext._publish_loaded(context, state, generation, existing)
+            if published is not context:
+                return published
+            mark_chat_saved(context)
+            update_chat_index(context)
+        if existing and existing is not context and existing.task:
+            existing.task.kill()
         if turn_journal.incomplete(ctxid):
             context.data["turn_journal_incomplete"] = True
             if str(settings.get_settings().get("turn_journal_resume") or "report") == "report":
                 turn_journal.append(ctxid, "turn_resumed")
-        mark_chat_saved(context)
-        update_chat_index(context)
         return context
 
 
@@ -502,13 +636,23 @@ def _convert_v080_chats():
 
 
 def load_json_chats(jsons: list[str]):
-    """Load contexts from JSON strings"""
+    """Load contexts from JSON strings.
+
+    Each imported chat is written to disk immediately. It used to stay
+    memory-only: `_deserialize_context` builds a new ctxid but nothing saved it,
+    and `api/chat_load.py` just returns the ids, so a reload (or any restart)
+    before another component happened to save lost the entire import.
+    """
     ctxids = []
     for js in jsons:
         data = json.loads(js)
         if "id" in data:
             del data["id"]  # remove id to get new
         ctx = _deserialize_context(data)
+        try:
+            save_tmp_chat(ctx)
+        except Exception as exc:
+            PrintStyle.error(f"Failed to persist imported chat {ctx.id}: {exc}")
         ctxids.append(ctx.id)
     return ctxids
 
@@ -520,16 +664,128 @@ def export_json_chat(context: AgentContext):
     return js
 
 
+def _lcm_db_path() -> str:
+    """Path of the LCM database, matching `lcm_runtime.bootstrap_db()`.
+
+    `lcm_runtime` exposes no module-level path attribute, so resolve it the same
+    way the plugin does: the configured `data_dir`, else `<plugin_dir>/data`.
+    """
+    from helpers import files as _files
+    from helpers.plugins import get_plugin_config
+
+    data_dir = ""
+    try:
+        cfg = get_plugin_config("a0_lcm") or {}
+        if isinstance(cfg, dict):
+            data_dir = str(cfg.get("data_dir") or "").strip()
+    except Exception:
+        data_dir = ""
+    if not data_dir:
+        data_dir = _files.get_abs_path("usr/plugins/a0_lcm/data")
+    return _files.get_abs_path(data_dir, "lcm.db")
+
+
+def _purge_lcm_session(ctxid: str) -> None:
+    """Delete this chat's LCM rows.
+
+    `delete_session_messages` existed with no caller, so deleting a chat left its
+    LCM messages behind forever: 5,069 session ids shaped like chat ids had no
+    chat directory, 26,480 orphaned message rows, plus embedding rows.
+    Best-effort -- a missing/broken plugin must not block the delete.
+    """
+    try:
+        from usr.plugins.a0_lcm.helpers import lcm_runtime
+
+        store_obj = lcm_runtime.peek_store()
+        if store_obj is not None:
+            store_obj.delete_session_messages(ctxid)
+            return
+    except Exception as exc:
+        PrintStyle.warning(f"LCM purge skipped for {ctxid} (store path): {exc}")
+        return
+
+    # `peek_store` is None until LCM initializes in-process, so a delete right
+    # after a restart silently skipped the purge and the rows survived. Fall back
+    # to removing the session straight from the database file -- cheap, and it
+    # must not bootstrap the whole engine. The `msg_fts_delete` trigger keeps the
+    # FTS index in sync; embeddings have no foreign key, so clear them explicitly.
+    try:
+        import os as _os
+        import sqlite3
+
+        db_path = _lcm_db_path()
+        if not _os.path.isfile(db_path):
+            return
+        # The live store holds WAL write locks (30 s busy_timeout on its own
+        # connection, 5 s on the reader). A second connection must wait at least
+        # as long, or a purge racing a turn fails and the rows outlive the chat.
+        conn = sqlite3.connect(db_path, timeout=30)
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            try:
+                conn.execute(
+                    "DELETE FROM lcm_message_embedding WHERE store_id IN "
+                    "(SELECT store_id FROM messages WHERE session_id = ?)",
+                    (ctxid,),
+                )
+            except sqlite3.OperationalError as exc:
+                # Pre-embedding schemas have no such table. The store tolerates
+                # that, so the purge must too: without this the whole delete
+                # aborted and the messages survived.
+                if "no such table" not in str(exc).lower():
+                    raise
+            conn.execute("DELETE FROM messages WHERE session_id = ?", (ctxid,))
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        # A failed fallback must be distinguishable from "this chat had no rows",
+        # or orphaned LCM data looks like a clean delete.
+        PrintStyle.error(
+            f"LCM purge failed for {ctxid} (fallback DB path {locals().get('db_path', '?')}): {exc}"
+        )
+
+
 def remove_chat(ctxid):
-    """Remove a chat or task context"""
+    """Delete storage only if no context is registered for this id."""
+    return delete_chat(ctxid, None)
+
+
+def delete_chat(ctxid, expected_context, *, reset=False, lifecycle=None):
+    """Delete the expected lifecycle, or an orphan when expected_context is None."""
     if not isinstance(ctxid, str) or not ctxid.strip():
         raise ValueError("remove_chat: context id must not be empty")
-    _delete_provider_responses_for_chat(ctxid)
-    path = get_chat_folder_path(ctxid)
-    files.delete_dir(path)
+    own = lifecycle is None
+    if own:
+        try:
+            lifecycle = begin_lifecycle(ctxid, expected_context)
+        except LifecycleConflict:
+            return False
+    state, token = lifecycle
+    try:
+        with state.lock:
+            if state is not _lifecycle_state(ctxid) or state.operation is not token or AgentContext.get(ctxid) is not expected_context:
+                return False
+        if reset and expected_context is not None:
+            expected_context.reset()
+        return AgentContext.remove(ctxid, expected_context=expected_context, delete_storage=True)
+    finally:
+        if own:
+            end_lifecycle(lifecycle)
+
+
+def _delete_chat_local(ctxid: str) -> list[str]:
+    """Delete local data while the caller holds the per-id lifecycle lock."""
+    response_ids = _provider_response_ids_for_chat(ctxid)
+    _purge_lcm_session(ctxid)
+    files.delete_dir(get_chat_folder_path(ctxid))
     remove_chat_index_entry(ctxid)
-    with _SAVE_LOCKS_GUARD:
-        _SAVE_LOCKS.pop(ctxid, None)
+    return response_ids
+
+
+def _delete_provider_response_ids(response_ids: list[str]) -> None:
+    if response_ids:
+        delete_stored_response_ids(response_ids)
 
 
 def remove_msg_files(ctxid):
@@ -573,6 +829,7 @@ def _serialize_context(context: AgentContext):
             else _fallback_datetime_iso()
         ),
         "agents": agents,
+        "paused": bool(getattr(context, "paused", False)),
         "streaming_agent": (
             context.streaming_agent.number if context.streaming_agent else 0
         ),
@@ -632,7 +889,7 @@ def _serialize_log(log: Log):
     }
 
 
-def _deserialize_context(data):
+def _deserialize_context(data, *, register=True):
     if not isinstance(data, dict):
         data = {}
     profile = data.get("agent_profile")
@@ -642,26 +899,31 @@ def _deserialize_context(data):
 
     context_data = data.get("data")
     context_output = data.get("output_data")
+    context_type = AgentContextType.USER
     try:
         context_type = AgentContextType(data.get("type", AgentContextType.USER.value))
     except (ValueError, TypeError):
         context_type = AgentContextType.USER
 
+    resolved_created_at = _parse_persisted_datetime(data.get("created_at"))
+    resolved_last_message = _resolved_last_message(
+        data, log, resolved_created_at
+    )
+
     context = AgentContext(
         config=config,
         id=data.get("id", None),  # get new id
         name=data.get("name", None),
-        created_at=(
-            _parse_persisted_datetime(data.get("created_at"))
-        ),
+        created_at=resolved_created_at,
         type=context_type,
-        last_message=(
-            _parse_persisted_datetime(data.get("last_message"))
-        ),
+        last_message=resolved_last_message,
         log=log,
-        paused=False,
+        # Round-trip the flag: it is serialized above, but this hardcoded False
+        # meant a chat paused before a restart came back unpaused.
+        paused=bool(data.get("paused", False)),
         data=context_data if isinstance(context_data, dict) else {},
         output_data=context_output if isinstance(context_output, dict) else {},
+        _register=register,
         # agent0=agent0,
         # streaming_agent=straming_agent,
     )
@@ -866,17 +1128,14 @@ def _safe_json_serialize(obj, **kwargs):
     return json.dumps(obj, default=serializer, **kwargs)
 
 
-def _delete_provider_responses_for_chat(ctxid: str) -> None:
+def _provider_response_ids_for_chat(ctxid: str) -> list[str]:
     try:
         data = json.loads(files.read_file(_get_chat_file_path(ctxid)))
     except Exception:
-        return
+        return []
     if _responses_delete_disabled(data):
-        return
-    response_ids = _collect_response_ids(data)
-    if not response_ids:
-        return
-    delete_stored_response_ids(response_ids)
+        return []
+    return _collect_response_ids(data)
 
 
 def _responses_delete_disabled(data: dict[str, Any]) -> bool:

@@ -19,6 +19,8 @@
 
 ## Runtime Contracts
 
+- Human messages admitted during an owned active chat turn retain their order, IDs, and attachments. A matching client ID, text, and attachment names suppress repeat admission across send surfaces; distinct text still dispatches. A failure before admission may be retried with the same ID. Response shapes are unchanged.
+
 - HTTP handlers must derive from `helpers.api.ApiHandler`; WebSocket handlers must derive from `helpers.ws.WsHandler`.
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `ApiMessage` is an `ApiHandler`.

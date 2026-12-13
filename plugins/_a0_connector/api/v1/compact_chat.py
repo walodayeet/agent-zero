@@ -36,7 +36,7 @@ async def _run_compaction_task(context, use_chat_model: bool, preset_name: str |
 
 class CompactChat(connector_base.ProtectedConnectorApiHandler):
     async def process(self, input: dict, request: Request) -> dict | Response:
-        from agent import AgentContext
+        from helpers import persist_chat
         from plugins._chat_compaction.helpers.compactor import (
             MIN_COMPACTION_TOKENS,
             get_compaction_stats,
@@ -57,6 +57,8 @@ class CompactChat(connector_base.ProtectedConnectorApiHandler):
         if context.is_running():
             return Response("Cannot compact while agent is running", 409)
 
+        lifecycle = persist_chat._lifecycle_state(context.id)
+        lifecycle_snapshot = (lifecycle, lifecycle.generation, context.log.guid)
         stats = await get_compaction_stats(context)
         can_compact = stats["token_count"] >= MIN_COMPACTION_TOKENS
 
@@ -77,7 +79,12 @@ class CompactChat(connector_base.ProtectedConnectorApiHandler):
         if action == "compact":
             use_chat_model = _coerce_bool(input.get("use_chat_model", True), default=True)
             preset_name = str(input.get("preset_name", "")).strip() or None
-            context.run_task(_run_compaction_task, context, use_chat_model, preset_name)
+            task = context.run_task(
+                _run_compaction_task, context, use_chat_model, preset_name,
+                _non_consuming=True, _lifecycle_snapshot=lifecycle_snapshot,
+            )
+            if task is None:
+                return Response("Cannot compact while agent is running", 409)
             return {"ok": True, "message": "Compaction started"}
 
         return Response(f"Unknown action: {action}", 400)

@@ -86,20 +86,24 @@ async def test_agent_profile_set_hydrates_lazy_chat(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_mcp_server_finish_chat_hydrates_lazy_chat(monkeypatch):
-    from helpers import mcp_server
+async def test_mcp_server_finish_chat_hydrates_lazy_chat(monkeypatch, tmp_path):
+    from helpers import mcp_server, persist_chat, extension
+    from initialize import initialize_agent
     lazy_id = "lazy_mcp_ctx_999"
-    mock_ctx = MagicMock()
-    mock_ctx.id = lazy_id
-
-    monkeypatch.setattr(AgentContext, "get", lambda cid: None)
-    monkeypatch.setattr(AgentContext, "use", lambda cid: mock_ctx if cid == lazy_id else None)
-    monkeypatch.setattr(AgentContext, "remove", lambda cid: None)
-    monkeypatch.setattr(mcp_server, "remove_chat", lambda cid: None)
+    monkeypatch.setattr(extension, "call_extensions_sync", lambda *args, **kwargs: None)
+    monkeypatch.setattr(persist_chat, "CHATS_FOLDER", str(tmp_path / "chats"))
+    monkeypatch.setattr(persist_chat, "_chat_index_path", lambda: str(tmp_path / "index.json"))
+    monkeypatch.setattr(persist_chat, "_purge_lcm_session", lambda _id: None)
+    monkeypatch.setattr(persist_chat, "_delete_provider_response_ids", lambda _ids: None)
+    original = AgentContext(config=initialize_agent(), id=lazy_id)
+    persist_chat.save_tmp_chat(original)
+    AgentContext.remove(lazy_id)
 
     res = await mcp_server.finish_chat(chat_id=lazy_id)
     assert res.response == "Chat finished"
     assert res.chat_id == lazy_id
+    assert AgentContext.get(lazy_id) is None
+    assert not persist_chat.chat_file_exists(lazy_id)
 
 
 def test_parallel_tools_get_job_hydrates_lazy_chat(monkeypatch):

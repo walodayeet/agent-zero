@@ -6,6 +6,7 @@ from agent import AgentContext, UserMessage, AgentContextType
 from helpers.api import ApiHandler, Request, Response
 from helpers import files, projects
 from helpers.print_style import PrintStyle
+from helpers.message_admission import reserve_message
 from helpers.projects import activate_project
 from helpers.security import safe_filename
 from initialize import initialize_agent
@@ -28,7 +29,7 @@ class ApiMessage(ApiHandler):
         # Extract parameters
         context_id = input.get("context_id", "")
         message = input.get("message", "")
-        attachments = input.get("attachments", [])
+        attachments = input.get("attachments") or []
         lifetime_hours = input.get("lifetime_hours", 24)  # Default 24 hours
         project_name = input.get("project_name", None)
         agent_profile = input.get("agent_profile", None)
@@ -51,43 +52,9 @@ class ApiMessage(ApiHandler):
         if not message:
             return Response('{"error": "Message is required"}', status=400, mimetype="application/json")
 
-        # Handle attachments (base64 encoded)
-        attachment_paths = []
-        if attachments:
-            upload_folder_int = "/a0/usr/uploads"
-            upload_folder_ext = files.get_abs_path("usr/uploads")
-            os.makedirs(upload_folder_ext, exist_ok=True)
-
-            for attachment in attachments:
-                if not isinstance(attachment, dict) or "filename" not in attachment or "base64" not in attachment:
-                    continue
-
-                try:
-                    filename = safe_filename(attachment["filename"])
-                    if not filename:
-                        raise ValueError("Invalid filename")
-
-                    # Decode base64 content
-                    file_content = base64.b64decode(attachment["base64"])
-
-                    # Save to temp file
-                    save_path = os.path.join(upload_folder_ext, filename)
-                    with open(save_path, "wb") as f:
-                        f.write(file_content)
-
-                    attachment_paths.append(os.path.join(upload_folder_int, filename))
-                except Exception as e:
-                    PrintStyle.error(f"Failed to process attachment {attachment.get('filename', 'unknown')}: {e}")
-                    continue
-
         # Get or create context
         if context_id:
             context = AgentContext.use(context_id)
-            from helpers import task_runtime
-
-            # External clients (CLI/mobile) re-arm autonomous wakes on a new message,
-            # same as the WebUI path.
-            task_runtime.resume_wakes(context)
             if not context:
                 return Response('{"error": "Context not found"}', status=404, mimetype="application/json")
 
@@ -119,47 +86,48 @@ class ApiMessage(ApiHandler):
                         mimetype="application/json",
                     )
 
-        # Persist API chat lifetime in context data so cleanup survives restarts.
-        context.set_data("lifetime_hours", lifetime_hours)
-        context.last_message = datetime.now(timezone.utc)
-
-        # Process message
+        incoming_id = input.get("message_id")
+        uploads = [
+            (safe_filename(attachment["filename"]), attachment["base64"])
+            for attachment in attachments
+            if isinstance(attachment, dict) and "filename" in attachment and "base64" in attachment
+        ]
         try:
-            # Check for existing message_id to prevent duplicates on client retry
-            incoming_id = input.get("message_id")
-            if incoming_id:
-                try:
-                    if any(str(getattr(item, "id", "")) == str(incoming_id) for item in context.log.logs):
-                        return {"context_id": context_id, "response": "Duplicate message ignored."}
-                except Exception:
-                    pass
+            with reserve_message(context, incoming_id, message, (name for name, _ in uploads if name)) as admission:
+                if admission is None:
+                    return {"context_id": context_id, "response": "Duplicate message ignored."}
 
-            # Log the message
-            attachment_filenames = [os.path.basename(path) for path in attachment_paths] if attachment_paths else []
+                from helpers import secret_paste, task_runtime
+                task_runtime.resume_wakes(context)
+                context.set_data("lifetime_hours", lifetime_hours)
+                context.last_message = datetime.now(timezone.utc)
+                message, _stashed = secret_paste.stash_pasted_secrets(message, context_id)
 
-            PrintStyle(
-                background_color="#6C3483", font_color="white", bold=True, padding=True
-            ).print("External API message:")
-            PrintStyle(font_color="white", padding=False).print(f"> {message}")
-            if attachment_filenames:
-                PrintStyle(font_color="white", padding=False).print("Attachments:")
-                for filename in attachment_filenames:
-                    PrintStyle(font_color="white", padding=False).print(f"- {filename}")
+                attachment_paths = []
+                if uploads:
+                    upload_folder = files.get_abs_path("usr/uploads")
+                    os.makedirs(upload_folder, exist_ok=True)
+                    for filename, encoded in uploads:
+                        if not filename:
+                            continue
+                        try:
+                            file_content = base64.b64decode(encoded)
+                            with open(os.path.join(upload_folder, filename), "wb") as f:
+                                f.write(file_content)
+                            attachment_paths.append(os.path.join("/a0/usr/uploads", filename))
+                        except Exception as e:
+                            PrintStyle.error(f"Failed to process attachment {filename}: {e}")
 
-            # Add user message to chat history so it's visible in the UI
-            msg_id = str(incoming_id) if incoming_id else str(uuid.uuid4())
-            context.log.log(
-                type="user",
-                heading="",
-                content=message,
-                kvps={"attachments": attachment_filenames},
-                id=msg_id,
-            )
-
-            # Send message to agent
-            from agent import _loop_timing_mark
-            _loop_timing_mark("api_message_received")
-            task = context.communicate(UserMessage(message=message, attachments=attachment_paths, id=msg_id))
+                from agent import _loop_timing_mark
+                from helpers.message_queue import log_user_message
+                msg_id = str(incoming_id) if incoming_id else str(uuid.uuid4())
+                row = log_user_message(context, message, attachment_paths, msg_id, source=" (external API)")
+                _loop_timing_mark("api_message_received")
+                task = admission.dispatch(
+                    UserMessage(message=message, attachments=attachment_paths, id=msg_id),
+                    row,
+                    context.communicate_human,
+                )
             result = await task.result()
 
             return {

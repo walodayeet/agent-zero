@@ -25,10 +25,9 @@ class MessageQueueSend(ApiHandler):
             return {"ok": True, "sent_count": count}
 
         # Send single item
-        item = mq.pop_item(context, item_id) if item_id else mq.pop_first(context)
+        item = mq.send_selected(context, item_id)
         if not item:
             return Response("Item not found", status=404)
 
-        mq.send_message(context, item)
         mark_dirty_for_context(context.id, reason="message_queue_send")
         return {"ok": True, "sent_item_id": item["id"]}

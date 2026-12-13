@@ -38,6 +38,8 @@
 - The default monitor coalesces dirty waves into at most one state push per 25 ms per connection without postponing an already scheduled push. Keep this window below the agent's response-stream cadence so transport batching does not turn live text into large bursts.
 - Collection-dirty versions are coalesced independently from ordinary stream dirties. Only clients that explicitly negotiate `collections_delta` may receive `contexts: null` and `tasks: null`; legacy clients remain on full snapshots.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
+- `_flush_push` captures the projection identity, request, log guid and collection cursor under `_lock`, then reads the context log guid through `AgentContext.get` with `_lock` released. The registry lookup must never run while the monitor lock is held: `AgentContext.kill_process` holds the registry lock across a synchronous DeferredTask Future cancellation whose completion callback enters `mark_dirty_for_context`.
+- Projection identity/request generation/request/guid are revalidated after the registry lookup and again after the snapshot await; a replaced or removed projection, repeated or newer request, or guid change prevents a stale emit. Collection cursor advancement is bounded by the version captured before the snapshot, so a collection dirty arriving during the build stays pending.
 
 ## Work Guidance
 

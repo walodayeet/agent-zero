@@ -19,8 +19,8 @@
 - `pop_first(context: 'AgentContext') -> dict | None`: Remove and return first item.
 - `pop_item(context: 'AgentContext', item_id: str) -> dict | None`: Remove and return specific item.
 - `has_queue(context: 'AgentContext') -> bool`: Check if queue has items.
-- `log_user_message(context: 'AgentContext', message: str, attachment_paths: list[str], message_id: str | None=..., source: str=...)`: Log user message to console and UI. Used by message API and queue processing.
-- `send_message(context: 'AgentContext', item: dict, source: str=...)`: Send a single queued message (log + communicate).
+- `log_user_message(context: 'AgentContext', message: str, attachment_paths: list[str], message_id: str | None=..., source: str=...)`: Log user message to console and UI; return its log item. Used by message API and queue processing.
+- `send_selected(context: 'AgentContext', item_id: str | None=...)`: Pop and admit a selected message, or the first item when no ID is supplied.
 - `send_next(context: 'AgentContext') -> bool`: Send next queued message. Returns True if sent, False if queue empty.
 - `send_all_aggregated(context: 'AgentContext') -> int`: Aggregate and send all queued messages as one. Returns count of items sent.
 - Notable constants/configuration names: `QUEUE_KEY`, `QUEUE_SEQ_KEY`, `UPLOAD_FOLDER`.
@@ -28,13 +28,14 @@
 ## Runtime Contracts
 
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
+- Queue mutations, reset clearing, and output mirror publication share the queue lock. Both send modes take a chat admission receipt and a queue clear generation. A pre-admission failure requeues at the front only in the same uncleared queue; reset, replacement, or a post-admission error never resurrects the popped items. Send-all remains one aggregated message.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
 - Observed side-effect areas: filesystem reads, filesystem deletion, settings/state persistence.
 - Imported dependency areas include: `helpers`, `helpers.print_style`, `os`, `typing`, `uuid`.
 
 ## Key Concepts
 
-- Important called helpers/classes observed in the source: `context.set_data`, `get_queue`, `context.set_output_data`, `_sync_output`, `queue.pop`, `context.log.log`, `log_user_message`, `context.communicate`, `pop_first`, `has_queue`, `join`, `context.get_data`, `att.startswith`, `_get_next_seq`, `uuid.uuid4`, `UserMessage`, `send_message`, `guids.generate_id`, `os.path.basename`, `PrintStyle`.
+- Important called helpers/classes observed in the source: `context.set_data`, `get_queue`, `context.set_output_data`, `_sync_output`, `queue.pop`, `context.log.log`, `log_user_message`, `context.communicate_human`, `pop_first`, `has_queue`, `join`, `context.get_data`, `att.startswith`, `_get_next_seq`, `uuid.uuid4`, `UserMessage`, `send_message`, `guids.generate_id`, `os.path.basename`, `PrintStyle`.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
 
 ## Work Guidance

@@ -7,6 +7,117 @@ const source = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf
 const withoutImports = text => text.replace(/^import[\s\S]*?;\n/gm, '').replace(/^export /gm, '');
 const section = (text, start, end) => text.slice(text.indexOf(start), text.indexOf(end)).replace(/^export /gm, '');
 
+test('older page rejects stale context, reset epoch and GUID without merging', async () => {
+  let resolveRequest;
+  const merged = [], availability = [];
+  const sandbox = vm.createContext({
+    context: 'a', lastLogGuid: 'guid-a', lastLogStart: 100, messageSyncEpoch: 1, olderLogRecovery: null,
+    getUserTimezone: () => 'UTC', console, setTimeout() {},
+    sendJsonData: () => new Promise(resolve => { resolveRequest = resolve; }),
+    msgs: { mergeOlderMessages: async rows => merged.push(...rows), setOlderLogAvailability: value => availability.push(value) },
+  });
+  vm.runInContext(section(source('webui/index.js'), 'export async function loadOlderLogs(', '\nmsgs.setOlderLogLoader('), sandbox);
+  for (const mutate of [
+    () => { sandbox.context = 'b'; },
+    () => { sandbox.messageSyncEpoch++; },
+    () => { sandbox.lastLogGuid = 'guid-b'; },
+  ]) {
+    sandbox.context = 'a'; sandbox.lastLogGuid = 'guid-a'; sandbox.lastLogStart = 100;
+    const pending = sandbox.loadOlderLogs(40);
+    mutate();
+    resolveRequest({ logs: [{ no: 60 }], log_start: 60 });
+    assert.equal(await pending, false);
+    assert.equal(sandbox.lastLogStart, 100);
+    assert.equal(merged.length, 0);
+    assert.equal(availability.length, 0);
+  }
+  const valid = sandbox.loadOlderLogs(40);
+  resolveRequest({ logs: [{ no: 60 }], log_start: 60 });
+  assert.equal(await valid, true);
+  assert.equal(sandbox.lastLogStart, 60);
+  assert.equal(merged.length, 1);
+});
+
+test('mismatched pages leave cursor intact and schedule one fenced recovery', async () => {
+  let resolveRequest;
+  const callbacks = [], merged = [], availability = [], polls = [];
+  const sandbox = vm.createContext({
+    context: 'a', lastLogGuid: 'old', lastLogStart: 100, messageSyncEpoch: 1, olderLogRecovery: null,
+    getUserTimezone: () => 'UTC', console,
+    setTimeout: fn => callbacks.push(fn), poll: options => { polls.push(options.forceFull); },
+    sendJsonData: () => new Promise(resolve => { resolveRequest = resolve; }),
+    msgs: { mergeOlderMessages: async rows => merged.push(...rows), setOlderLogAvailability: value => availability.push(value) },
+  });
+  vm.runInContext(section(source('webui/index.js'), 'export async function loadOlderLogs(', '\nmsgs.setOlderLogLoader('), sandbox);
+  for (const logs of [[{ no: 60 }], []]) {
+    const pending = sandbox.loadOlderLogs(40);
+    resolveRequest({ log_guid: 'new', logs, log_start: 60 });
+    assert.equal(await pending, false);
+  }
+  assert.equal(sandbox.lastLogStart, 100);
+  assert.equal(merged.length, 0);
+  assert.equal(availability.length, 0);
+  assert.equal(callbacks.length, 1);
+  await callbacks.shift()();
+  assert.deepEqual(polls, [true]);
+  sandbox.messageSyncEpoch++;
+  const pending = sandbox.loadOlderLogs(40);
+  resolveRequest({ log_guid: 'new', logs: [], log_start: 0 });
+  assert.equal(await pending, false);
+  sandbox.context = 'b'; sandbox.context = 'a'; sandbox.messageSyncEpoch += 2;
+  await callbacks.shift()();
+  assert.deepEqual(polls, [true]);
+});
+
+test('poll ignores response after context A to B to A', async () => {
+  let resolveRequest, applied = 0;
+  const sandbox = vm.createContext({
+    context: 'a', messageSyncEpoch: 1, lastLogVersion: 0,
+    notificationStore: { lastNotificationVersion: 0 }, getUserTimezone: () => 'UTC', console,
+    sendJsonData: () => new Promise(resolve => { resolveRequest = resolve; }),
+    applySnapshot: async () => { applied++; }, setConnectionStatus() {},
+  });
+  vm.runInContext(section(source('webui/index.js'), 'export async function poll(', '\nglobalThis.poll = poll;'), sandbox);
+  const pending = sandbox.poll();
+  sandbox.context = 'b'; sandbox.messageSyncEpoch++;
+  sandbox.context = 'a'; sandbox.messageSyncEpoch++;
+  resolveRequest({ context: 'a', logs: [] });
+  await pending;
+  assert.equal(applied, 0);
+});
+
+test('recovery poll requests full state', async () => {
+  let request;
+  const sandbox = vm.createContext({
+    context: 'a', messageSyncEpoch: 1, lastLogVersion: 99,
+    notificationStore: { lastNotificationVersion: 0 }, getUserTimezone: () => 'UTC', console,
+    sendJsonData: async (_url, payload) => { request = payload; return {}; },
+    applySnapshot: async () => ({ updated: false }), setConnectionStatus() {},
+  });
+  vm.runInContext(section(source('webui/index.js'), 'export async function poll(', '\nglobalThis.poll = poll;'), sandbox);
+  await sandbox.poll({ forceFull: true });
+  assert.equal(request.log_from, 0);
+  await sandbox.poll();
+  assert.equal(request.log_from, 99);
+});
+
+test('empty identity remains compatible for older pages', async () => {
+  let resolveRequest;
+  const merged = [];
+  const sandbox = vm.createContext({
+    context: 'a', lastLogGuid: 'old', lastLogStart: 100, messageSyncEpoch: 1, olderLogRecovery: null,
+    getUserTimezone: () => 'UTC', console, setTimeout() {},
+    sendJsonData: () => new Promise(resolve => { resolveRequest = resolve; }),
+    msgs: { mergeOlderMessages: async rows => merged.push(...rows), setOlderLogAvailability() {} },
+  });
+  vm.runInContext(section(source('webui/index.js'), 'export async function loadOlderLogs(', '\nmsgs.setOlderLogLoader('), sandbox);
+  const pending = sandbox.loadOlderLogs(40);
+  resolveRequest({ log_guid: '', logs: [{ no: 60 }], log_start: 60 });
+  assert.equal(await pending, true);
+  assert.equal(merged.length, 1);
+});
+
+
 function gateHarness() {
   const saved = new Map();
   const sandbox = vm.createContext({
@@ -74,20 +185,24 @@ test('a changed log GUID drops cached history and setup state before replaying t
   const history = { dataset: {}, replaceChildren() { cleared++; } };
   const sandbox = vm.createContext({
     context: 'chat-a', lastLogGuid: 'old-guid', lastLogVersion: 12, lastSpokenNo: 11,
+    messageSyncEpoch: 0, logStartInitialized: true,
     modelGateStore: gate, callJsExtensions: async () => {},
     document: { getElementById: () => history }, cancelPendingScroll() {},
-    _messageRenderGeneration: 0, _messageWindow: cache, _massRender: false, _windowedRender: false,
+    _messageRenderGeneration: 0, _renderCache: new Map(), _messageWindow: cache, _massRender: false, _windowedRender: false,
     _scrollOnNextProcessGroup: null, _messageWindowFollowTail: false, _messageWindowLoadingDirection: null,
     _messageWindowSuppressScrollEvents: false, _messageWindowPointerActive: false, _messageWindowUserScrollUntil: 0,
     _messageWindowResizeObserver: null, _processGroupStepLimits: new Map(), _renderedProcessGroupPages: new Map(),
     chatsStore: { contexts: [] }, tasksStore: { tasks: [] },
-    setMessages: async logs => cache.merge(logs), afterMessagesUpdate() {}, updateProgress() {},
+    setMessages: async logs => {
+      assert.equal(history.dataset.turnActive, '1', 'live flag must precede row rendering');
+      cache.merge(logs);
+    }, afterMessagesUpdate() {}, updateProgress() {},
     notificationStore: { updateFromPoll() {} }, inputStore: { applyPausedSnapshot() {} },
     messageQueueStore: { updateFromPoll() {} },
     finishChatLoading() {},
   });
   vm.runInContext(section(source('webui/js/messages.js'), 'export function resetMessageRenderState(', '\nfunction normalizeMessages('), sandbox);
-  sandbox.msgs = { resetMessageRenderState: sandbox.resetMessageRenderState };
+  sandbox.msgs = { resetMessageRenderState: sandbox.resetMessageRenderState, setOlderLogAvailability() {} };
   vm.runInContext(section(source('webui/index.js'), 'export async function applySnapshot(', 'export async function poll('), sandbox);
   await sandbox.applySnapshot({ context: 'chat-a', log_guid: 'new-guid', log_version: 0, logs: [] }, {
     onLogGuidReset: async () => { resynced++; },
@@ -98,13 +213,18 @@ test('a changed log GUID drops cached history and setup state before replaying t
   assert.equal(sandbox.lastLogVersion, 0);
   assert.equal(sandbox.lastSpokenNo, 0);
   assert.equal(resynced, 1);
-  await sandbox.applySnapshot({ context: 'chat-a', log_guid: 'new-guid', log_version: 3, logs: [
+  await sandbox.applySnapshot({ context: 'chat-a', log_guid: 'new-guid', log_version: 3, turn_active: true, logs: [
     { no: 0, id: 'new-user', type: 'user' },
     { no: 1, id: 'new-turn', type: 'agent' },
     { no: 2, id: 'new-turn', type: 'response' },
   ] });
   assert.equal(cache.size, 3);
   assert.ok(cache.visibleMessages().every(log => log.id.startsWith('new-')));
+  assert.equal(sandbox.lastLogStart, 0);
+  await sandbox.applySnapshot({ context: 'chat-a', log_guid: 'new-guid', log_version: 4, log_start: 2, turn_active: true, logs: [
+    { no: 2, id: 'new-turn', type: 'response' },
+  ] });
+  assert.equal(sandbox.lastLogStart, 0, 'sparse updates must not advance the oldest loaded cursor');
 });
 
 test('a root response completes its GEN group even when a model setup card is the DOM tail', () => {
@@ -114,6 +234,7 @@ test('a root response completes its GEN group even when a model setup card is th
   let shiny = true, response;
   const group = {
     dataset: {}, classList: { contains: () => false }, hasAttribute: () => false, getAttribute: () => null,
+    appendChild: child => { response = child; },
     querySelector: selector => selector === '.process-group-response' ? response
       : selector === '.process-group-header' ? { querySelector: name => name === '.step-badge' ? badge : null } : null,
     querySelectorAll: selector => selector === '.step-title.shiny-text'
@@ -125,9 +246,9 @@ test('a root response completes its GEN group even when a model setup card is th
     getOrCreateProcessGroup: (_id, _allowComplete, received) => { assert.equal(received, info); return group; },
     getChatHistoryElementById: () => null,
     getOrCreateMessageContainer: () => assert.fail('response missed its GEN group'),
-    ensureChild: parent => { assert.equal(parent, group); return response = {}; },
+    document: { createElement: () => ({ classList: { add() {} }, getAttribute: () => null }), getElementById: () => null },
     preferencesStore: { detailMode: 'collapsed' }, _drawMessage: () => ({}),
-    setupCollapsible() {}, isMassRender: () => false,
+    setupCollapsible() {}, isMassRender: () => false, timeToMs: () => 0, _deferredGroupHeaders: null,
   });
   const text = source('webui/js/messages.js');
   vm.runInContext(section(text, 'export function drawMessageResponse(', 'export function drawMessageModelSetupGate(')

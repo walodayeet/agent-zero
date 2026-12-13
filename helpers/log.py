@@ -178,6 +178,7 @@ class LogItem:
                 content=content,
                 kvps=kvps,
                 update_progress=update_progress,
+                expected_item=self,
                 **kwargs,
             )
 
@@ -237,9 +238,12 @@ class Log:
         kvps: dict | None = None,
         update_progress: ProgressUpdate | None = None,
         id: Optional[str] = None,
+        *, expected_guid: str | None = None,
         **kwargs,
     ) -> LogItem:
         with self._lock:
+            if expected_guid is not None and self.guid != expected_guid:
+                raise RuntimeError("Chat changed before message admission")
             # add a minimal item to the log
             # Determine agent number from streaming agent
             agentno = 0
@@ -266,6 +270,7 @@ class Log:
             update_progress=update_progress,
             id=id,
             notify_state_monitor=False,
+            expected_item=item,
             **kwargs,
         )
 
@@ -282,6 +287,7 @@ class Log:
         update_progress: ProgressUpdate | None = None,
         id: Optional[str] = None,
         notify_state_monitor: bool = True,
+        expected_item: LogItem | None = None,
         **kwargs,
     ):
         # Capture the effective type for truncation without holding the lock during
@@ -323,6 +329,8 @@ class Log:
             if no < 0 or no >= len(self.logs):
                 return
             item = self.logs[no]
+            if expected_item is not None and item is not expected_item:
+                return
 
             if id is not None:
                 item.id = id

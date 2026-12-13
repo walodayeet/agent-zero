@@ -252,7 +252,7 @@ async def test_upload_endpoints_return_400_on_missing_files():
 
 
 @pytest.mark.asyncio
-async def test_message_api_rejects_empty_text_without_attachments():
+async def test_message_api_rejects_empty_text_without_attachments(monkeypatch):
     """An empty /api/message used to run a real turn on an empty user message."""
     import api.message as message_module
 
@@ -261,8 +261,8 @@ async def test_message_api_rejects_empty_text_without_attachments():
     request.content_type = "application/json"
     request.get_json.return_value = {"text": "   ", "context": "ctx-empty"}
 
-    context = MagicMock()
-    context.id = "ctx-empty"
+    context = MagicMock(id="ctx-empty")
+    monkeypatch.setitem(AgentContext._contexts, context.id, context)
 
     with patch.object(message_module.Message, "use_context", return_value=context), patch(
         "helpers.task_runtime.resume_wakes"
@@ -270,11 +270,11 @@ async def test_message_api_rejects_empty_text_without_attachments():
         response = await handler.process({}, request)
 
     assert response.status_code == 400
-    context.communicate.assert_not_called()
+    context.communicate_human.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_message_api_allows_attachments_only():
+async def test_message_api_allows_attachments_only(monkeypatch):
     import api.message as message_module
 
     handler = message_module.Message.__new__(message_module.Message)
@@ -282,20 +282,25 @@ async def test_message_api_allows_attachments_only():
     request.content_type = "application/json"
     request.get_json.return_value = {"text": "", "context": "ctx-file"}
 
-    context = MagicMock()
-    context.id = "ctx-file"
+    context = MagicMock(id="ctx-file")
+    monkeypatch.setitem(AgentContext._contexts, context.id, context)
 
     async def _hook(_point, *, agent=None, data=None):
         data["attachment_paths"] = ["/a0/usr/uploads/pic.png"]
 
+    task = MagicMock()
+    task.result = AsyncMock(return_value="accepted")
+    context.communicate_human.return_value = task
     with patch.object(message_module.Message, "use_context", return_value=context), patch(
         "helpers.task_runtime.resume_wakes"
     ), patch("helpers.extension.call_extensions_async", side_effect=_hook), patch.object(
         message_module.mq, "log_user_message"
     ):
-        context.communicate.return_value = None
         response = await handler.process({}, request)
 
-    # No EmptyMessage: the attachments-only message is accepted.
-    context.communicate.assert_called_once()
-    assert response == {"message": "Duplicate message ignored.", "context": "ctx-file"}
+    context.communicate_human.assert_called_once()
+    message = context.communicate_human.call_args.args[0]
+    assert message.message == ""
+    assert message.attachments == ["/a0/usr/uploads/pic.png"]
+    assert response == {"message": "accepted", "context": "ctx-file"}
+    task.result.assert_awaited_once()

@@ -24,6 +24,7 @@
 - Update this file whenever request payloads, authentication or CSRF requirements, response shapes, route side effects, or WebSocket event contracts change.
 - `ApiTerminateChat` is an `ApiHandler`.
 - `ApiTerminateChat` defines `process(...)`.
+- A concurrent replacement or active lifecycle operation returns HTTP 409. Deletion retains admission through callback and scheduler cleanup, removing only captured task IDs.
 - `ApiTerminateChat` defines `get_methods(...)`.
 - `ApiTerminateChat` defines `requires_auth(...)`.
 - `ApiTerminateChat` defines `requires_csrf(...)`.
@@ -33,7 +34,7 @@
 
 ## Key Concepts
 
-- Important called helpers/classes observed in the source: `AgentContext.use`, `AgentContext.remove`, `remove_chat`, `Response`, `PrintStyle.error`, `PrintStyle`, `json.dumps`.
+- Important helpers include `AgentContext.use`, `delete_chat`, scheduler task cleanup, `Response`, and `PrintStyle`.
 - Keep request/response, tool, or helper semantics documented here at the same time as source changes.
 
 ## Work Guidance

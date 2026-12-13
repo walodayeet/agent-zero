@@ -36,29 +36,31 @@ def test_turn_journal_compaction_keeps_recent_turns(tmp_path, monkeypatch):
 
 
 def test_load_chat_reports_incomplete_journal(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from helpers import persist_chat, settings
+    from helpers import persist_chat, settings, extension
+    from agent import AgentContext
+    from initialize import initialize_agent
 
     journal = tmp_path / "turn-journal.jsonl"
     monkeypatch.setattr(turn_journal, "_path", lambda _ctxid: journal)
     chat_file = tmp_path / "chat.json"
-    chat_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(extension, "call_extensions_sync", lambda *args, **kwargs: None)
     monkeypatch.setattr(persist_chat, "_get_chat_file_path", lambda _ctxid: str(chat_file))
-    monkeypatch.setattr(persist_chat.AgentContext, "get", staticmethod(lambda _ctxid: None))
     monkeypatch.setattr(persist_chat, "update_chat_index", lambda _ctx: None)
-    monkeypatch.setattr(persist_chat, "mark_chat_saved", lambda _ctx: None)
+    original = AgentContext(config=initialize_agent(), id="ctx")
+    persist_chat.save_tmp_chat(original)
+    AgentContext.remove("ctx")
+    real_get_settings = settings.get_settings
     monkeypatch.setattr(
         settings,
         "get_settings",
-        lambda: {"turn_journal_resume": "report"},
+        lambda: {**real_get_settings(), "turn_journal_resume": "report"},
     )
-    fake = SimpleNamespace(id="ctx", data={})
-    monkeypatch.setattr(persist_chat, "_deserialize_context", lambda _data: fake)
     turn_journal.append("ctx", "turn_start")
     turn_journal.append("ctx", "tool_start", tool="terminal")
 
     context = persist_chat.load_chat("ctx")
 
-    assert context is fake
+    assert context is not None and AgentContext.get("ctx") is context
     assert context.data["turn_journal_incomplete"] is True
     assert turn_journal.last_event("ctx")["event"] == "turn_resumed"
+    AgentContext.remove("ctx")

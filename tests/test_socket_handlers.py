@@ -41,6 +41,8 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.context = types.SimpleNamespace(id="target", paused=False, get_agent=lambda: None)
         self.context.communicate = Mock(return_value=types.SimpleNamespace(result=AsyncMock(return_value="answer")))
+        self.context.communicate_human = Mock(return_value=self.context.communicate.return_value)
+        self.context.log = types.SimpleNamespace(guid="socket-fixture", _lock=threading.RLock(), logs=[])
         self.contexts = {"target": self.context}
         contexts = self.contexts
 
@@ -53,7 +55,9 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
 
         self.module("werkzeug.wrappers", Response=Response)
         self.module("helpers.api", ApiHandler=ApiHandler, Request=object, Response=Response, Input=dict, Output=dict)
-        self.agent_context = Mock(get=lambda ctxid: contexts.get(ctxid))
+        self.agent_context = Mock(
+            get=lambda ctxid: contexts.get(ctxid), _contexts=contexts, _contexts_lock=threading.RLock(),
+        )
         self.module("agent", AgentContext=self.agent_context, UserMessage=lambda *args, **kw: types.SimpleNamespace(**kw),
                     _loop_timing_mark=lambda *args, **kw: None)
         self.app = object()
@@ -142,9 +146,17 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     def message_dependencies(self):
         self.module("helpers.files", get_abs_path=lambda *parts: str(Path(*parts)))
         self.extension = self.module("helpers.extension", call_extensions_async=AsyncMock())
-        self.queue = self.module("helpers.message_queue", log_user_message=Mock())
+        def log_message(context, text, attachments, message_id):
+            row = types.SimpleNamespace(type="user", id=message_id, content=text, kvps={"attachments": attachments})
+            context.log.logs.append(row)
+            return row
+
+        self.queue = self.module("helpers.message_queue", log_user_message=Mock(side_effect=log_message))
         self.module("helpers.security", safe_filename=lambda name: Path(name).name)
         self.module("helpers.defer", DeferredTask=object)
+        self.module("helpers.task_runtime", resume_wakes=Mock())
+        lifecycle = types.SimpleNamespace(operation=None)
+        self.module("helpers.persist_chat", _lifecycle_state=lambda _id: lifecycle)
         return self.load("api/message.py")
 
     async def test_message_socket_and_http_json_share_dispatch(self):
@@ -152,19 +164,19 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         args = {"context": "target", "text": "hello", "message_id": "msg-1"}
         result = await self.handler("socket/message.py").process(args)
         self.assertEqual(result, {"message": "answer", "context": "target"})
-        self.assertEqual(self.context.communicate.call_args.args[0].message, "hello")
+        self.assertEqual(self.context.communicate_human.call_args.args[0].message, "hello")
         request = types.SimpleNamespace(content_type="application/json", get_json=lambda: args)
         http = await module.Message(self.app, self.lock).process({}, request)
-        self.assertEqual(http, result)
-        self.assertEqual(self.extension.call_extensions_async.await_count, 2)
-        self.assertEqual(self.queue.log_user_message.call_count, 2)
+        self.assertEqual(http, {"message": "Duplicate message ignored.", "context": "target"})
+        self.assertEqual(self.extension.call_extensions_async.await_count, 1)
+        self.assertEqual(self.queue.log_user_message.call_count, 1)
 
     async def test_message_async_returns_acceptance(self):
         self.message_dependencies()
         self.load("api/message_async.py")
         result = await self.handler("socket/message_async.py").process({"context": "target", "text": "hello"})
         self.assertEqual(result, {"message": "Message received.", "context": "target"})
-        self.context.communicate.return_value.result.assert_not_awaited()
+        self.context.communicate_human.return_value.result.assert_not_awaited()
 
     async def test_message_keeps_multipart_uploads(self):
         module = self.message_dependencies()
@@ -173,7 +185,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(module.files, "get_abs_path", side_effect=lambda *parts: str(Path(folder) / "note.txt") if len(parts) > 1 else folder):
             await module.Message(self.app, self.lock).process({}, request)
             upload.save.assert_called_once_with(str(Path(folder) / "note.txt"))
-        self.assertEqual(self.context.communicate.call_args.args[0].attachments, ["/a0/usr/uploads/note.txt"])
+        self.assertEqual(self.context.communicate_human.call_args.args[0].attachments, ["/a0/usr/uploads/note.txt"])
 
     async def test_installer_reuses_git_update_and_index_logic(self):
         self.module("werkzeug.datastructures", FileStorage=object)
@@ -219,14 +231,14 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.contexts["scan-target"] = self.context
         self.module("helpers.guids", generate_id=lambda: "scan-target")
         self.module("helpers.message_queue", log_user_message=Mock())
-        persistence = self.module("helpers.persist_chat", remove_chat=Mock())
+        persistence = self.module("helpers.persist_chat", delete_chat=Mock())
         self.module("plugins._plugin_scan.helpers.prompt", build_prompt=lambda url, checks: "scan prompt")
         self.load("plugins/_plugin_scan/api/plugin_scan_run.py")
         handler = self.handler("plugins/_plugin_scan/socket/plugin_scan_run.py")
         result = await handler.process({"git_url": "https://example.test/plugin", "checks": ["structure"]})
         self.assertEqual(result["report"], "answer")
-        self.agent_context.remove.assert_called_once_with("scan-target")
-        persistence.remove_chat.assert_called_once_with("scan-target")
+        self.agent_context.remove.assert_not_called()
+        persistence.delete_chat.assert_called_once_with("scan-target", self.context)
         with self.assertRaises(SocketError):
             await handler.process({})
 

@@ -1,6 +1,7 @@
 from agent import AgentContext
 from helpers.api import ApiHandler, Request, Response
-from helpers.persist_chat import remove_chat
+from helpers import persist_chat
+from helpers.persist_chat import delete_chat
 from helpers.print_style import PrintStyle
 import json
 
@@ -36,28 +37,33 @@ class ApiTerminateChat(ApiHandler):
 
             # Check if context exists
             context = AgentContext.use(context_id)
-            if not context:
+            if context is None:
                 return Response(
                     '{"error": "Chat context not found"}',
                     status=404,
                     mimetype="application/json"
                 )
 
-            # Cancel any bound scheduler tasks
-            from helpers.task_scheduler import TaskScheduler
-            scheduler = TaskScheduler.get()
-            scheduler.cancel_tasks_by_context(context.id, terminate_thread=True)
+            try:
+                lifecycle = persist_chat.begin_lifecycle(context.id, context)
+            except persist_chat.LifecycleConflict:
+                return Response('{"error": "Chat changed during deletion"}', status=409, mimetype="application/json")
+            try:
+                # Cancel any bound scheduler tasks
+                from helpers.task_scheduler import TaskScheduler
+                scheduler = TaskScheduler.get()
+                task_ids = [task.uuid for task in scheduler.get_tasks_by_context_id(context.id)]
+                scheduler.cancel_tasks_by_context(context.id, terminate_thread=True)
 
-            # Stop processing and reset context
-            context.reset()
+                # Stop processing and delete the expected chat context.
+                if not delete_chat(context.id, context, reset=True, lifecycle=lifecycle):
+                    return Response('{"error": "Chat changed during deletion"}', status=409, mimetype="application/json")
 
-            # Delete the chat context
-            AgentContext.remove(context.id)
-            remove_chat(context.id)
-
-            await scheduler.reload()
-            for task in scheduler.get_tasks_by_context_id(context.id):
-                await scheduler.remove_task_by_uuid(task.uuid)
+                await scheduler.reload()
+                for task_id in task_ids:
+                    await scheduler.remove_task_by_uuid(task_id)
+            finally:
+                persist_chat.end_lifecycle(lifecycle)
 
             from helpers.state_monitor_integration import mark_dirty_all
             mark_dirty_all(reason="api.api_terminate_chat.ApiTerminateChat")

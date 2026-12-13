@@ -3,14 +3,17 @@ import threading
 import uuid
 from typing import TYPE_CHECKING
 from helpers import files, guids
+from helpers.message_admission import MessageAdmission
 
 if TYPE_CHECKING:
-    from agent import AgentContext
+    from agent import AgentContext, UserMessage
+    from helpers.log import LogItem
 
 from helpers.print_style import PrintStyle
 
 QUEUE_KEY = "message_queue"
 QUEUE_SEQ_KEY = "message_queue_seq"
+_QUEUE_CLEAR_GENERATION = "_message_queue_clear_generation"
 UPLOAD_FOLDER = files.get_abs_path("usr/uploads")
 
 
@@ -49,27 +52,22 @@ def _sync_output(context: "AgentContext"):
     # item) until the *next* mutation happened to re-sync it.
     with _queue_lock:
         queue = list(context.get_data(QUEUE_KEY) or [])
-    # Truncate text for frontend display
-    truncated = []
-    for item in queue:
-        # Tolerate a malformed entry instead of raising: `_sync_output` runs on
-        # every queue mutation, so one item without "text" (a hand-written state
-        # file, an older schema) used to break the whole sync and every caller that
-        # followed it — including the drain that had already popped the item.
-        if not isinstance(item, dict):
-            continue
-        text = item.get("text")
-        text = text if isinstance(text, str) else ""
-        attachments = item.get("attachments")
-        attachments = attachments if isinstance(attachments, list) else []
-        truncated.append({
-            "id": item.get("id") or "",
-            "seq": item.get("seq", 0) or 0,
-            "text": f"{text[:100]}..." if len(text) > 100 else text,
-            "attachments": [str(a).split("/")[-1] for a in attachments],
-            "attachment_count": len(attachments),
-        })
-    context.set_output_data(QUEUE_KEY, truncated)
+        truncated = []
+        for item in queue:
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            text = text if isinstance(text, str) else ""
+            attachments = item.get("attachments")
+            attachments = attachments if isinstance(attachments, list) else []
+            truncated.append({
+                "id": item.get("id") or "",
+                "seq": item.get("seq", 0) or 0,
+                "text": f"{text[:100]}..." if len(text) > 100 else text,
+                "attachments": [str(a).split("/")[-1] for a in attachments],
+                "attachment_count": len(attachments),
+            })
+        context.set_output_data(QUEUE_KEY, truncated)
 
 
 def add(
@@ -136,8 +134,10 @@ def add(
 
 def clear(context: "AgentContext") -> None:
     """Drop the whole queue (used when a chat is reset)."""
-    context.set_data(QUEUE_KEY, [])
-    context.set_output_data(QUEUE_KEY, [])
+    with _queue_lock:
+        context.set_data(_QUEUE_CLEAR_GENERATION, (context.get_data(_QUEUE_CLEAR_GENERATION) or 0) + 1)
+        context.set_data(QUEUE_KEY, [])
+        context.set_output_data(QUEUE_KEY, [])
 
 
 def remove(context: "AgentContext", item_id: str | None = None) -> int:
@@ -148,9 +148,7 @@ def remove(context: "AgentContext", item_id: str | None = None) -> int:
     single click on such a row used to wipe the entire queue.
     """
     if item_id is None:
-        with _queue_lock:
-            context.set_data(QUEUE_KEY, [])
-            context.set_output_data(QUEUE_KEY, [])
+        clear(context)
         return 0
     if not isinstance(item_id, str) or not item_id.strip():
         # Nothing identifiable to remove: leave the queue untouched.
@@ -205,7 +203,8 @@ def log_user_message(
     attachment_paths: list[str],
     message_id: str | None = None,
     source: str = "",
-):
+    *, expected_guid: str | None = None,
+) -> "LogItem":
     """Log user message to console and UI. Used by message API and queue processing."""
     # Prepare attachment filenames for logging
     attachment_filenames = (
@@ -225,18 +224,21 @@ def log_user_message(
         for filename in attachment_filenames:
             PrintStyle(font_color="white", padding=False).print(f"- {filename}")
     
-    # Log to UI
-    context.log.log(
+    # Log to UI.
+    log_options = {} if expected_guid is None else {"expected_guid": expected_guid}
+    return context.log.log(
         type="user",
         heading="",
         content=message,
         kvps={"attachments": attachment_filenames},
         id=message_id,
+        **log_options,
     )
 
 
-def send_message(context: "AgentContext", item: dict, source: str = " (from queue)"):
-    """Send a single queued message (log + communicate)."""
+def _send_queued_item(context: "AgentContext", item: dict, admission: MessageAdmission,
+                      clear_generation: int | None) -> None:
+    """Send one previously popped item."""
     from agent import UserMessage  # Import here to avoid circular import
 
     # The caller has already popped this entry, so a malformed payload must not
@@ -255,32 +257,51 @@ def send_message(context: "AgentContext", item: dict, source: str = " (from queu
     # it, so a queue drain that retried the same item produced a second log row and
     # a second turn instead of being recognised as the same message.
     msg_id = str(item.get("id") or uuid.uuid4())
+    _dispatch_queued(context, UserMessage(message, attachments, id=msg_id), [item], " (from queue)",
+                     admission, clear_generation)
+
+
+def _dispatch_queued(context: "AgentContext", message: "UserMessage", items: list,
+                     source: str, admission: MessageAdmission, clear_generation: int | None) -> None:
     try:
-        log_user_message(context, message, attachments, message_id=msg_id, source=source)
-        context.communicate(UserMessage(message, attachments, id=msg_id))
-    except Exception:
-        # The caller already popped this item; a dispatch failure used to lose it
-        # silently (empty queue, orphan user row, no retry). Put it back in front
-        # and re-raise so the caller can report the failure.
-        with _queue_lock:
-            current = list(context.get_data(QUEUE_KEY) or [])
-            context.set_data(QUEUE_KEY, [item] + current)
-        _sync_output(context)
+        admission.check_current()
+        row = log_user_message(
+            context, message.message, message.attachments, message_id=message.id, source=source,
+            expected_guid=admission.guid,
+        )
+        admission.dispatch(message, row, context.communicate_human)
+    except BaseException:
+        # Requeue only a rejected send on the same, uncleared queue. A post-start
+        # extension failure does not revoke an admitted send.
+        if not admission.committed and admission.is_current(require_idle=False):
+            with _queue_lock:
+                if (
+                    context.get_data(_QUEUE_CLEAR_GENERATION) == clear_generation
+                    and context.log.guid == admission.guid
+                ):
+                    current = list(context.get_data(QUEUE_KEY) or [])
+                    context.set_data(QUEUE_KEY, items + current)
+                    _sync_output(context)
         raise
+
+
+def send_selected(context: "AgentContext", item_id: str | None = None) -> dict | None:
+    """Pop and admit one item, returning it only when admission succeeds."""
+    admission = MessageAdmission(context, context.log.guid, None)
+    admission.check_current()
+    with _queue_lock:
+        if context.log.guid != admission.guid:
+            raise RuntimeError("Chat changed before message admission")
+        clear_generation = context.get_data(_QUEUE_CLEAR_GENERATION)
+        item = pop_item(context, item_id) if item_id else pop_first(context)
+    if item is not None:
+        _send_queued_item(context, item, admission, clear_generation)
+    return item
 
 
 def send_next(context: "AgentContext") -> bool:
     """Send next queued message. Returns True if sent, False if queue empty."""
-    if not has_queue(context):
-        return False
-    item = pop_first(context)
-    # `if item:` discarded a falsy-but-present entry (`{}`, `0`, `""`): it had
-    # already been popped, so the message was lost and the caller was told
-    # "queue empty". Guard on the pop result instead.
-    if item is None:
-        return False
-    send_message(context, item)
-    return True
+    return send_selected(context) is not None
 
 
 def send_all_aggregated(context: "AgentContext") -> int:
@@ -293,7 +314,12 @@ def send_all_aggregated(context: "AgentContext") -> int:
     # Snapshot under the lock and remove in one step, so a concurrent add cannot
     # be swept into this batch (and so the snapshot is what we put back on
     # failure).
+    admission = MessageAdmission(context, context.log.guid, None)
+    admission.check_current()
     with _queue_lock:
+        if context.log.guid != admission.guid:
+            raise RuntimeError("Chat changed before message admission")
+        clear_generation = context.get_data(_QUEUE_CLEAR_GENERATION)
         items = list(context.get_data(QUEUE_KEY) or [])
         context.set_data(QUEUE_KEY, [])
     _sync_output(context)
@@ -328,18 +354,6 @@ def send_all_aggregated(context: "AgentContext") -> int:
         # without a turn avoids an empty message that the model has to interpret.
         return len(items)
 
-    msg_id = str(uuid.uuid4())
-    try:
-        log_user_message(context, text, attachments, message_id=msg_id, source=" (queued batch)")
-        context.communicate(UserMessage(text, attachments, id=msg_id))
-    except Exception:
-        # Pop-before-dispatch lost the whole batch on any raise (killed context,
-        # dispatch error): the queue was already empty and the user row was
-        # already logged, so the messages were gone with no retry. Put them back,
-        # ahead of anything queued in the meantime, and let the caller see it.
-        with _queue_lock:
-            current = list(context.get_data(QUEUE_KEY) or [])
-            context.set_data(QUEUE_KEY, items + current)
-        _sync_output(context)
-        raise
+    message = UserMessage(text, attachments, id=str(uuid.uuid4()))
+    _dispatch_queued(context, message, items, " (queued batch)", admission, clear_generation)
     return len(items)
