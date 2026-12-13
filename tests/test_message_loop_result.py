@@ -37,6 +37,7 @@ class FakeAgent:
             return f"stopped at {kwargs['limit']}"
         return {
             "fw.msg_misformat.md": "misformatted",
+            "fw.msg_duplicate_tool_ids.md": "duplicate tool IDs",
             "fw.msg_empty_response.md": "empty",
             "fw.msg_repeat.md": "repeat",
             "fw.msg_repeat_response.md": "Repeated response detected. Retrying.",

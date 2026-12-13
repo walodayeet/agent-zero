@@ -21,6 +21,7 @@ class StopUnusableResponseLoop(Extension):
             return
         if message not in {
             self.agent.read_prompt("fw.msg_misformat.md"),
+            self.agent.read_prompt("fw.msg_duplicate_tool_ids.md"),
             self.agent.read_prompt("fw.msg_repeat.md"),
             self.agent.read_prompt("fw.msg_empty_response.md"),
             self.agent.read_prompt("fw.msg_reasoning_only.md"),

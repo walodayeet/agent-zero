@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import os
+import threading
 from typing import Any, AsyncIterator, Iterator, Optional
 
 from helpers import images, responses_history
@@ -17,19 +18,21 @@ from helpers.responses_tools import project_system_prompt
 
 
 _LITELLM_MODULE: Any = None
+_LITELLM_IMPORT_LOCK = threading.Lock()
+
+
+def _import_litellm() -> Any:
+    import litellm as _module
+    return _module
 
 
 def _litellm() -> Any:
-    """Import LiteLLM on first transport use.
-
-    Importing litellm dominates cold start (~2s of a ~3.7s framework import), so
-    the module is resolved lazily instead of at import time.
-    """
+    """Import LiteLLM once, including concurrent post-ready warm-up."""
     global _LITELLM_MODULE
     if _LITELLM_MODULE is None:
-        import litellm as _module
-
-        _LITELLM_MODULE = _module
+        with _LITELLM_IMPORT_LOCK:
+            if _LITELLM_MODULE is None:
+                _LITELLM_MODULE = _import_litellm()
     return _LITELLM_MODULE
 
 
@@ -40,6 +43,26 @@ def warmup() -> None:
     user message from paying it while the model is already streaming.
     """
     _litellm()
+
+
+def warm_after_ready() -> threading.Thread:
+    """Import LiteLLM in a daemon thread after the server reports healthy."""
+    def _run() -> None:
+        import time
+        from helpers.print_style import PrintStyle
+
+        start = time.perf_counter()
+        try:
+            _litellm()
+            PrintStyle().print(f"[startup] litellm warm done +{time.perf_counter()-start:.2f}s")
+        except Exception as exc:
+            name = type(exc).__name__
+            name = name if name.isidentifier() and len(name) <= 100 else "Exception"
+            PrintStyle().warning(f"[startup] litellm warm failed stage=import type={name}")
+
+    thread = threading.Thread(target=_run, name="a0-litellm-warm", daemon=True)
+    thread.start()
+    return thread
 
 
 def _gate_llm_call(kwargs: dict[str, Any]) -> None:
@@ -743,10 +766,18 @@ class ChatCompletionsTransport:
 
     @classmethod
     def output_items(cls, tool_calls: Any) -> list[dict[str, Any]]:
+        calls = _as_list(tool_calls)
+        reserved = {str(value) for call in calls if (value := _get_value(call, "id"))}
         items = []
-        for index, tool_call in enumerate(_as_list(tool_calls)):
+        for index, tool_call in enumerate(calls):
             item = cls.function_call_item(tool_call, fallback_index=index)
             if item:
+                if not _get_value(tool_call, "id"):
+                    fallback = item["call_id"]
+                    while fallback in reserved:
+                        fallback += "_"
+                    item["id"] = item["call_id"] = fallback
+                    reserved.add(fallback)
                 items.append(item)
         return items
 
