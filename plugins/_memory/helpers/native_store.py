@@ -77,6 +77,7 @@ class NativeStore:
         self.cache = Path(cache) if cache else None
         self._volatile_cache = {}
         self._lock = threading.RLock()
+        self._write_fence = threading.Lock()
         self._revision = None
         if self.cache:
             self.cache.mkdir(parents=True, exist_ok=True)
@@ -188,8 +189,14 @@ class NativeStore:
         conn.executemany(sql, rows)
 
     def put(self, docs, *, replace=False, delete_ids=()):
+        if getattr(self, "_knowledge_import_retired", False):
+            raise RuntimeError("Memory store was reloaded; retry the operation")
         vectors = self._embeddings(docs)
-        with closing(self._connect()) as conn, conn:
+        # The fence is shared with retirement, so the flag cannot flip between
+        # this check and the commit made when the connection context exits.
+        with self._write_fence, closing(self._connect()) as conn, conn:
+            if getattr(self, "_knowledge_import_retired", False):
+                raise RuntimeError("Memory store was reloaded; retry the operation")
             conn.execute("BEGIN IMMEDIATE")
             self._check_model(conn)
             dimension = conn.execute("SELECT length(vector)/4 FROM docs LIMIT 1").fetchone()
@@ -208,7 +215,11 @@ class NativeStore:
         await asyncio.to_thread(self._delete, ids)
 
     def _delete(self, ids):
-        with closing(self._connect()) as conn, conn:
+        if getattr(self, "_knowledge_import_retired", False):
+            raise RuntimeError("Memory store was reloaded; retry the operation")
+        with self._write_fence, closing(self._connect()) as conn, conn:
+            if getattr(self, "_knowledge_import_retired", False):
+                raise RuntimeError("Memory store was reloaded; retry the operation")
             conn.execute("BEGIN IMMEDIATE")
             self._check_model(conn)
             conn.executemany("DELETE FROM docs WHERE id=?", [(key,) for key in ids])

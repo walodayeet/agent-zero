@@ -1,9 +1,12 @@
 import asyncio
+import concurrent.futures
 import json
 import os
+import threading
 from pathlib import Path
 import re
 from typing import Any
+import weakref
 
 from helpers import guids
 from helpers.print_style import PrintStyle
@@ -17,6 +20,204 @@ from enum import Enum
 from agent import Agent, AgentContext
 import models
 from simpleeval import simple_eval
+
+
+_INDEX_LOCK = threading.Lock()
+_IMPORT_STATE_LOCK = threading.Lock()
+_PENDING_IMPORTS: dict[str, list[concurrent.futures.Future]] = {}
+_RELOAD_GENERATION = 0
+
+
+class _InitLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+
+_INDEX_INIT_LOCKS: "weakref.WeakValueDictionary[str, _InitLock]" = weakref.WeakValueDictionary()
+
+
+def _index_init_lock(memory_subdir: str) -> _InitLock:
+    with _INDEX_LOCK:
+        holder = _INDEX_INIT_LOCKS.get(memory_subdir)
+        if holder is None:
+            holder = _InitLock()
+            _INDEX_INIT_LOCKS[memory_subdir] = holder
+        return holder
+
+
+async def _wait_for_reload(db: "NativeStore"):
+    promise = getattr(db, "_knowledge_reload_future", None)
+    if promise is not None and not promise.done():
+        try:
+            await asyncio.shield(asyncio.wrap_future(promise))
+        except asyncio.CancelledError:
+            if not promise.cancelled():
+                raise
+        except Exception:
+            pass
+
+
+async def _wait_pending_imports(memory_subdir: str) -> int:
+    while True:
+        # Snapshot generation and pending futures atomically. A hook that runs
+        # after this snapshot bumps the generation, so the caller's publication
+        # or claim is rejected and it re-enters this wait for the new pending.
+        with _IMPORT_STATE_LOCK:
+            generation = _RELOAD_GENERATION
+            pending = [f for f in _PENDING_IMPORTS.get(memory_subdir, []) if not f.done()]
+        if not pending:
+            with _IMPORT_STATE_LOCK:
+                remaining = [f for f in _PENDING_IMPORTS.get(memory_subdir, []) if not f.done()]
+                if remaining:
+                    continue
+                _PENDING_IMPORTS.pop(memory_subdir, None)
+            return generation
+        for future in pending:
+            try:
+                await asyncio.shield(asyncio.wrap_future(future))
+            except asyncio.CancelledError:
+                if not future.cancelled():
+                    raise
+            except Exception:  # noqa: BLE001 - keep the failure visible without content
+                PrintStyle.warning(f"Pending memory import failed for '{memory_subdir}'")
+
+
+def _retire_store(db: "NativeStore"):
+    fence = getattr(db, "_write_fence", None)
+    if fence is None:
+        with _IMPORT_STATE_LOCK:
+            fence = getattr(db, "_write_fence", None)
+            if fence is None:
+                fence = db._write_fence = threading.Lock()
+    with fence:
+        db._knowledge_import_retired = True
+
+
+def _knowledge_retired(db: "NativeStore") -> bool:
+    return bool(getattr(db, "_knowledge_import_retired", False))
+
+
+def _knowledge_ready(db: "NativeStore") -> bool:
+    with _IMPORT_STATE_LOCK:
+        future = getattr(db, "_knowledge_import_future", None)
+        return bool(future is not None and future.done())
+
+
+def _reload_generation() -> int:
+    with _IMPORT_STATE_LOCK:
+        return _RELOAD_GENERATION
+
+
+def _claim_knowledge_import(db: "NativeStore", dirs: list[str], generation: int):
+    """Return ready/noop/follower/leader/retry under the short state lock."""
+    with _IMPORT_STATE_LOCK:
+        if generation != _RELOAD_GENERATION:
+            return "retry", None
+        future = getattr(db, "_knowledge_import_future", None)
+        if future is not None:
+            if future.done():
+                return "ready", future
+            return "follower", future
+        if getattr(db, "_knowledge_import_retired", False):
+            return "noop", None
+        if not dirs:
+            # No-dir callers cannot claim readiness: a later agent may have
+            # configured knowledge folders for this same shared store.
+            return "noop", None
+        future = concurrent.futures.Future()
+        db._knowledge_import_future = future
+        return "leader", future
+
+
+async def _ensure_knowledge_import(
+    db: "NativeStore",
+    memory_subdir: str,
+    log_item: LogItem | None,
+    knowledge_subdirs: list[str] | None,
+    generation: int,
+):
+    """Single-flight knowledge import shared by callers and event loops."""
+    dirs = list(knowledge_subdirs or [])
+    kind, future = _claim_knowledge_import(db, dirs, generation)
+    if kind == "retry":
+        return False
+    if kind in ("ready", "noop"):
+        return True
+    if kind == "follower":
+        try:
+            await asyncio.shield(asyncio.wrap_future(future))
+        except Exception:
+            if _knowledge_retired(db):
+                return True  # the caller re-checks the current store
+            raise
+        return True
+
+    async def _import():
+        await Memory(db=db, memory_subdir=memory_subdir).preload_knowledge(
+            log_item, dirs, memory_subdir
+        )
+
+    task = asyncio.ensure_future(_import())
+    db._knowledge_import_task = task
+
+    def _resolve(done: "asyncio.Future"):
+        if done.cancelled():
+            error: BaseException | None = asyncio.CancelledError()
+        else:
+            error = done.exception()
+        with _IMPORT_STATE_LOCK:
+            if error is not None and getattr(db, "_knowledge_import_future", None) is future:
+                db._knowledge_import_future = None
+            if getattr(db, "_knowledge_import_task", None) is task:
+                db._knowledge_import_task = None
+        if error is None:
+            future.set_result(None)
+        elif isinstance(error, asyncio.CancelledError):
+            future.cancel()
+        else:
+            future.set_exception(error)
+
+    task.add_done_callback(_resolve)
+    try:
+        await asyncio.shield(task)
+    except Exception:
+        if _knowledge_retired(db):
+            return True  # superseded by reload; caller re-checks the store
+        raise
+    return True
+
+def _publish_store(memory_subdir: str, db: "NativeStore", generation: int) -> bool:
+    with _IMPORT_STATE_LOCK:
+        if generation != _RELOAD_GENERATION:
+            return False
+        db._generation = generation
+        Memory.index[memory_subdir] = db
+        return True
+
+
+def _published_store(memory_subdir: str, generation: int) -> "NativeStore | None":
+    with _IMPORT_STATE_LOCK:
+        if generation != _RELOAD_GENERATION:
+            return None
+        db = Memory.index.get(memory_subdir)
+        if db is None:
+            return None
+        if getattr(db, "_generation", None) != generation:
+            if Memory.index.get(memory_subdir) is db:
+                del Memory.index[memory_subdir]
+            return None
+        return db
+
+
+def _store_is_current(db: "NativeStore", memory_subdir: str, generation: int) -> bool:
+    with _IMPORT_STATE_LOCK:
+        return (
+            generation == _RELOAD_GENERATION
+            and Memory.index.get(memory_subdir) is db
+            and getattr(db, "_generation", None) == generation
+        )
 
 
 class Memory:
@@ -36,30 +237,46 @@ class Memory:
     @staticmethod
     async def get(agent: Agent):
         memory_subdir = get_agent_memory_subdir(agent)
-        if Memory.index.get(memory_subdir) is None:
-            log_item = agent.context.log.log(
-                type="util",
-                heading=f"Initializing VectorDB in '/{memory_subdir}'",
+        while True:
+            generation = await _wait_pending_imports(memory_subdir)
+            db = _published_store(memory_subdir, generation)
+            log_item = None
+            if db is None:
+                holder = _index_init_lock(memory_subdir)
+                with holder.lock:
+                    db = _published_store(memory_subdir, generation)
+                    if db is None:
+                        log_item = agent.context.log.log(
+                            type="util",
+                            heading=f"Initializing VectorDB in '/{memory_subdir}'",
+                        )
+                        db, _created = Memory.initialize(
+                            log_item,
+                            Memory._get_embedding_config(agent),
+                            memory_subdir,
+                            False,
+                        )
+                        if not _publish_store(memory_subdir, db, generation):
+                            continue
+            wrap = Memory(db=db, memory_subdir=memory_subdir)
+            if _knowledge_retired(db):
+                await _wait_for_reload(db)
+                continue
+            if _knowledge_ready(db):
+                if _store_is_current(db, memory_subdir, generation):
+                    return wrap
+                continue
+            dirs = get_knowledge_subdirs_by_memory_subdir(
+                memory_subdir, [*(agent.config.knowledge_subdirs or [])]
             )
-            db, created = Memory.initialize(
-                log_item,
-                Memory._get_embedding_config(agent),
-                memory_subdir,
-                False,
+            fresh = await _ensure_knowledge_import(
+                db, memory_subdir, log_item, dirs, generation
             )
-            Memory.index[memory_subdir] = db
-            wrap = Memory(db, memory_subdir=memory_subdir)
-            knowledge_subdirs = get_knowledge_subdirs_by_memory_subdir(
-                memory_subdir, agent.config.knowledge_subdirs or []
-            )
-            if knowledge_subdirs:
-                await wrap.preload_knowledge(log_item, knowledge_subdirs, memory_subdir)
+            if not fresh:
+                continue
+            if not _store_is_current(db, memory_subdir, generation):
+                continue
             return wrap
-        else:
-            return Memory(
-                db=Memory.index[memory_subdir],
-                memory_subdir=memory_subdir,
-            )
 
     @staticmethod
     async def get_by_subdir(
@@ -67,34 +284,108 @@ class Memory:
         log_item: LogItem | None = None,
         preload_knowledge: bool = True,
     ):
-        if not Memory.index.get(memory_subdir):
-            import initialize
+        while True:
+            generation = await _wait_pending_imports(memory_subdir)
+            db = _published_store(memory_subdir, generation)
+            agent_config = None
+            if db is None:
+                holder = _index_init_lock(memory_subdir)
+                with holder.lock:
+                    db = _published_store(memory_subdir, generation)
+                    if db is None:
+                        import initialize
 
-            agent_config = initialize.initialize_agent()
-            model_config = Memory._get_embedding_config()
-            db, _created = Memory.initialize(
-                log_item=log_item,
-                model_config=model_config,
-                memory_subdir=memory_subdir,
-                in_memory=False,
+                        agent_config = initialize.initialize_agent()
+                        model_config = Memory._get_embedding_config()
+                        db, _created = Memory.initialize(
+                            log_item=log_item,
+                            model_config=model_config,
+                            memory_subdir=memory_subdir,
+                            in_memory=False,
+                        )
+                        if not _publish_store(memory_subdir, db, generation):
+                            continue
+            wrap = Memory(db=db, memory_subdir=memory_subdir)
+            if _knowledge_retired(db):
+                await _wait_for_reload(db)
+                continue
+            if not preload_knowledge or _knowledge_ready(db):
+                if _store_is_current(db, memory_subdir, generation):
+                    return wrap
+                continue
+            if agent_config is None:
+                import initialize
+
+                agent_config = initialize.initialize_agent()
+            dirs = get_knowledge_subdirs_by_memory_subdir(
+                memory_subdir, [*(agent_config.knowledge_subdirs or [])]
             )
-            wrap = Memory(db, memory_subdir=memory_subdir)
-            if preload_knowledge:
-                knowledge_subdirs = get_knowledge_subdirs_by_memory_subdir(
-                    memory_subdir, agent_config.knowledge_subdirs or []
-                )
-                if knowledge_subdirs:
-                    await wrap.preload_knowledge(
-                        log_item, knowledge_subdirs, memory_subdir
-                    )
-            Memory.index[memory_subdir] = db
-        return Memory(db=Memory.index[memory_subdir], memory_subdir=memory_subdir)
+            fresh = await _ensure_knowledge_import(
+                db, memory_subdir, log_item, dirs, generation
+            )
+            if not fresh:
+                continue
+            if not _store_is_current(db, memory_subdir, generation):
+                continue
+            return wrap
 
     @staticmethod
     async def reload(agent: Agent):
         memory_subdir = get_agent_memory_subdir(agent)
-        if Memory.index.get(memory_subdir):
-            del Memory.index[memory_subdir]
+        db = Memory.index.get(memory_subdir)
+        if db is None:
+            return await Memory.get(agent)
+
+        # One reload owns a store; concurrent reloads join its promise.
+        owner = False
+        with _IMPORT_STATE_LOCK:
+            promise = getattr(db, "_knowledge_reload_future", None)
+            if promise is None or promise.done():
+                promise = concurrent.futures.Future()
+                db._knowledge_reload_future = promise
+                owner = True
+        if not owner:
+            try:
+                await asyncio.shield(asyncio.wrap_future(promise))
+            except asyncio.CancelledError:
+                if not promise.cancelled():
+                    raise
+            except Exception:
+                pass
+            return await Memory.get(agent)
+
+        error: BaseException | None = None
+        try:
+            # Stop new claims, then wait for the in-flight import before
+            # dropping the store. No lock is held across the await.
+            if Memory.index.get(memory_subdir) is db:
+                _retire_store(db)
+            future = getattr(db, "_knowledge_import_future", None)
+            if future is not None and not future.done():
+                try:
+                    await asyncio.shield(asyncio.wrap_future(future))
+                except asyncio.CancelledError:
+                    if not future.cancelled():
+                        with _IMPORT_STATE_LOCK:
+                            if Memory.index.get(memory_subdir) is db:
+                                db._knowledge_import_retired = False
+                        raise
+                except Exception:
+                    pass
+            with _IMPORT_STATE_LOCK:
+                if Memory.index.get(memory_subdir) is db:
+                    del Memory.index[memory_subdir]
+        except BaseException as exc:  # noqa: BLE001 - resolve waiters in finally
+            error = exc
+            raise
+        finally:
+            if not promise.done():
+                if error is None:
+                    promise.set_result(None)
+                elif isinstance(error, asyncio.CancelledError):
+                    promise.cancel()
+                else:
+                    promise.set_exception(error)
         return await Memory.get(agent)
 
     @staticmethod
@@ -422,8 +713,17 @@ def get_custom_knowledge_subdir_abs(agent: Agent) -> str:
 
 
 def reload():
-    # clear the memory index, this will force all DBs to reload
-    Memory.index = {}
+    # Detach the shared map under a short lock; any in-flight import is kept as
+    # a pending future so the next get/import for that subdir waits for it
+    # instead of publishing a new index underneath it. No I/O while locked.
+    with _IMPORT_STATE_LOCK:
+        global _RELOAD_GENERATION
+        _RELOAD_GENERATION += 1
+        for memory_subdir, db in list(Memory.index.items()):
+            future = getattr(db, "_knowledge_import_future", None)
+            if future is not None and not future.done():
+                _PENDING_IMPORTS.setdefault(memory_subdir, []).append(future)
+        Memory.index = {}
 
 
 def _normalize_memory_match_text(value: str) -> str:
