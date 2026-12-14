@@ -13,6 +13,23 @@ from plugins._browser.helpers import sandbox as browser_sandbox
 from plugins._browser.sandbox import runtime as browser_runtime
 
 
+def test_native_chromium_discovery_uses_installed_browser_or_newest_usable_revision(tmp_path, monkeypatch):
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
+    monkeypatch.setattr(browser_sandbox.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "chromium" else None)
+    assert browser_sandbox._local_chromium_executable() == "/usr/bin/chromium"
+
+    monkeypatch.setattr(browser_sandbox.shutil, "which", lambda _name: None)
+    for revision, mode in ((99, 0o700), (100, 0o700), (101, 0o600)):
+        executable = tmp_path / f"chromium-{revision}" / "chrome-linux64" / "chrome"
+        executable.parent.mkdir(parents=True)
+        executable.touch(mode=mode)
+    assert browser_sandbox._local_chromium_executable() == str(tmp_path / "chromium-100/chrome-linux64/chrome")
+
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+    with pytest.raises(browser_sandbox.RepairableException, match="Native Browser requires Chromium"):
+        browser_sandbox._local_chromium_executable()
+
+
 @pytest.mark.asyncio
 async def test_host_runtime_uses_existing_profile_and_executable_without_profile_mutations(tmp_path, monkeypatch):
     profile = tmp_path / "profile"

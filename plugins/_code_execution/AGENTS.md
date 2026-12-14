@@ -32,7 +32,7 @@
 - Local sessions must synchronously release their owned process when discarded.
 - The `input` tool logs a prefix-free `icon://keyboard Using tool 'input'` heading and forwards keyboard input through the code execution tool and its log.
 - The tool's `allow_running` flag is framework-set (for example by the `input` tool's terminal dispatch); it is not a model-facing arg and stays undocumented in prompts.
-- Keep `destination=default` isolated through registered destination extensions. Guide ordinary work to a sandbox and reserve `local` for tasks requiring direct access to the running framework or its operating system. Connected-host routing reuses the authenticated connector transport.
+- Keep `destination=default` isolated through registered destination extensions and fail closed when no sandbox is available (never silently fall back to local). Guide ordinary work to a sandbox when one is offered; without one, ordinary authorized work uses an explicit listed `destination=local` on this host in an authorized workspace and is not isolated. Local availability does not grant permission; authorized repository or service actions remain possible. Treat a legacy SSH setting as deliberately disabling local execution. Connected-host routing reuses the authenticated connector transport.
 - Key persistent sessions by destination and session id so output, input, and reset cannot cross execution boundaries.
 - Do not hardcode secrets or local user paths.
 - Direct local POSIX Python snippets run IPython with the framework's `sys.executable`; Windows and sandbox sessions use the target's `ipython` command.

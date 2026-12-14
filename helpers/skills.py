@@ -1186,30 +1186,6 @@ def get_loaded_skill_names(agent: Agent | None) -> list[str]:
     return legacy_names
 
 
-def _invalidate_tool_schema_cache(agent: Agent) -> None:
-    """A skill load changes which skill-bound tools are advertised.
-
-    The tool-schema cache is keyed on prompt/policy inputs; a loaded-skill
-    change must drop it (and the per-turn signature memo) or the next model
-    call reuses the pre-load, tool-less schema.
-    """
-    try:
-        from helpers import responses_tools
-    except Exception:
-        return
-    data = getattr(agent, "data", None)
-    if isinstance(data, dict):
-        data.pop(responses_tools.TOOL_SCHEMA_CACHE_KEY, None)
-    try:
-        responses_tools._GLOBAL_TOOL_CACHE.clear()
-    except Exception:
-        pass
-    try:
-        agent._a0_tool_schema_signature = None
-    except Exception:
-        pass
-
-
 def set_loaded_skill_names(agent: Agent | None, skill_names: Any) -> list[str]:
     names = _normalize_loaded_skill_names(skill_names)[-MAX_ACTIVE_SKILLS:]
     if not agent:
@@ -1221,13 +1197,11 @@ def set_loaded_skill_names(agent: Agent | None, skill_names: Any) -> list[str]:
         data = getattr(agent, "data", None)
         if isinstance(data, dict):
             data.pop(AGENT_DATA_NAME_LOADED_SKILLS, None)
-        _invalidate_tool_schema_cache(agent)
         return names
 
     data = getattr(agent, "data", None)
     if isinstance(data, dict):
         data[AGENT_DATA_NAME_LOADED_SKILLS] = names
-    _invalidate_tool_schema_cache(agent)
     return names
 
 

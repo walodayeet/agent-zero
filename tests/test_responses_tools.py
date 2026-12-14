@@ -123,6 +123,239 @@ def test_responses_function_tools_use_prompt_declared_names(monkeypatch, tmp_pat
     assert all(isinstance(tool["parameters"].get("properties"), dict) for tool in tools)
 
 
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_mcp_refresh_invalidates_native_schemas_within_turn(monkeypatch, tmp_path):
+    from helpers import mcp_handler, projects
+
+    monkeypatch.setenv("A0_PROMPT_CACHE", "1")
+    monkeypatch.setattr(responses_tools.subagents, "get_paths", lambda *args, **kwargs: [])
+    monkeypatch.setattr(responses_tools, "_vision_tool_prompt", lambda agent: "")
+    monkeypatch.setattr(tool_policy, "get_policy", lambda agent: {"mode": "all"})
+    monkeypatch.setattr(mcp_handler.settings, "get_settings", lambda: {})
+
+    server = mcp_handler.MCPServerLocal({"name": "fixture", "command": "unused"})
+    client = server._MCPServerLocal__client
+    config = mcp_handler.MCPConfig(servers_list=[])
+    config.servers = [server]
+    other = mcp_handler.MCPServerLocal({"name": "fixture", "command": "unused"})
+    other_client = other._MCPServerLocal__client
+    other_config = mcp_handler.MCPConfig(servers_list=[])
+    other_config.servers = [other]
+    monkeypatch.setattr(projects, "get_context_project_name", lambda context: context.project)
+    monkeypatch.setattr(mcp_handler.MCPConfig, "get_for_agent", lambda agent: other_config if agent.context.project == "other" else config)
+
+    async def publish(target, field, kind, description):
+        async def operation(*args, **kwargs):
+            return ([{"name": "lookup", "description": description, "input_schema": {
+                "type": "object", "properties": {field: {"type": kind}}, "required": [field]
+            }}], "")
+        monkeypatch.setattr(target, "_run_isolated_operation", operation)
+        await target.update_tools()
+
+    def agent(project="main"):
+        result = FakeAgent(tmp_path)
+        result.context.project = project
+        result._turn_started = 1
+        return result
+
+    def lookup(subject):
+        tools, _ = responses_tools.build_responses_function_tools(subject)
+        return next((tool for tool in tools if tool["description"] in {"v1", "v2", "other"}), None)
+
+    await publish(client, "query", "string", "v1")
+    await publish(other_client, "local", "boolean", "other")
+    current = agent()
+    assert lookup(current)["parameters"]["required"] == ["query"]
+    assert lookup(agent("other"))["parameters"]["required"] == ["local"]
+    await publish(client, "record_id", "integer", "v2")
+    for subject in (current, agent()):
+        tool = lookup(subject)
+        assert tool["description"] == "v2"
+        assert tool["parameters"]["required"] == ["record_id"]
+        assert tool["parameters"]["properties"]["record_id"]["type"] == "integer"
+    responses_tools.clear_tool_cache()
+    assert lookup(current)["description"] == "v2"
+    current.context.project = "other"
+    assert lookup(current)["description"] == "other"
+    other.update({"disabled_tools": ["lookup"]})
+    assert lookup(current) is None
+    other.update({"disabled_tools": []})
+    assert lookup(current)["description"] == "other"
+
+
+@pytest.mark.asyncio
+async def test_mcp_reconnect_failure_and_replacement(monkeypatch, tmp_path):
+    from helpers import mcp_handler
+
+    monkeypatch.setenv("A0_PROMPT_CACHE", "1")
+    monkeypatch.setattr(responses_tools.subagents, "get_paths", lambda *args, **kwargs: [])
+    monkeypatch.setattr(responses_tools, "_vision_tool_prompt", lambda agent: "")
+    monkeypatch.setattr(tool_policy, "get_policy", lambda agent: {"mode": "all"})
+    monkeypatch.setattr(mcp_handler.settings, "get_settings", lambda: {})
+    config = mcp_handler.MCPConfig(servers_list=[])
+    server = mcp_handler.MCPServerLocal({"name": "fixture", "command": "unused"})
+    config.servers = [server]
+    monkeypatch.setattr(mcp_handler.MCPConfig, "get_for_agent", lambda agent: config)
+    agent = FakeAgent(tmp_path)
+    agent._turn_started = 1
+
+    async def publish(target, description):
+        async def operation(*args, **kwargs):
+            if description is None:
+                raise RuntimeError("offline")
+            return ([{"name": "lookup", "description": description, "input_schema": {"type": "object"}}], "")
+        monkeypatch.setattr(target._MCPServerLocal__client, "_run_isolated_operation", operation)
+        await target.initialize()
+
+    def descriptions():
+        return {tool["description"] for tool in responses_tools.build_responses_function_tools(agent)[0]}
+
+    await publish(server, "v1")
+    assert "v1" in descriptions()
+    await publish(server, None)
+    assert "v1" not in descriptions()
+    await publish(server, "v2")
+    assert "v2" in descriptions()
+    replacement = mcp_handler.MCPServerLocal({"name": "fixture", "command": "unused"})
+    await publish(replacement, "v3")
+    # Same replacement protocol as global configuration publication.
+    monkeypatch.setattr(mcp_handler.MCPConfig, "parse_config_string", classmethod(lambda cls, raw: []))
+    monkeypatch.setattr(mcp_handler.MCPConfig, "_MCPConfig__instance", config)
+    monkeypatch.setattr(mcp_handler.MCPConfig, "__init__", lambda self, servers_list, config_scope: (
+        super(mcp_handler.MCPConfig, self).__init__(servers=[replacement], config_scope=config_scope)
+    ))
+    mcp_handler.MCPConfig.update("{}")
+    assert "v3" in descriptions()
+
+
+def test_project_publication_invalidates_inflight_turn_memo(monkeypatch):
+    from helpers import mcp_handler, projects
+
+    project = "fixture-project"
+    version = ["v1"]
+    monkeypatch.setattr(projects, "validate_project_name", lambda name: name)
+    monkeypatch.setattr(projects, "load_project_mcp_servers", lambda name: version[0])
+    monkeypatch.setattr(projects, "get_context_project_name", lambda context: project)
+    monkeypatch.setattr(mcp_handler.settings, "get_settings", lambda: {})
+    monkeypatch.setattr(mcp_handler.MCPConfig, "merge_config_strings", classmethod(lambda cls, global_config, project_config: ([{"version": project_config}], project_config)))
+    monkeypatch.setattr(responses_tools, "_tool_schema_signature", lambda agent, policy: ("stable",))
+    agent = FakeAgent(Path("."))
+    agent._turn_started = 1
+    observed = []
+
+    def init(self, servers_list, config_scope):
+        super(mcp_handler.MCPConfig, self).__init__()
+        self.config_scope = config_scope
+        mcp_handler._advance_mcp_definitions()
+        if servers_list[0]["version"] == "v2":
+            observed.append(responses_tools._turn_signature(agent, {}))
+
+    monkeypatch.setattr(mcp_handler.MCPConfig, "__init__", init)
+    mcp_handler.MCPConfig.clear_project_instances()
+    mcp_handler.MCPConfig.get_project_instance(project)
+    version[0] = "v2"
+    mcp_handler.MCPConfig.get_project_instance(project)
+    assert responses_tools._turn_signature(agent, {}) != observed[0]
+
+
+def test_profile_change_invalidates_same_turn_signature(monkeypatch, tmp_path):
+    agent = FakeAgent(tmp_path)
+    agent._turn_started = 1
+    monkeypatch.setattr(responses_tools, "_tool_schema_signature", lambda current, policy: (current.config.profile,))
+    before = responses_tools._turn_signature(agent, {})
+    agent.config.profile = "alternate"
+    assert responses_tools._turn_signature(agent, {}) != before
+
+
+@pytest.mark.asyncio
+async def test_native_notification_schema_and_dispatch(monkeypatch):
+    import json
+    import pytest
+    from agent import Agent, AgentConfig, AgentContext, AgentContextType, LoopData
+    from helpers import extension, history
+    from helpers.llm_result import LLMResult
+    from helpers.log import Log
+    from helpers.notification import NotificationPriority
+    from jsonschema import Draft7Validator
+    from plugins._tool_access.extensions.python.tool_execute_before._10_enforce_tool_policy import EnforceToolPolicy
+
+    root = PROJECT_ROOT / "plugins/_notify_user"
+    agent = object.__new__(Agent)
+    agent.data = {}
+    agent.context = SimpleNamespace(id="isolated", paused=False, log=Log(), type=AgentContextType.USER, get_data=lambda *args, **kwargs: None)
+    agent.config = AgentConfig(profile="default", mcp_servers="")
+    agent.loop_data = LoopData()
+    agent.history = history.History(agent)
+    agent.intervention = None
+    agent.agent_name = "A0"
+    agent.number = 0
+    agent.read_prompt = lambda name, **kwargs: (root / "prompts" / name).read_text() if name.startswith("agent.system.tool.") else "sent"
+    calls = []
+    policy = {"mode": "custom", "default": "allow", "mcp_default": "allow", "allowed": [], "blocked": []}
+
+    def paths(_agent, *parts, **kwargs):
+        if parts == ("prompts",):
+            return [str(root / "prompts")]
+        if parts == ("tools",):
+            return [str(root / "tools")]
+        if parts == ("tools", "notify_user.py"):
+            return [str(root / "tools/notify_user.py")]
+        return []
+
+    async def extensions(point, agent, **kwargs):
+        if point == "tool_execute_before":
+            await EnforceToolPolicy(agent).execute(**kwargs)
+
+    monkeypatch.setattr(responses_tools.subagents, "get_paths", paths)
+    monkeypatch.setattr(responses_tools, "_mcp_tools", lambda agent: [])
+    monkeypatch.setattr(responses_tools, "_vision_tool_prompt", lambda agent: "")
+    monkeypatch.setattr(tool_policy, "get_policy", lambda agent: dict(policy))
+    monkeypatch.setattr(extension, "call_extensions_async", extensions)
+    monkeypatch.setattr(AgentContext, "get_notification_manager", lambda: SimpleNamespace(add_notification=lambda **kw: calls.append(kw)))
+    monkeypatch.setenv("A0_PARALLEL_TOOLS", "0")
+    monkeypatch.setenv("A0_PROMPT_CACHE", "1")
+
+    tools, names = responses_tools.build_responses_function_tools(agent)
+    schema = next(tool["parameters"] for tool in tools if tool["name"] == "notify_user")
+    validator = Draft7Validator(schema)
+    assert "timeout" not in schema["properties"]
+    agent.data[Agent.DATA_NAME_RESPONSES_TOOL_NAME_MAP] = names
+
+    async def dispatch(priority):
+        return await agent.process_llm_result_tools(LLMResult.from_response({"output": [{
+            "type": "function_call", "name": "notify_user", "call_id": "call-1",
+            "arguments": json.dumps({"message": "hello", "priority": priority}),
+        }]}))
+
+    for priority, expected in (("normal", NotificationPriority.NORMAL), ("high", NotificationPriority.HIGH)):
+        assert validator.is_valid({"message": "hello", "priority": priority})
+        await dispatch(priority)
+        assert calls[-1]["priority"] is expected
+        assert calls[-1]["display_time"] == 30
+    assert not validator.is_valid({"message": "hello", "priority": "urgent"})
+    await dispatch("urgent")
+    assert len(calls) == 2
+
+    policy["blocked"] = ["plugin:_notify_user:notify_user"]
+    blocked_tools, _ = responses_tools.build_responses_function_tools(agent)
+    assert "notify_user" not in {tool["name"] for tool in blocked_tools}
+    assert await dispatch("normal") is None
+    assert len(calls) == 2
+    from helpers.llm_result import result_from_metadata
+    outputs = [
+        item for message in agent.history.all_messages()
+        if (result := result_from_metadata(message.metadata))
+        for item in result.input_items
+        if item["type"] == "function_call_output"
+    ]
+    assert outputs[-1]["call_id"] == "call-1"
+    assert 'Tool "notify_user" is blocked' in outputs[-1]["output"]
+    assert "Traceback" not in outputs[-1]["output"]
+
+
 def test_responses_function_tools_add_empty_properties_to_mcp_schemas(
     monkeypatch,
     tmp_path,
@@ -392,6 +625,20 @@ def test_native_system_projection_is_scoped_and_does_not_mutate_inputs():
         assert items == original
     kwargs['a0_responses_function_tools'] = []
     assert litellm_transport.ResponsesTransport.from_chat([], kwargs)['input'] == original
+
+
+def test_parallel_native_schema_describes_dependencies_and_background():
+    from jsonschema import Draft7Validator
+
+    props = responses_tools.BUNDLED_TOOL_PARAMETERS["tools/parallel.py"]
+    call = props["tool_calls"]["items"]
+    validator = Draft7Validator(call)
+    assert validator.is_valid({"tool_name": "example", "tool_args": {}, "id": "first"})
+    assert validator.is_valid({"tool_name": "example", "tool_args": {}, "depends_on": ["first", 0]})
+    assert validator.is_valid({"tool_name": "example", "tool_args": {}, "depends_on": "first"})
+    assert "never nest parallel" in props["tool_calls"]["description"].lower()
+    assert "false" in props["wait"]["description"]
+    assert "await waits" in responses_tools.BUNDLED_TOOL_PARAMETERS["tools/task.py"]["action"]["description"]
 
 
 def test_native_schemas_expose_background_and_coordination_arguments():
@@ -775,3 +1022,90 @@ def test_native_tool_description_cache_stays_bounded():
     for i in range(responses_tools._NATIVE_DESC_CACHE_LIMIT + 10):
         responses_tools._native_tool_description(f"doc {i}", f"tool_{i}")
     assert len(responses_tools._NATIVE_DESC_CACHE) <= responses_tools._NATIVE_DESC_CACHE_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_native_admission_masks_rejection_allows_sibling_and_skips_all_denied(monkeypatch):
+    """Real admission boundary: one rejected call must be masked and side-effect-free,
+    an admitted sibling must execute exactly once, and an all-denied schedule must
+    never run any tool body."""
+    import json
+    from types import SimpleNamespace
+
+    from agent import Agent, AgentConfig, AgentContextType, LoopData
+    from helpers import extension, history
+    from helpers.errors import RepairableException
+    from helpers.llm_result import LLMResult, result_from_metadata
+    from helpers.log import Log
+    from helpers.tool import Response
+
+    secret = "sk-zzzz-admission-fixture-not-a-key-9999"
+    monkeypatch.setenv("A0_PARALLEL_TOOLS", "1")
+
+    agent = object.__new__(Agent)
+    ctx_data = {}
+    agent.context = SimpleNamespace(
+        id="admission-fixture", paused=False, type=AgentContextType.USER, log=Log(),
+        data=ctx_data, get_data=lambda key, *a: ctx_data.get(key),
+        set_data=lambda key, value: ctx_data.update({key: value}),
+    )
+    agent.config = AgentConfig(profile="default", mcp_servers="")
+    agent.data = {}
+    agent.loop_data = LoopData()
+    agent.history = history.History(agent)
+    agent._turn_started = 1
+    agent.intervention = None
+    agent.number = 0
+    agent.agent_name = "A0"
+    effects = []
+
+    class DummyTool:
+        concurrency_safe = True
+        def __init__(self, name):
+            self.name = name
+        async def before_execution(self, **kwargs):
+            return None
+        async def after_execution(self, response, **kwargs):
+            return None
+        async def execute(self, **kwargs):
+            effects.append(self.name)
+            return Response(message="allowed effect ran", break_loop=False)
+
+    agent._resolve_tool_for_call = lambda tool_name, tool_args, message: DummyTool(tool_name)
+
+    original = extension.call_extensions_async
+
+    async def reject(point, *args, **kwargs):
+        if point == "tool_execute_before" and kwargs.get("tool_name") in {"blocked_a", "blocked_b"}:
+            raise RepairableException(f"admission denied: {secret}")
+        return await original(point, *args, **kwargs)
+
+    monkeypatch.setattr(extension, "call_extensions_async", reject)
+    agent.data[Agent.DATA_NAME_RESPONSES_TOOL_NAME_MAP] = {}
+
+    def llm(calls):
+        return LLMResult.from_response({"output": [
+            {"type": "function_call", "name": name, "call_id": f"call_{index}",
+             "arguments": json.dumps(args)}
+            for index, (name, args) in enumerate(calls)
+        ]})
+
+    result = llm([("blocked_a", {"value": "forbidden"}), ("echo_fixture", {"value": "allowed"})])
+    assert await agent.process_llm_result_tools(result) is None
+    assert effects == ["echo_fixture"]
+
+    outbound = []
+    for message in agent.history.all_messages():
+        if result_from_metadata(message.metadata):
+            outbound.extend(agent._responses_input_items_for_message(None, message))
+    persisted = json.dumps([m.to_dict() for m in agent.history.all_messages()])
+    outbound_text = json.dumps(outbound)
+    assert secret not in persisted and secret not in outbound_text
+    assert "§§secret(" in json.loads(outbound_text)[0]["output"]
+    assert sum(1 for item in outbound if item.get("call_id") == "call_0") == 1
+
+    effects.clear()
+    agent._repairable_tool_errors = 0
+    denied = llm([("blocked_a", {"value": "x"}), ("blocked_b", {"value": "y"})])
+    assert await agent.process_llm_result_tools(denied) is None
+    assert effects == []

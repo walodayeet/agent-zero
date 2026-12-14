@@ -22,16 +22,19 @@
 
         <x-extension id="sidebar-chats-list-view" class="sidebar-list-view"></x-extension>
         <template x-if="!$store.sidebar.hasListView('chat')">
-          <div class="sidebar-default-list">
-            <ul class="config-list chats-config-list no-scrollbar" x-show="$store.chats.topLevelContexts().length > 0">
-              <template x-for="(context, contextIndex) in $store.chats.topLevelContexts()" :key="context.id">
+          <!-- `refreshChatRows()` materializes the sorted rows once per dependency
+               change; iterating an array property keeps Alpine from re-filtering and
+               re-sorting every chat on every digest and in every row binding. -->
+          <div class="sidebar-default-list" x-effect="$store.chats.refreshChatRows()">
+            <ul class="config-list chats-config-list no-scrollbar" x-show="$store.chats.topContexts.length > 0">
+              <template x-for="(context, contextIndex) in $store.chats.topContexts" :key="context.id">
                 <li class="chat-tree-item"
-                  :class="{ 'sidebar-list-divider': $store.sidebar.hasRowDividerBefore('chat', context, contextIndex, $store.chats.topLevelContexts()) }">
+                  :class="{ 'sidebar-list-divider': $store.sidebar.hasRowDividerBefore('chat', context, contextIndex, $store.chats.topContexts) }">
                   <x-component path="sidebar/chats/chat-tree.html"></x-component>
                 </li>
               </template>
             </ul>
-            <div class="empty-list-message" x-show="$store.chats.topLevelContexts().length === 0">
+            <div class="empty-list-message" x-show="$store.chats.topContexts.length === 0">
               <p><i>No chats to list.</i></p>
             </div>
           </div>

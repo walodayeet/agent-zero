@@ -50,6 +50,18 @@ const STEP_COLLAPSE_HOVER_DELAY_MS = 5000;
 const PROCESS_GROUP_STEP_PAGE_SIZE = 50;
 const PROCESS_GROUP_RENDER_INFO = Symbol("processGroupRenderInfo");
 
+// Turn status: exactly one big status row per user turn, keyed by the user
+// message identity (never by a run or a response). Every root response splits
+// the process runs around it; the runs themselves are plain disclosures.
+const TURN_STATUS_TICK_MS = 1000;
+const TURN_STOP_CONTENT = /agent process stopped|stopped by the user/i;
+const TURN_STATUS_LABELS = Object.freeze({
+  running: "Running",
+  completed: "Completed",
+  stopped: "Stopped",
+  ended: "Ended",
+});
+
 let _messageProcessGroups = new WeakMap();
 let _messageIsProcessStep = new WeakSet();
 const _pluginGroupCompletion = new WeakMap();
@@ -58,6 +70,16 @@ const _processGroupStepLimits = new Map();
 // Replay-only pages retain exact hidden identities as the live log grows.
 const _replayHiddenSteps = new Map();
 let _renderedProcessGroupPages = new Map();
+let _messageTurnInfosByKey = new Map();
+let _messageCurrentTurnKey = null;
+// Post-final rows split into housekeeping (hidden) and meaningful content
+// (rendered as a standalone row). Never filter by type class alone.
+let _postFinalHousekeepingKeys = new Set();
+let _postFinalStandaloneMessages = new WeakSet();
+let _turnStatusTicker = null;
+// Bound on automatic older-page fill: stop retrying when a load makes no
+// progress, so an exhausted/overlapping server cursor cannot spin.
+let _windowFillState = { size: -1, visibleStart: -1, attempts: 0 };
 // Frame that re-arms native scroll anchoring after a window swap. Canceled by
 // the next swap so a stale frame cannot re-enable it mid-rebuild.
 let _messageWindowAnchorGuardFrame = 0;
@@ -65,16 +87,202 @@ let _messageWindowAnchorGuardFrame = 0;
 // the guard, so an older rebuild cannot re-enable it during a newer swap.
 let _messageWindowAnchorGuardToken = 0;
 
+/**
+ * Content that can actually render as prose. The canonical native envelope
+ * carries `tool_name` plus an object `tool_args`; that payload is never
+ * user-visible text and must not make a run substantive. A content-only JSON
+ * object with an incidental `arguments`, `args`, or `tool_name` key is ordinary
+ * content and stays renderable.
+ */
+function isRenderableAgentContent(content) {
+  const text = String(content ?? "").trim();
+  if (!text) return false;
+  if (/^[\[{]/.test(text)) {
+    try {
+      const parsed = JSON.parse(text);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        typeof parsed.tool_name === "string" &&
+        parsed.tool_name &&
+        parsed.tool_args &&
+        typeof parsed.tool_args === "object" &&
+        !Array.isArray(parsed.tool_args)
+      ) {
+        return false;
+      }
+    } catch {
+      // Not JSON: ordinary prose.
+    }
+  }
+  return true;
+}
+
+/** A generation row is substantive when it carries renderable content or payload. */
+function agentRowHasPayload(message) {
+  if (isRenderableAgentContent(message?.content)) return true;
+  const kvps = message?.kvps;
+  if (!kvps || typeof kvps !== "object") return false;
+  if (String(kvps.reasoning ?? "").trim()) return true;
+  if (String(kvps.thoughts ?? "").trim()) return true;
+  const tool = String(kvps.tool_name ?? "");
+  return Boolean(tool && tool !== "response");
+}
+
+// Positive-only housekeeping: no invented phrase blacklist. A warning, error,
+// plugin or info row that merely repeats a lifecycle phrase must stay visible.
+function isPostFinalHousekeeping(message) {
+  const type = String(message?.type || "");
+  if (type === "agent") return !agentRowHasPayload(message);
+  const content = String(message?.content ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const heading = String(message?.heading ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Empty bookkeeping shells have no user-visible payload.
+  if (!content && !heading) return true;
+  // Durable legacy stop invariant only: info + finished + exact source text.
+  // Headless structured Stop emits no info row, so nothing else is assumed.
+  return (
+    type === "info" &&
+    message?.kvps?.finished === true &&
+    content === "Agent process stopped."
+  );
+}
+
+/**
+ * Map the classifier's authoritative `unit.turn` summary to the renderer's
+ * status fields. Steps/start/end/state are computed once over the full
+ * MessageWindow cache, never re-aggregated here.
+ */
+function collectTurnInfos(messages, units) {
+  const infos = new Map();
+  const byIndex = new Array(messages.length);
+  units.forEach((unit, index) => {
+    const turn = unit?.turn;
+    if (!turn || turn.key == null) return;
+    const key = String(turn.key);
+    byIndex[index] = key;
+    if (infos.has(key)) return;
+    const state = typeof turn.state === "string" ? turn.state : null;
+    const stopped =
+      turn.stopped === undefined ? state === "stopped" : Boolean(turn.stopped);
+    // `final` means the real `response_completed_at` row is already cached even
+    // if the last liveness summary still said running. Once the turn is no
+    // longer live that marker is decisive, so the label cannot flicker through
+    // `Ended` between the final push and the next summary.
+    const finalSeen = Boolean(turn.final);
+    infos.set(key, {
+      key,
+      userNo: Number(turn.userNo) || 0,
+      current: Boolean(turn.current),
+      start: turn.start ?? null,
+      end: turn.end ?? null,
+      last: turn.last ?? turn.end ?? turn.start ?? null,
+      steps: Math.max(0, Number(turn.steps) || 0),
+      stopped,
+      completed: stopped
+        ? false
+        : turn.completed === undefined
+        ? state === "completed" || finalSeen
+        : Boolean(turn.completed) || finalSeen,
+      streaming: false,
+      partial: turn.partial === true || turn.stepsExact === false,
+      serverExact: turn.stepsExact === true,
+      warningCount: Math.max(0, Number(turn.warningSteps) || 0),
+      infoCount: Math.max(0, Number(turn.infoSteps) || 0),
+    });
+  });
+  return { infos, byIndex };
+}
+
 function getMessageRenderUnitKeys(messages) {
   _messageProcessGroups = new WeakMap();
   _messageIsProcessStep = new WeakSet();
   const units = classifyMessageRenderUnits(messages, _processStepTypes);
+  const { infos, byIndex } = collectTurnInfos(messages, units);
+  _messageTurnInfosByKey = infos;
+  _messageCurrentTurnKey = null;
+  _postFinalHousekeepingKeys = new Set();
+  _postFinalStandaloneMessages = new WeakSet();
   units.forEach((unit, index) => {
-    if (!unit.group) return;
-    _messageProcessGroups.set(messages[index], unit.group);
-    if (unit.isStep) _messageIsProcessStep.add(messages[index]);
+    if (!unit?.afterFinal) return;
+    const message = messages[index];
+    if (isPostFinalHousekeeping(message)) {
+      const key = getMessageCacheKey(message);
+      if (key) _postFinalHousekeepingKeys.add(key);
+    } else {
+      // Failures, safety warnings, delayed tool results and plugin output after
+      // a final still matter: render them as standalone rows, never as a new
+      // run disclosure and never as a second status.
+      _postFinalStandaloneMessages.add(message);
+    }
   });
-  return units.map((unit) => unit.key);
+  for (const info of infos.values()) {
+    if (info.current) _messageCurrentTurnKey = info.key;
+  }
+  const groupStates = new Map();
+  const lastFinalIndexByTurn = new Map();
+  units.forEach((unit, index) => {
+    const message = messages[index];
+    const type = String(message?.type || "");
+    if (
+      type === "response" &&
+      Number(message?.agentno || 0) === 0 &&
+      message?.kvps?.response_completed_at != null
+    ) {
+      lastFinalIndexByTurn.set(byIndex[index], index);
+    }
+    if (!unit.group) return;
+    const turnKey = byIndex[index] || null;
+    if (!groupStates.has(unit.group)) {
+      groupStates.set(unit.group, {
+        turnKey,
+        firstIndex: index,
+        substantive: false,
+        hasAgent: false,
+      });
+    }
+    const state = groupStates.get(unit.group);
+    if (type === "agent") {
+      state.hasAgent = true;
+      if (agentRowHasPayload(message)) state.substantive = true;
+    } else if (
+      !["info", "util", "warning", "rate_limit", "response"].includes(type)
+    ) {
+      state.substantive = true;
+    }
+    _messageProcessGroups.set(message, unit.group);
+    if (unit.isStep) _messageIsProcessStep.add(message);
+    if (turnKey) unit.group.turnKey = turnKey;
+  });
+  for (const [group, state] of groupStates) {
+    const finalIndex = state.turnKey
+      ? lastFinalIndexByTurn.get(state.turnKey)
+      : undefined;
+    // A run that starts after its turn's finished final and contains only
+    // bookkeeping rows must not render an empty trailing disclosure.
+    if (
+      finalIndex !== undefined &&
+      state.firstIndex > finalIndex &&
+      !state.substantive
+    ) {
+      group.trailingOnly = true;
+    }
+    // A run holding only generation rows with no reasoning/tool payload is an
+    // empty model iteration, not a user-visible step run. Keep the DOM for
+    // plugins; never mint a phantom disclosure for an answer-only turn.
+    if (state.hasAgent && !state.substantive) group.emptyRun = true;
+  }
+  // One unit PER RAW ROW. Expanding every boundary to its whole process group
+  // made an oversized run look fully loaded (hasOlder false, next page
+  // unreachable) while its DOM was still capped. Run identity stays in `group`;
+  // the group-local pager bounds the run's DOM separately.
+  return messages.map(
+    (message, index) => `unit:${getMessageCacheKey(message) || `anonymous:${index}`}`,
+  );
 }
 
 // dom references
@@ -288,6 +496,8 @@ async function setMessagesNow(messages, generation) {
       generation,
     });
     if (initialWindow && result) scheduleTailFill(history, generation, intentEpoch);
+    updateTurnStatuses(history);
+    scheduleWindowFill(history, generation);
     return result;
   }
 
@@ -308,10 +518,13 @@ async function setMessagesNow(messages, generation) {
   // group never get DOM nodes, so testing raw window messages would report
   // "out of order" on every push of a long turn.
   if (hasOutOfOrderRender(renderMessages, history)) {
-    return await renderMessageWindow({
+    const rebuilt = await renderMessageWindow({
       preserveScroll: !followTail,
       generation,
     });
+    updateTurnStatuses(getChatHistoryEl());
+    scheduleWindowFill(getChatHistoryEl(), generation);
+    return rebuilt;
   }
 
   const rendered = await renderMessageBatch(renderMessages, {
@@ -321,6 +534,8 @@ async function setMessagesNow(messages, generation) {
   });
   if (cappedProcessGroupUpdate || _replayHiddenSteps.size) updateProcessGroupPagingControls(getChatHistoryEl());
   else updateProcessGroupSummaries(getChatHistoryEl());
+  updateTurnStatuses(getChatHistoryEl());
+  scheduleWindowFill(getChatHistoryEl(), generation);
   return rendered;
 }
 
@@ -329,13 +544,30 @@ async function setMessagesNow(messages, generation) {
  * The old loader called resetMessageRenderState(), which dropped the rendered
  * tail and killed the "newer" affordance.
  */
-export async function mergeOlderMessages(messages) {
-  if (!Array.isArray(messages) || !messages.length) return false;
-  _messageWindow.merge(normalizeMessages(messages));
-  // Older rows land above the viewport: compensate by the height they add so the
-  // reader keeps looking at the same text.
-  await renderMessageWindow({ preserveScroll: true, prepend: true });
-  return true;
+export function mergeOlderMessages(messages) {
+  if (!Array.isArray(messages) || !messages.length) {
+    return Promise.resolve(false);
+  }
+  // Serialize the cache merge + rebuild with every other window mutation, but
+  // never hold the queue while the HTTP page is in flight (the caller does that
+  // outside the queue).
+  const generation = _messageRenderGeneration;
+  const task = _messageRenderQueue.then(async () => {
+    if (generation !== _messageRenderGeneration) return false;
+    _messageWindow.merge(normalizeMessages(messages));
+    // Older rows land above the viewport: compensate by the height they add so
+    // the reader keeps looking at the same text.
+    await renderMessageWindow({
+      preserveScroll: true,
+      prepend: true,
+      generation,
+    });
+    updateTurnStatuses(getChatHistoryEl());
+    scheduleWindowFill(getChatHistoryEl(), generation);
+    return generation === _messageRenderGeneration;
+  });
+  _messageRenderQueue = task.catch(() => undefined);
+  return task;
 }
 
 /**
@@ -393,8 +625,19 @@ export function rerenderVisibleMessages() {
 
 export function resetMessageRenderState({ clearDom = true } = {}) {
   _messageRenderGeneration += 1;
+  // Detach the queue: a stale task may still be awaiting a page fetch or a
+  // render for the OLD context, and every queued task re-checks the generation
+  // before touching the window. Chaining the new context behind it left the new
+  // transcript empty until the old HTTP request fulfilled (A -> B -> A).
+  _messageRenderQueue = Promise.resolve();
   _renderCache.clear();
   _messageWindow.reset([]);
+  stopTurnStatusTicker();
+  _messageTurnInfosByKey = new Map();
+  _messageCurrentTurnKey = null;
+  _postFinalHousekeepingKeys = new Set();
+  _postFinalStandaloneMessages = new WeakSet();
+  _windowFillState = { size: -1, visibleStart: -1, attempts: 0 };
   _massRender = false;
   _windowedRender = false;
   _scrollOnNextProcessGroup = null;
@@ -506,6 +749,34 @@ async function renderMessageWindow({
         return null;
       }
 
+      const stagedDetailRaced = stagedDetailModeRaced(
+        preferencesStore.detailMode,
+        stagingHistory.dataset.detailMode,
+      );
+      if (
+        stagedDetailRaced &&
+        typeof preferencesStore.applyCurrentDetailMode === "function"
+      ) {
+        // A preference click can land while the clone renders. Re-apply the
+        // authoritative mode to the staged nodes so the commit carries the
+        // latest expansion. Normal rebuilds never pay this second pass, and a
+        // manual expansion is untouched when the mode did not change.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await preferencesStore.applyCurrentDetailMode(stagingHistory);
+          if (
+            preferencesStore.detailMode === stagingHistory.dataset.detailMode
+          ) {
+            break;
+          }
+        }
+        if (generation !== _messageRenderGeneration) return null;
+        if (intentEpoch !== null && intentEpoch !== _messageWindowIntentEpoch) {
+          _renderCache.clear();
+          refreshMessageWindowResizeObserver(history);
+          return null;
+        }
+      }
+
       _messageWindowResizeObserver?.disconnect();
       stagingHistory
         .querySelectorAll(".message-container")
@@ -515,7 +786,6 @@ async function renderMessageWindow({
         messageWindowStart: stagingHistory.dataset.messageWindowStart,
         messageWindowEnd: stagingHistory.dataset.messageWindowEnd,
         messageWindowTotal: stagingHistory.dataset.messageWindowTotal,
-        detailMode: stagingHistory.dataset.detailMode,
       };
       stagingHistory.remove();
       _chatHistory = history;
@@ -533,6 +803,14 @@ async function renderMessageWindow({
       }
       history.replaceChildren(...stagedChildren);
       copyMessageWindowDataset(history, stagedWindowState);
+      if (stagedDetailRaced) {
+        // The clone is a snapshot and must never overwrite the live preference.
+        // The preference store is authoritative; settle CSS before scroll math.
+        const liveDetailMode = preferencesStore.detailMode;
+        if (typeof liveDetailMode === "string" && liveDetailMode) {
+          history.dataset.detailMode = liveDetailMode;
+        }
+      }
 
       // Apply the preserved offset. The pixel fallback must be RE-applied after
       // layout settles: right after `replaceChildren` the new window has not yet
@@ -594,6 +872,9 @@ async function renderMessageWindow({
       _chatHistory = history;
       _lastMessageWindowScrollTop = history.scrollTop;
       _messageWindowSuppressScrollEvents = false;
+      if (generation === _messageRenderGeneration) {
+        scheduleWindowFill(history, generation);
+      }
       // Re-arm native anchoring only after the restored offsets are in place. A
       // second compensation pass here would fight the anchor restore above, and a
       // newer swap (already holding the guard) must not lose it to this frame.
@@ -980,7 +1261,12 @@ export async function setMessage({
       return { args: rawMessage, result: { element: null } };
     }
   }
-  const handlerResult = await handler(handlerArgs);
+  // A meaningful row after the turn's final (failure, safety warning, delayed
+  // tool result, plugin output) must stay visible, but not as a new run
+  // disclosure or a second status. Render it as its own plain row.
+  const handlerResult = _postFinalStandaloneMessages.has(rawMessage)
+    ? renderPostFinalMessage(handlerArgs)
+    : await handler(handlerArgs);
   const messageKey = getMessageCacheKey(rawMessage);
 
   if (handlerResult?.element && messageKey) {
@@ -1195,10 +1481,15 @@ function isReplayPageableTerminal(message) {
 function initializeReplayPages(messages, height) {
   if (!height) return;
   const groups = getProcessGroupPageState(messages);
-  const completed = new Set(messages.filter((message) =>
-    message.type === 'response' && Number(message.agentno || 0) === 0 &&
-    message.kvps?.finished === true
-  ).map((message) => _messageProcessGroups.get(message)?.key));
+  // Root responses are standalone now; completion comes from the classifier's
+  // turn state for the run's turn. A run of a live/current turn is never
+  // trimmed as settled history.
+  const completed = new Set();
+  for (const [key, state] of groups) {
+    const turnKey = state.group?.turnKey;
+    const turn = turnKey ? _messageTurnInfosByKey.get(turnKey) : null;
+    if (turn && !isTurnStatusLive(turn)) completed.add(key);
+  }
   const limit = Math.min(PROCESS_GROUP_STEP_PAGE_SIZE, Math.max(8, Math.ceil(height / 60) + 4));
   for (const [key, state] of groups) {
     if (!completed.has(key) || _replayHiddenSteps.has(key)) continue;
@@ -1235,7 +1526,10 @@ function getProcessGroupRenderMessages(messages) {
       visible: state.steps.length - hiddenSteps.length,
     });
   }
-  return messages.filter((message) => !hiddenMessages.has(message));
+  return messages.filter((message) =>
+    !hiddenMessages.has(message) &&
+    !_postFinalHousekeepingKeys.has(getMessageCacheKey(message))
+  );
 }
 
 function hasOutOfOrderRender(messages, history) {
@@ -1274,20 +1568,23 @@ function hasCappedProcessGroupUpdate(messages, windowMessages, addedMessageKeys)
 }
 
 function applyProcessGroupSummary(group, state) {
-  const { turnFinal, turnCurrent, turnSteps, turnStart, turnEnd } = state.group;
-  const signature = `${turnFinal}:${turnCurrent}:${turnSteps}:${turnStart}:${turnEnd}`;
-  if (group.dataset.turnSummary === signature) return;
-  group.dataset.turnSummary = signature;
-  group.dataset.turnFinal = turnFinal ? "1" : "0";
-  group.dataset.turnCurrent = turnCurrent ? "1" : "0";
-  if (turnFinal) {
-    group.dataset.turnSteps = String(turnSteps);
-    group.dataset.turnStart = turnStart ?? "";
-    group.dataset.turnEnd = turnEnd ?? "";
-  } else {
-    delete group.dataset.turnSteps;
-    delete group.dataset.turnStart;
-    delete group.dataset.turnEnd;
+  const groupState = state?.group;
+  if (!groupState) return;
+  // A run is complete once a root response or a finished record closed it, and
+  // any run that does not belong to the newest turn is settled history. This is
+  // classifier metadata over the FULL log, so replay/paging cannot reopen it.
+  if (groupState.turnKey) {
+    const isCurrentTurn = groupState.turnKey === _messageCurrentTurnKey;
+    group.dataset.turnCurrent = isCurrentTurn ? "1" : "0";
+  }
+  // Closed stays closed; a post-turn info step must not re-open a run.
+  group.classList.toggle("trailing-only", Boolean(groupState.trailingOnly));
+  group.classList.toggle("empty-run", Boolean(groupState.emptyRun));
+  if (groupState.complete && !group.hasAttribute("data-group-complete")) {
+    group.setAttribute("data-group-complete", "true");
+    group
+      .querySelectorAll(".step-title.shiny-text")
+      .forEach((element) => element.classList.remove("shiny-text"));
   }
   updateProcessGroupHeader(group);
 }
@@ -1348,14 +1645,6 @@ function updateProcessGroupPagingControls(history) {
     group.dataset.fullInfoSteps = String(
       allSteps.filter((message) => message?.type === "info").length,
     );
-    const lastAgentMessage = allSteps.findLast(
-      (message) => message?.type === "agent",
-    );
-    const fullTitle = cleanStepTitle(lastAgentMessage?.heading, 50);
-    if (fullTitle) {
-      const title = group.querySelector(".process-group-header .group-title");
-      if (title) title.textContent = fullTitle;
-    }
     updateProcessGroupHeader(group);
 
     if (state.hidden <= 0) {
@@ -1387,7 +1676,10 @@ function updateProcessGroupPagingControls(history) {
 
     const stepsContainer = group.querySelector(":scope .process-steps");
     if (!stepsContainer) continue;
-    let button = stepsContainer.querySelector(
+    // The pager lives OUTSIDE the collapsible content. A long run is capped even
+    // while the disclosure is collapsed, and collapsed content is `inert`, so a
+    // pager inside it would be unreachable exactly when it is needed.
+    let button = group.querySelector(
       ":scope > .process-group-show-more",
     );
     if (!button) {
@@ -1397,7 +1689,7 @@ function updateProcessGroupPagingControls(history) {
       button.addEventListener("click", () => {
         void showMoreProcessGroupSteps(key);
       });
-      stepsContainer.insertBefore(button, stepsContainer.firstChild);
+      group.insertBefore(button, stepsContainer.parentElement);
     }
     button.textContent = _replayHiddenSteps.has(key) ? "Show earlier steps" : "Show more";
     const nextCount = Math.min(PROCESS_GROUP_STEP_PAGE_SIZE, state.hidden);
@@ -1514,8 +1806,21 @@ function bindMessageWindow(history) {
     "wheel",
     (event) => {
       noteUserScrollIntent();
-      if (Number(event.deltaY) < 0) _messageWindowPinnedUp = true;
-      else if (
+      if (Number(event.deltaY) < 0) {
+        _messageWindowPinnedUp = true;
+        // A page that exactly fills the viewport never moves scrollTop when it
+        // is already at the top, so no scroll event asks for the next page.
+        // Load at the edge on the wheel itself, still through the queued path.
+        if (
+          history.scrollTop <= MESSAGE_WINDOW_BOUNDARY_TOLERANCE_PX &&
+          (_messageWindow.hasOlder || _olderLogPagerAvailable) &&
+          !_messageWindowRenderPromise &&
+          !_messageWindowLoadingDirection &&
+          !_messageWindowSuppressScrollEvents
+        ) {
+          void shiftMessageWindow("older");
+        }
+      } else if (
         Number(event.deltaY) > 0 &&
         history.scrollHeight - history.scrollTop - history.clientHeight <=
           MESSAGE_WINDOW_TAIL_TOLERANCE_PX
@@ -1638,6 +1943,7 @@ function refreshMessageWindowResizeObserver(history) {
       );
 
       const liveHistory = getChatHistoryEl();
+      if (liveHistory) scheduleWindowFill(liveHistory, _messageRenderGeneration);
       if (
         _messageWindowSuppressScrollEvents ||
         _messageWindowRenderPromise ||
@@ -1665,6 +1971,253 @@ let _olderLogLoader = null;
 // older pages became unreachable after a reload. Track the server cursor too.
 let _olderLogPagerAvailable = false;
 
+function getTurnInfoForKey(key) {
+  if (!key) return null;
+  return _messageTurnInfosByKey.get(String(key)) || null;
+}
+
+function getTurnInfoForMessage(message) {
+  if (!message) return null;
+  return getTurnInfoForKey(getMessageCacheKey(message));
+}
+
+function turnStatusStartMs(turn) {
+  const raw = turn?.start;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const value = timeToMs(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function turnStatusEndMs(turn) {
+  const raw = turn?.end;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const value = timeToMs(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function formatTurnElapsed(durationMs) {
+  const total = Math.max(0, Math.floor(durationMs / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const pad = (value) => String(value).padStart(2, "0");
+  return hours
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${minutes}:${pad(seconds)}`;
+}
+
+function isTurnStatusLive(turn) {
+  if (!turn?.current || turn.stopped) return false;
+  // `turn_active` is the single authoritative liveness flag; a `finished: false`
+  // row can survive a lost completion push and would leave a clock ticking
+  // forever with no live turn. The snapshot publishes this flag before rows are
+  // drawn, so a live turn always has it by the time its user row renders.
+  return getChatHistoryEl()?.dataset?.turnActive === "1";
+}
+
+function resolveTurnStatusState(turn) {
+  // Only an explicit Stop overrides a live authoritative turn.
+  if (turn?.stopped) return "stopped";
+  if (isTurnStatusLive(turn)) return "running";
+  if (turn?.completed) return "completed";
+  return "ended";
+}
+
+function stopTurnStatusTicker() {
+  if (_turnStatusTicker === null) return;
+  clearInterval(_turnStatusTicker);
+  _turnStatusTicker = null;
+}
+
+function ensureTurnStatusTicker() {
+  if (_turnStatusTicker !== null) return;
+  _turnStatusTicker = setInterval(() => {
+    const history = getChatHistoryEl();
+    if (!history) {
+      stopTurnStatusTicker();
+      return;
+    }
+    if (history.dataset.turnActive !== "1") {
+      // The turn ended between pushes: settle from the cached summary once, then
+      // stop. A missed transition can never leave a permanently ticking clock.
+      updateTurnStatuses(history);
+      stopTurnStatusTicker();
+      return;
+    }
+    let anyRunning = false;
+    history
+      .querySelectorAll('.turn-status[data-turn-state="running"]')
+      .forEach((statusEl) => {
+        anyRunning = true;
+        const startMs = Number(statusEl.dataset.turnStart);
+        const elapsedEl = statusEl.querySelector(".turn-status-elapsed");
+        if (!elapsedEl || !Number.isFinite(startMs)) return;
+        elapsedEl.textContent = formatTurnElapsed(Date.now() - startMs);
+      });
+    if (!anyRunning) stopTurnStatusTicker();
+  }, TURN_STATUS_TICK_MS);
+  // A background tab must not keep the event loop alive for a UI clock.
+  _turnStatusTicker?.unref?.();
+}
+
+function createTurnStatus(turn) {
+  const statusEl = document.createElement("div");
+  // Reuse the original process-group header grammar (title + metric row) so the
+  // single turn status keeps the established visual identity; it is not a
+  // disclosure and carries no run chrome.
+  statusEl.className = "turn-status process-group-header";
+  statusEl.setAttribute("role", "status");
+  statusEl.setAttribute("aria-live", "polite");
+
+  const label = document.createElement("span");
+  label.className = "group-title turn-status-label";
+  statusEl.appendChild(label);
+
+  const metrics = document.createElement("span");
+  metrics.className = "group-metrics";
+  metrics.innerHTML = `
+    <span class="metric-time" title="Start time"><x-icon name="schedule"></x-icon><span class="metric-value turn-status-start">--:--</span></span>
+    <span class="metric-steps" title="Steps"><x-icon name="footprint"></x-icon><span class="metric-value turn-status-count">0</span></span>
+    <span class="metric-notifications" title="Warnings/Info/Hint" hidden><x-icon name="priority_high"></x-icon><span class="metric-value turn-status-notifications">0</span></span>
+    <span class="metric-duration" title="Elapsed"><x-icon name="timer"></x-icon><span class="metric-value turn-status-elapsed">0:00</span></span>
+  `;
+  statusEl.appendChild(metrics);
+
+  const elapsed = metrics.querySelector(".turn-status-elapsed");
+  // The 1 Hz clock must never be announced; only state changes are live.
+  elapsed?.setAttribute("aria-live", "off");
+
+  if (turn?.key) statusEl.dataset.turnKey = String(turn.key);
+  return statusEl;
+}
+
+function formatTurnClock(startMs) {
+  if (startMs === null) return "--:--";
+  const date = new Date(startMs);
+  if (Number.isNaN(date.getTime())) return "--:--";
+  const hour12 = getUserHour12();
+  const timeZone = getUserTimezone();
+  return new Intl.DateTimeFormat(undefined, {
+    hour: hour12 ? "numeric" : "2-digit",
+    minute: "2-digit",
+    hour12,
+    timeZone,
+  }).format(date);
+}
+
+function applyTurnStatus(statusEl, turn) {
+  if (!statusEl) return;
+  if (turn?.key) statusEl.dataset.turnKey = String(turn.key);
+  const state = resolveTurnStatusState(turn);
+  const live = state === "running";
+  const startMs = turnStatusStartMs(turn);
+  const endMs = live ? null : turnStatusEndMs(turn);
+  const endedMs =
+    endMs ?? (live ? null : turnStatusStartMs({ start: turn?.last }));
+  const elapsedMs =
+    startMs !== null
+      ? Math.max(0, (endedMs ?? (live ? Date.now() : startMs)) - startMs)
+      : null;
+
+  if (statusEl.dataset.turnState !== state) {
+    statusEl.dataset.turnState = state;
+  }
+  const labelEl = statusEl.querySelector(".turn-status-label");
+  if (labelEl && labelEl.textContent !== TURN_STATUS_LABELS[state]) {
+    labelEl.textContent = TURN_STATUS_LABELS[state];
+  }
+
+  const startEl = statusEl.querySelector(".turn-status-start");
+  if (startEl) {
+    const timeKey = `${startMs ?? ""}:${getUserHour12()}:${getUserTimezone()}`;
+    if (startEl.dataset.timeKey !== timeKey) {
+      startEl.dataset.timeKey = timeKey;
+      startEl.textContent = formatTurnClock(startMs);
+    }
+  }
+
+  const countEl = statusEl.querySelector(".turn-status-count");
+  if (countEl) {
+    if (turn.partial && !turn.serverExact) {
+      // The cache has a hole (a page gap), so an exact count is unknowable.
+      // Never present a partial number as the whole-turn count.
+      if (countEl.textContent !== "…") countEl.textContent = "…";
+      delete statusEl.dataset.turnSteps;
+      delete countEl.dataset.turnSteps;
+    } else {
+      const steps = Math.max(0, Number(turn.steps) || 0);
+      const text = String(steps);
+      if (countEl.textContent !== text) countEl.textContent = text;
+      statusEl.dataset.turnSteps = String(steps);
+      countEl.dataset.turnSteps = String(steps);
+    }
+  }
+
+  const notificationsEl = statusEl.querySelector(".metric-notifications");
+  if (notificationsEl) {
+    const warnings = Math.max(0, Number(turn.warningCount) || 0);
+    const infos = Math.max(0, Number(turn.infoCount) || 0);
+    const total = warnings + infos;
+    const valueEl = notificationsEl.querySelector(".turn-status-notifications");
+    notificationsEl.classList.remove("status-wrn", "status-inf");
+    if (valueEl) valueEl.textContent = String(total);
+    notificationsEl.hidden = total <= 0;
+    if (total > 0) {
+      if (warnings > 0) notificationsEl.classList.add("status-wrn");
+      else notificationsEl.classList.add("status-inf");
+      notificationsEl.title = `Warnings: ${warnings}, Info: ${infos}`;
+    }
+  }
+
+  const elapsedEl = statusEl.querySelector(".turn-status-elapsed");
+  if (elapsedEl) {
+    elapsedEl.textContent = elapsedMs === null ? "" : formatTurnElapsed(elapsedMs);
+    elapsedEl.hidden = elapsedMs === null;
+  }
+  const durationEl = statusEl.querySelector(".metric-duration");
+  durationEl?.classList.toggle("display-none", elapsedMs === null);
+  const startAttr = startMs === null ? "" : String(Math.round(startMs));
+  const endAttr = live || endedMs === null ? "" : String(Math.round(endedMs));
+  statusEl.dataset.turnStart = startAttr;
+  statusEl.dataset.turnEnd = endAttr;
+  if (elapsedEl) {
+    elapsedEl.dataset.turnStart = startAttr;
+    elapsedEl.dataset.turnEnd = endAttr;
+  }
+  if (live) ensureTurnStatusTicker();
+}
+
+function renderTurnStatus(container, turn) {
+  if (!container || !turn) return null;
+  const statuses = container.querySelectorAll(":scope > .turn-status");
+  statuses.forEach((element, index) => {
+    if (index > 0) element.remove();
+  });
+  let statusEl = statuses[0] || null;
+  if (!statusEl) {
+    statusEl = createTurnStatus(turn);
+    container.appendChild(statusEl);
+  }
+  applyTurnStatus(statusEl, turn);
+  return statusEl;
+}
+
+/**
+ * Reconcile every mounted user row with its whole-turn summary. Runs after each
+ * batch/paging swap and on the turn-end transition, so a reused user row (the
+ * window cache skips re-rendering unchanged rows) still gets its status.
+ */
+function updateTurnStatuses(history = getChatHistoryEl()) {
+  if (!history) return;
+  history
+    .querySelectorAll(".message-container.user-container[data-message-key]")
+    .forEach((container) => {
+      const turn = getTurnInfoForKey(container.dataset.messageKey);
+      if (!turn) return;
+      renderTurnStatus(container, turn);
+    });
+}
+
 /** Wire a server-side pager for older log items (set by index.js). */
 export function setOlderLogLoader(loader) {
   _olderLogLoader = typeof loader === "function" ? loader : null;
@@ -1685,6 +2238,42 @@ function initialTailCount(history) {
   const height = history?.clientHeight || 0;
   if (height < 1) return _messageWindow.initialLimit;
   return Math.min(_messageWindow.initialLimit, Math.max(8, Math.ceil(height / 60) + 4));
+}
+
+/**
+ * Load older pages until the transcript fills the viewport, at the boundary, or
+ * the server has nothing more. This is the reload case: a short snapshot can
+ * leave the reader with no scrollbar at all, so no scroll event will ever ask
+ * for the next page. Bounded by a no-progress counter so an overlapping server
+ * cursor cannot spin, and every load goes through the queued window rebuild so
+ * the visible anchor is preserved through active pushes.
+ */
+function scheduleWindowFill(history, generation) {
+  requestAnimationFrame(() => {
+    if (!history || generation !== _messageRenderGeneration) return;
+    if (!history.clientHeight) return;
+    if (history.scrollHeight > history.clientHeight + 8) {
+      _windowFillState = { size: -1, visibleStart: -1, attempts: 0 };
+      return;
+    }
+    if (!_messageWindow.hasOlder && !_olderLogPagerAvailable) {
+      _windowFillState = { size: -1, visibleStart: -1, attempts: 0 };
+      return;
+    }
+    if (_messageWindowLoadingDirection || _messageWindowRenderPromise) return;
+    const size = _messageWindow.size;
+    const visibleStart = _messageWindow.visibleStart;
+    if (
+      _windowFillState.size === size &&
+      _windowFillState.visibleStart === visibleStart
+    ) {
+      _windowFillState.attempts += 1;
+      if (_windowFillState.attempts > 2) return;
+    } else {
+      _windowFillState = { size, visibleStart, attempts: 0 };
+    }
+    void loadAdjacentMessageWindow("older");
+  });
 }
 
 function scheduleTailFill(history, generation, intentEpoch) {
@@ -1784,33 +2373,53 @@ export function loadAdjacentMessageWindow(direction) {
   _messageWindowLoadingDirection = direction;
   setMessageWindowIndicatorLoading(getChatHistoryEl(), direction, true);
 
-  const renderTask = _messageRenderQueue.then(async () => {
-    if (generation !== _messageRenderGeneration) return false;
-    let shifted =
-      direction === "older"
-        ? _messageWindow.shiftOlder()
-        : _messageWindow.shiftNewer();
-    if (!shifted && direction === "older" && _olderLogLoader) {
-      // Everything loaded is already on screen; ask the server for an older page.
-      const loaded = await _olderLogLoader();
-      if (generation !== _messageRenderGeneration) return false;
-      if (loaded) shifted = _messageWindow.shiftOlder();
+  const enqueue = (fn) => {
+    const queued = _messageRenderQueue.then(fn);
+    _messageRenderQueue = queued.catch(() => undefined);
+    return queued;
+  };
+
+  const task = (async () => {
+    try {
+      const shifted = await enqueue(() => {
+        if (generation !== _messageRenderGeneration) return false;
+        return direction === "older"
+          ? _messageWindow.shiftOlder()
+          : _messageWindow.shiftNewer();
+      });
+      let moved = shifted;
+      if (!moved && direction === "older" && _olderLogLoader) {
+        // Everything loaded is already on screen. The HTTP page fetch runs
+        // OUTSIDE the render queue: a context switch must not leave the new
+        // transcript waiting for the old chat's network request. The loader
+        // re-validates context/guid/epoch itself and merges through the queue;
+        // the generation check here rejects its result for a detached window.
+        const loaded = await _olderLogLoader();
+        if (generation !== _messageRenderGeneration) return false;
+        if (!loaded) return false;
+        moved = await enqueue(() => {
+          if (generation !== _messageRenderGeneration) return false;
+          return _messageWindow.shiftOlder();
+        });
+      }
+      if (!moved) return false;
+      const rendered = await enqueue(async () => {
+        if (generation !== _messageRenderGeneration) return false;
+        await renderMessageWindow({
+          preserveScroll: true,
+          prepend: direction === "older",
+          generation,
+        });
+        return generation === _messageRenderGeneration;
+      });
+      return rendered;
+    } finally {
+      if (generation === _messageRenderGeneration && _messageWindowLoadingDirection === direction) {
+        _messageWindowLoadingDirection = null;
+        setMessageWindowIndicatorLoading(getChatHistoryEl(), direction, false);
+      }
     }
-    if (!shifted) return false;
-    await renderMessageWindow({
-      preserveScroll: true,
-      prepend: direction === "older",
-      generation,
-    });
-    return generation === _messageRenderGeneration;
-  });
-  const task = renderTask.finally(() => {
-    if (generation === _messageRenderGeneration && _messageWindowLoadingDirection === direction) {
-      _messageWindowLoadingDirection = null;
-      setMessageWindowIndicatorLoading(getChatHistoryEl(), direction, false);
-    }
-  });
-  _messageRenderQueue = task.catch(() => undefined);
+  })();
   return task;
 }
 
@@ -1980,7 +2589,22 @@ function createMessageWindowIndicator(direction) {
 
 function createMessageWindowStagingHistory(history) {
   const staging = history.cloneNode(false);
+  // A staging clone must never duplicate the real `#chat-history` id: two ids
+  // made `getElementById` ambiguous during a swap and tripped duplicate-id
+  // checks. Every helper that matters uses the cached history reference.
+  staging.removeAttribute("id");
   const historyRect = history.getBoundingClientRect();
+  // Percent paddings resolve against a fixed element's containing block (the
+  // viewport), not the panel width. Snapshot the live computed paddings with
+  // `important` so the offscreen clone measures the same content box.
+  const historyStyle = getComputedStyle(history);
+  for (const side of ["top", "right", "bottom", "left"]) {
+    staging.style.setProperty(
+      `padding-${side}`,
+      historyStyle.getPropertyValue(`padding-${side}`),
+      "important",
+    );
+  }
   staging.classList.add("message-window-staging");
   staging.setAttribute("aria-hidden", "true");
   staging.style.position = "fixed";
@@ -2005,22 +2629,34 @@ function copyMessageWindowDataset(history, state) {
   }
 }
 
+/**
+ * A rebuild's clone holds the detail mode from before it rendered. When the
+ * live preference changed while it rendered, the staged nodes must re-apply the
+ * latest mode before the swap; when it did not, manual expansion is preserved
+ * and no extra pass is paid.
+ */
+function stagedDetailModeRaced(currentMode, stagedMode) {
+  return currentMode !== stagedMode;
+}
+
 function getMessageWindowAnchorCandidates(history) {
+  // Prefer REAL row identities. A process group that is partially mounted keeps
+  // a different render key per page (its first visible step), so group-key
+  // anchors disappear when a page shift changes the segment. Step rows keep
+  // their log identity.
   return Array.from(
     history.querySelectorAll(
-      ".process-group[data-render-group-key], [data-message-key]",
+      "[data-message-key], .process-group[data-render-group-key]",
     ),
-  ).filter((element) =>
-    element.dataset.renderGroupKey || !element.closest(".process-group")
   );
 }
 
 function getMessageWindowAnchorIdentity(element) {
-  if (element?.dataset?.renderGroupKey) {
-    return `group:${element.dataset.renderGroupKey}`;
-  }
   if (element?.dataset?.messageKey) {
     return `message:${element.dataset.messageKey}`;
+  }
+  if (element?.dataset?.renderGroupKey) {
+    return `group:${element.dataset.renderGroupKey}`;
   }
   return null;
 }
@@ -2263,8 +2899,10 @@ function getOrCreateProcessGroup(
     "has-process-group",
   );
 
-  const group = createProcessGroup(groupIdentity);
+  const group = createProcessGroup(groupIdentity, renderInfo);
   if (renderInfo?.key) group.dataset.renderGroupKey = renderInfo.key;
+  if (renderInfo?.trailingOnly) group.classList.add("trailing-only");
+  if (renderInfo?.emptyRun) group.classList.add("empty-run");
   group.classList.add("embedded");
   messageContainer.appendChild(group);
 
@@ -2319,6 +2957,13 @@ export function drawProcessStep({
     // A later process step can promote a previously standalone live utility
     // into a substantive unit when the full cache is reclassified.
     group.classList.remove("utility-only");
+    if (renderInfo.turnKey) {
+      group.dataset.turnCurrent =
+        renderInfo.turnKey === _messageCurrentTurnKey ? "1" : "0";
+    }
+    if (renderInfo.complete) group.setAttribute("data-group-complete", "true");
+    group.classList.toggle("trailing-only", Boolean(renderInfo.trailingOnly));
+    group.classList.toggle("empty-run", Boolean(renderInfo.emptyRun));
   } else if (log.type === "util") {
     // Standalone utilities are not part of a substantive render unit. Mark
     // them directly from the full-log classifier instead of inferring group
@@ -2675,6 +3320,41 @@ function materializeProcessStepDetail(step) {
   return step.__detailRenderPromise;
 }
 
+function renderPostFinalMessage({ id, type, heading, content, kvps }) {
+  const displayKvps = {};
+  if (kvps && typeof kvps === "object") {
+    for (const [key, value] of Object.entries(kvps)) {
+      if (key === "finished" || key === "response_completed_at") continue;
+      displayKvps[key] = value;
+    }
+  }
+  const contentText = String(content ?? "");
+  const title =
+    cleanStepTitle(heading || contentText, 80) ||
+    String(type || "Update");
+  const actionButtons = contentText.trim()
+    ? [
+        createActionButton("copy", "", () => copyToClipboard(contentText)),
+        createActionButton("speak", "", () => ttsService.speak(contentText)),
+      ].filter(Boolean)
+    : [];
+  const element = drawStandaloneMessage({
+    id,
+    heading: title,
+    content: contentText,
+    position: "left",
+    containerClasses: ["ai-container", "post-final-message-container"],
+    mainClass: "message-post-final",
+    messageClasses: ["message-ai"],
+    contentClasses: [],
+    markdown: true,
+    latex: true,
+    kvps: Object.keys(displayKvps).length ? displayKvps : null,
+    actionButtons,
+  });
+  return { element, actionButtons };
+}
+
 function drawStandaloneMessage({
   id,
   heading,
@@ -2865,8 +3545,6 @@ function renderStandaloneMessageContent({
   // reply, so stream append-only plain text and do the markdown pass once when
   // the item finishes.
   if (markdown && streaming) {
-    const responseContainer = bodyDiv.closest(".process-group-response");
-    if (responseContainer) responseContainer.setAttribute("data-response-pending", "1");
     let streamDiv = bodyDiv.querySelector(".msg-content[data-streaming='1']");
     if (!streamDiv) {
       bodyDiv.querySelectorAll(".msg-content").forEach((node) => node.remove());
@@ -2903,10 +3581,9 @@ function renderStandaloneMessageContent({
   }
 
   if (markdown) {
-    // Finished (or non-streaming) content: drop the streaming node, clear the
-    // pending flag so the group can complete, and render markdown once.
+    // Finished (or non-streaming) content: drop the streaming node and render
+    // markdown once.
     bodyDiv.querySelectorAll(".msg-content[data-streaming='1']").forEach((node) => node.remove());
-    bodyDiv.closest(".process-group-response")?.removeAttribute("data-response-pending");
     let contentDiv = bodyDiv.querySelector(".msg-content");
     if (!contentDiv || contentDiv.tagName === "PRE") {
       contentDiv?.remove();
@@ -3037,6 +3714,26 @@ export function drawMessageDefault({
 }
 
 /**
+ * Body prose for an agent step. Only a content-only row (no reasoning,
+ * thoughts or tool call) contributes text, so ordinary generation steps never
+ * duplicate the answer. Native JSON envelopes and a title-identical echo are
+ * rejected. Exported for the focused behavior test.
+ */
+export function agentStepContent({
+  content,
+  kvps = undefined,
+  reasoningText = "",
+  title = "",
+}) {
+  if (!isRenderableAgentContent(content)) return undefined;
+  if (kvps?.thoughts || kvps?.tool_name) return undefined;
+  if (String(reasoningText).trim()) return undefined;
+  const text = String(content).trim();
+  if (text === String(title ?? "").trim()) return undefined;
+  return text;
+}
+
+/**
  * @param {MessageHandlerArgs & Record<string, any>} param0
  * @returns {MessageHandlerResult}
  */
@@ -3069,7 +3766,9 @@ export function drawMessageAgent({
   // not keep a multi-thousand-character block on screen.
   const reasoningText = String(kvps?.reasoning ?? "").trim();
   const renderGroup = arguments[0][PROCESS_GROUP_RENDER_INFO];
-  if (reasoningText && isTurnLive() && renderGroup?.turnCurrent !== false && !kvps?.thoughts) {
+  const renderGroupIsCurrent =
+    !renderGroup?.turnKey || renderGroup.turnKey === _messageCurrentTurnKey;
+  if (reasoningText && isTurnLive() && renderGroupIsCurrent && !kvps?.thoughts) {
     displayKvps["icon://psychology[Reasoning]"] = reasoningText;
   }
   if (kvps?.thoughts) displayKvps["icon://lightbulb[Thoughts]"] = kvps.thoughts;
@@ -3112,10 +3811,74 @@ export function drawMessageAgent({
     code: "GEN",
     classes: undefined,
     kvps: displayKvps,
+    content: agentStepContent({ content, kvps, reasoningText, title }),
     actionButtons,
     log: arguments[0],
   });
   return result;
+}
+
+function normalizeComparableText(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A streamed commentary can be logged twice: as the generation step heading and
+ * as the plain root answer body. The answer must keep the text; the step keeps
+ * its real function but must not repeat the answer as its visible label.
+ */
+function isDuplicateGenerationTitle(titleText, bodyText) {
+  const title = normalizeComparableText(titleText);
+  const body = normalizeComparableText(bodyText);
+  if (!title || !body) return false;
+  if (title === body) return true;
+  // `cleanStepTitle` truncates long headings with an ellipsis; still a duplicate
+  // when the visible body starts with exactly that text.
+  const unellipsized = title.replace(/(?:\.\.\.|…)$/, "").trim();
+  return unellipsized.length >= 24 && body.startsWith(unellipsized);
+}
+
+function regularizeDuplicateGenerationStep(container, bodyText) {
+  const history = getChatHistoryEl();
+  if (!container || !history) return;
+  const body = normalizeComparableText(bodyText);
+  if (!body) return;
+
+  const candidates = new Set();
+  // The run directly before this answer holds the generation step that produced
+  // it. Same-id lookup covers a step rendered in another page of the same unit.
+  let node = container.previousElementSibling;
+  while (node) {
+    const group = node.matches?.(".process-group")
+      ? node
+      : node.querySelector?.(":scope > .process-group");
+    if (group) {
+      const agentSteps = group.querySelectorAll(
+        '.process-step[data-log-type="agent"]',
+      );
+      if (agentSteps.length) candidates.add(agentSteps[agentSteps.length - 1]);
+      break;
+    }
+    node = node.previousElementSibling;
+  }
+  if (container.id) {
+    const id = container.id.replace(/^message-/, "");
+    if (id) {
+      history
+        .querySelectorAll('.process-step[data-log-type="agent"][data-step-id]')
+        .forEach((step) => {
+          if (String(step.dataset.stepId) === String(id)) candidates.add(step);
+        });
+    }
+  }
+
+  candidates.forEach((step) => {
+    const titleEl = step.querySelector(".step-title");
+    if (!titleEl) return;
+    if (!isDuplicateGenerationTitle(titleEl.textContent, body)) return;
+    titleEl.textContent = "Working…";
+    step.dataset.stepTitleNeutral = "1";
+  });
 }
 
 /**
@@ -3157,79 +3920,17 @@ export function drawMessageResponse({
     });
   }
 
-  // A standalone setup card at the DOM tail must not detach the response from its GEN group.
-  const renderInfo = arguments[0][PROCESS_GROUP_RENDER_INFO];
-  let group = renderInfo
-    ? getOrCreateProcessGroup(id, true, renderInfo)
-    : getLastProcessGroup();
-  if (group?.classList.contains("utility-only")) {
-    group.setAttribute("data-group-complete", "true");
-    updateProcessGroupHeader(group);
-    group = null;
+  // Root answers are standalone rows in log order. A run NEVER co-owns an
+  // answer: every root response closes the run before it and starts a fresh
+  // row, so commentary/final consecutive answers stay distinct, a completed run
+  // cannot swallow the next turn's answer, and replay keeps creation order.
+  const existingContainer = getChatHistoryElementById(`message-${id}`);
+  if (!existingContainer) {
+    // First render of this answer: the run immediately before it is done.
+    completeLastProcessGroup({ force: true });
   }
-  let container = getChatHistoryElementById(`message-${id}`); // first check for already existing message
-
-  if (!container && group) {
-    const existingResponse = group.querySelector(":scope > .process-group-response");
-    const groupComplete = group.getAttribute("data-group-complete") === "true";
-    // Reuse ONLY the bubble that already belongs to this answer, and only while
-    // its group is still open. A completed group reached through the
-    // "last process group" fallback belongs to an earlier turn: reusing its
-    // bubble and renaming it to this id moved the new answer onto the old one
-    // and left nothing below (the reported answer takeover).
-    const reuseExisting =
-      existingResponse && existingResponse.id === `message-${id}` && !groupComplete;
-    if (!reuseExisting && existingResponse) {
-      // The group already holds another item's answer, so it is not ours.
-      // Resolve WITHOUT render info: the render unit still names that group and
-      // the by-id lookup returns it before completion is consulted, which would
-      // append this answer inside the previous turn's completed group.
-      // Do not route through getOrCreateProcessGroup: while a turn is active its
-      // last-group fallback may return this same group. Force a fresh left-side
-      // process group so a different response id cannot join an older answer.
-      // Identity must be the NEW response id: `renderInfo` describes the group
-      // being escaped, so reusing it would duplicate that DOM id and anchor key.
-      group = createProcessGroup(id);
-      group.classList.add("embedded");
-      if (_scrollOnNextProcessGroup === "wait") {
-        _scrollOnNextProcessGroup = "scroll";
-      }
-      const messageContainer = document.createElement("div");
-      messageContainer.classList.add("message-container", "ai-container", "has-process-group");
-      messageContainer.appendChild(group);
-      appendToMessageGroup(messageContainer, "left", true);
-    } else if (!reuseExisting && groupComplete) {
-      // Completed but still unanswered: this may be the late answer of that very
-      // turn, so its render-group identity is still the best match.
-      group = getOrCreateProcessGroup(id, false, renderInfo);
-    }
-  }
-
-  // if no container found, add to previous process group if exists
-  if (!container && group) {
-    const existingResponse = group.querySelector(":scope > .process-group-response");
-    // new response, collapse all previous steps once
-    if (!existingResponse) {
-      if (preferencesStore.detailMode == "current")
-        group.querySelectorAll(".process-step").forEach((step) => {
-          scheduleStepCollapse(step);
-        });
-    }
-
-    // One answer surface per group: reuse the container that already belongs to
-    // this message, otherwise add a fresh one. Renaming another item's bubble is
-    // exactly what let a new answer replace the previous one above it.
-    container = existingResponse?.id === `message-${id}` ? existingResponse : null;
-    if (!container) {
-      container = document.createElement("div");
-      container.classList.add("process-group-response");
-      container.id = `message-${id}`;
-      group.appendChild(container);
-    }
-  }
-
-  // no container or valid process group, create new container
-  if (!container) container = getOrCreateMessageContainer(id, "left");
+  const container = existingContainer ||
+    getOrCreateMessageContainer(id, "left");
 
   // Hoisted: the collapse decision below needs the same flag.
   const responseStreaming = kvps?.finished === false;
@@ -3271,7 +3972,8 @@ export function drawMessageResponse({
     responseActionButtons,
   );
 
-  if (group) updateProcessGroupHeader(group);
+  // The answer keeps the text; the generation step must not duplicate it.
+  regularizeDuplicateGenerationStep(container, content);
 
   return { element: container, actionButtons: responseActionButtons };
 }
@@ -3430,6 +4132,24 @@ export function drawMessageUser({
     userActionButtons,
     ":scope > .message-text",
   );
+
+  // Exactly one whole-turn status directly after this user row. It is keyed by
+  // the user identity, so later pushes and window remounts update it in place
+  // instead of minting a second status for the same turn.
+  const turn = getTurnInfoForMessage(arguments[0]) || {
+    key: getMessageCacheKey(arguments[0]) || `user:${String(id)}`,
+    current: false,
+    start: arguments[0]?.timestamp ?? null,
+    end: null,
+    last: arguments[0]?.timestamp ?? null,
+    steps: 0,
+    stopped: false,
+    completed: false,
+    streaming: false,
+    partial: false,
+    serverExact: false,
+  };
+  renderTurnStatus(messageContainer, turn);
 
   return { element: messageContainer, actionButtons: userActionButtons };
 }
@@ -3654,7 +4374,11 @@ export function drawMessageInfo({
     log: arguments[0],
   });
 
-  if (kvps?.finished) completeLastProcessGroup();
+  // Only the source-authoritative stop marker ends the open run here; the
+  // classifier keeps other finished info rows inside their run.
+  if (kvps?.finished && TURN_STOP_CONTENT.test(String(content ?? heading ?? ""))) {
+    completeLastProcessGroup({ force: true });
+  }
   return result;
 }
 
@@ -4184,7 +4908,7 @@ function adjustMarkdownRender(element) {
 /**
  * Create a new collapsible process group
  */
-function createProcessGroup(id) {
+function createProcessGroup(id, renderInfo = null) {
   const groupId = `process-group-${id}`;
   const group = document.createElement("div");
   group.id = groupId;
@@ -4197,25 +4921,50 @@ function createProcessGroup(id) {
     group.classList.add("expanded");
   }
 
-  // Create header
+  // The header is a compact DISCLOSURE only. It carries no run/response status:
+  // exactly one turn status lives next to the user row, and embedding a second
+  // GEN/END/metrics header here is what duplicated the status.
+  const contentId = `process-group-content-${id}`;
   const header = document.createElement("div");
-  header.classList.add("process-group-header");
+  header.classList.add("process-group-header", "process-group-disclosure");
+  header.setAttribute("role", "button");
+  header.setAttribute("tabindex", "0");
+  header.setAttribute("aria-expanded", String(initiallyExpanded));
+  header.setAttribute("aria-controls", contentId);
+  header.setAttribute("aria-label", "Show process steps");
+  // Every run is a tight arrow-only disclosure: the caret is the only visible
+  // control and accessibility comes from the aria-label.
+  header.classList.add("process-group-disclosure-compact");
   header.innerHTML = `
-    <span class="expand-icon"></span>
-    <span class="group-title">Processing...</span>
-    <span class="step-badge GEN">GEN</span>
-    <span class="group-metrics">
-      <span class="metric-time" title="Start time"><x-icon name="schedule"></x-icon><span class="metric-value">--:--</span></span>
-      <span class="metric-steps display-none" title="Steps"><x-icon name="footprint"></x-icon><span class="metric-value">0</span></span>
-      <span class="metric-notifications" title="Warnings/Info/Hint" hidden><x-icon name="priority_high"></x-icon><span class="metric-value">0</span></span>
-      <span class="metric-duration display-none" title="Duration"><x-icon name="timer"></x-icon><span class="metric-value">--</span></span>
-
-    </span>
+    <span class="expand-icon" aria-hidden="true"></span>
   `;
+
+  group.appendChild(header);
+
+  // Create content container
+  const content = document.createElement("div");
+  content.classList.add("process-group-content");
+  content.id = contentId;
+
+  // Create steps container
+  const steps = document.createElement("div");
+  steps.classList.add("process-steps");
+  content.appendChild(steps);
+
+  group.appendChild(content);
+
+  const syncDisclosure = () => {
+    const expanded = group.classList.contains("expanded");
+    header.setAttribute("aria-expanded", String(expanded));
+    // `inert` keeps the collapsed step list out of the tab order and the
+    // accessibility tree without removing the DOM extensions rely on.
+    content.inert = !expanded;
+  };
 
   group.__setExpanded = (expanded) => {
     const nextExpanded = Boolean(expanded);
     group.classList.toggle("expanded", nextExpanded);
+    syncDisclosure();
     const steps = group.querySelectorAll(".process-step");
     if (nextExpanded) {
       steps.forEach((step) => {
@@ -4233,23 +4982,21 @@ function createProcessGroup(id) {
     }
   };
 
-  // Add click handler for expansion
-  header.addEventListener("click", () => {
+  const toggleDisclosure = () => {
     group.__setExpanded(!group.classList.contains("expanded"));
+  };
+  // Plugin action buttons live inside the header; they must not toggle it.
+  header.addEventListener("click", (event) => {
+    if (event.target?.closest?.(".process-group-actions")) return;
+    toggleDisclosure();
   });
-
-  group.appendChild(header);
-
-  // Create content container
-  const content = document.createElement("div");
-  content.classList.add("process-group-content");
-
-  // Create steps container
-  const steps = document.createElement("div");
-  steps.classList.add("process-steps");
-  content.appendChild(steps);
-
-  group.appendChild(content);
+  header.addEventListener("keydown", (event) => {
+    if (event.target !== header) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    toggleDisclosure();
+  });
+  syncDisclosure();
 
   return group;
 }
@@ -4446,192 +5193,22 @@ function updateProcessGroupHeader(group) {
     _deferredGroupHeaders.add(group);
     return;
   }
-  const header = group.querySelector(".process-group-header");
-  const steps = group.querySelectorAll(".process-step");
-  const titleEl = header.querySelector(".group-title");
-  const badgeEl = header.querySelector(".step-badge");
-  const metricsEl = header.querySelector(".group-metrics");
-  const isCompleted = isProcessGroupComplete(group);
-  const notificationsEl = metricsEl?.querySelector(".metric-notifications");
-
-  // Update group title with the latest agent step heading
-  if (titleEl) {
-    // Find the last "agent" type step
-    const agentSteps = Array.from(steps).filter(
-      (step) => step.getAttribute("data-log-type") === "agent",
-    );
-    if (agentSteps.length > 0) {
-      const lastAgentStep = agentSteps[agentSteps.length - 1];
-      const lastHeading =
-        lastAgentStep.querySelector(".step-title")?.textContent;
-      if (lastHeading) {
-        const cleanTitle = cleanStepTitle(lastHeading, 50);
-        if (cleanTitle) {
-          titleEl.textContent = cleanTitle;
-        }
-      }
-    }
-  }
-
-  // Replace the header badge only when it actually changes: this runs on every
-  // streamed step, and `outerHTML` re-parses and swaps the node even when the
-  // code is identical.
-  const setBadge = (code) => {
-    const html = `<span class="step-badge ${code}">${code}</span>`;
-    if (badgeEl && badgeEl.outerHTML !== html) badgeEl.outerHTML = html;
-  };
-
-  // If completed, set badge to END
-  if (isCompleted) {
-    // set end badge
-    setBadge("END");
-    // remove shine from any steps
-    group.querySelectorAll(".step-title.shiny-text").forEach((el) => {
-      el.classList.remove("shiny-text");
-    });
-  } else {
-    // if not complete, clone the last step badge
-    if (badgeEl && steps.length > 0) {
-      const lastStep = steps[steps.length - 1];
-      setBadge(lastStep.getAttribute("data-step-code"));
-    }
-  }
-
-  // Update step count in metrics - All GEN steps from all agents per process group
-  const stepMetricContainerEl = metricsEl?.querySelector(".metric-steps");
-  const stepsMetricValEl =
-    stepMetricContainerEl?.querySelector(".metric-value");
-  if (stepsMetricValEl) {
-    let genSteps = Number(group.dataset.turnSteps ?? group.dataset.fullAgentSteps);
-    if (!Number.isFinite(genSteps)) {
-      genSteps = group.querySelectorAll(
-        '.process-step[data-log-type="agent"]',
-      ).length;
-    }
-    stepsMetricValEl.textContent = genSteps.toString();
-    if (genSteps <= 0)
-      stepMetricContainerEl.classList.add("display-none"); // hide when no steps
-    else stepMetricContainerEl.classList.remove("display-none");
-  }
-
-  // Update time metric
-  const timeMetricContainerEl = metricsEl?.querySelector(".metric-time");
-  const timeMetricEl = metricsEl?.querySelector(".metric-time .metric-value");
-  const startTimestamp = group.getAttribute("data-start-timestamp");
-  if (timeMetricEl && startTimestamp) {
-    // `data-start-timestamp` comes from the log item and may be seconds, millis
-    // or an ISO string depending on the producer; `timeToMs` normalises all three.
-    const date = new Date(timeToMs(startTimestamp));
-    const hour12 = getUserHour12();
-    const timeZone = getUserTimezone();
-    const timeKey = `${startTimestamp}:${hour12}:${timeZone}`;
-    if (timeMetricContainerEl?.dataset.timeKey !== timeKey) {
-      timeMetricEl.textContent = new Intl.DateTimeFormat(undefined, {
-        hour: hour12 ? "numeric" : "2-digit",
-        minute: "2-digit",
-        hour12,
-        timeZone,
-      }).format(date);
-      if (timeMetricContainerEl) {
-        const fullDateTime = formatDateTime(date.toISOString(), "short");
-        timeMetricContainerEl.title =
-          timeMetricContainerEl.dataset.bsOriginalTitle = fullDateTime;
-        timeMetricContainerEl.dataset.timeKey = timeKey;
-      }
-    }
-  }
-
-  // `fullStartTimestamp`/`fullEndTimestamp` hold the raw log timestamps (unix
-  // seconds from paging) while `data-timestamp` is already milliseconds. One
-  // unconditional `* 1000` here mixed the two units and produced a bogus duration
-  // (or 0) depending on which branch won. `timeToMs` normalises both.
-  const firstTimestampMs = group.dataset.turnStart
-    ? timeToMs(group.dataset.turnStart)
-    : group.dataset.fullStartTimestamp
-    ? timeToMs(group.dataset.fullStartTimestamp)
-    : timeToMs(steps[0]?.getAttribute("data-timestamp"));
-  const lastTimestampMs = group.dataset.turnEnd
-    ? timeToMs(group.dataset.turnEnd)
-    : group.dataset.fullEndTimestamp
-    ? timeToMs(group.dataset.fullEndTimestamp)
-    : timeToMs(steps[steps.length - 1]?.getAttribute("data-timestamp"));
-  const durationText =
-    isCompleted &&
-    metricsEl &&
-    (steps.length > 0 || Boolean(group.dataset.turnStart && group.dataset.turnEnd)) &&
-    firstTimestampMs > 0 &&
-    lastTimestampMs > 0 &&
-    formatDuration(Math.max(0, lastTimestampMs - firstTimestampMs));
-
-  const durationMetricContainerEl =
-    metricsEl?.querySelector(".metric-duration");
-  const durationMetricValEl =
-    durationMetricContainerEl?.querySelector(".metric-value");
-  if (durationMetricContainerEl && durationMetricValEl && durationText) {
-    durationMetricValEl.textContent = durationText;
-    durationMetricContainerEl.classList.remove("display-none");
-  } else if (durationMetricContainerEl) {
-    durationMetricContainerEl.classList.add("display-none");
-  }
-
-  if (notificationsEl) {
-    const fullWarningSteps = Number(group.dataset.fullWarningSteps);
-    const fullInfoSteps = Number(group.dataset.fullInfoSteps);
-    const counts = Number.isFinite(fullWarningSteps) &&
-        Number.isFinite(fullInfoSteps)
-      ? { warning: fullWarningSteps, info: fullInfoSteps }
-      : { warning: 0, info: 0 };
-    if (!Number.isFinite(fullWarningSteps) || !Number.isFinite(fullInfoSteps)) {
-      steps.forEach((step) => {
-        const stepType = step.getAttribute("data-log-type");
-        if (Object.prototype.hasOwnProperty.call(counts, stepType)) {
-          counts[stepType] += 1;
-        }
-      });
-    }
-
-    const totalNotifications = counts.warning + counts.info;
-    const countEl = notificationsEl.querySelector(".metric-value");
-    notificationsEl.classList.remove("status-wrn", "status-inf");
-
-    if (totalNotifications > 0) {
-      if (countEl) {
-        countEl.textContent = totalNotifications.toString();
-      }
-      if (counts.warning > 0) {
-        notificationsEl.classList.add("status-wrn");
-      } else if (counts.info > 0) {
-        notificationsEl.classList.add("status-inf");
-      }
-      notificationsEl.hidden = false;
-      notificationsEl.title = `Warnings: ${counts.warning}, Info: ${counts.info}`;
-    } else {
-      notificationsEl.hidden = true;
-    }
-  }
+  const header = group?.querySelector?.(".process-group-header");
+  if (!header) return;
+  const expanded = group.classList.contains("expanded");
+  header.setAttribute("aria-expanded", String(expanded));
+  const content = group.querySelector(":scope > .process-group-content");
+  // Keep the collapsed step list out of the tab order and the a11y tree. The
+  // DOM stays intact for extension hooks and deferred materialization.
+  if (content) content.inert = !expanded;
 }
 
 function isProcessGroupComplete(group) {
-  // Once a group is closed it stays closed. This must be checked FIRST: the live
-  // guard below is only needed to stop the *premature* close, and letting it
-  // override a completed group re-opened END back to a spinner whenever a plugin
-  // emitted a post-turn info step (which re-arms `progress_active`).
-  if (group?.dataset?.turnFinal === "0") return false;
-  if (group?.hasAttribute?.("data-group-complete")) return true;
-  // A live turn must never render END. `data-turn-active` mirrors the
-  // authoritative `turn_active` snapshot field (task liveness), not the display
-  // flag; without it the badge flipped to END 1.7-3.2 s in while steps kept
-  // arriving for another 13 s.
-  const historyEl = document.getElementById("chat-history");
-  if (historyEl?.dataset?.turnActive === "1" && group?.dataset?.turnCurrent !== "0") return false;
-  // naturally completed group
-  const response = group.querySelector(".process-group-response");
-  if (!response) return false;
-  // A response bubble that is still streaming must not close the group: the
-  // header flipped to END (and the next step split into a second group) while
-  // the turn was still running.
-  if (response.getAttribute("data-response-pending") === "1") return false;
-  return true;
+  // A run that is not part of the newest turn is settled history. The classifier
+  // stamps `turnCurrent` from the full log, so a historical run never becomes
+  // "current" just because it is the last DOM node after a page shift.
+  if (group?.dataset?.turnCurrent === "0") return true;
+  return group?.hasAttribute?.("data-group-complete") === true;
 }
 
 /**
@@ -4658,12 +5235,11 @@ export function healStaleStreamingRows() {
   const rows = history.querySelectorAll(".msg-content[data-streaming='1']");
   if (!rows.length) return;
   for (const node of rows) {
-    const container = node.closest(".process-group-response");
+    const container = node.closest(".message-container");
     const text = node.textContent || "";
     // Only a non-empty answer is worth re-rendering: an empty one is a step
     // placeholder, and swap-rendering it would just flash a blank bubble.
     if (!text.trim()) continue;
-    container?.removeAttribute("data-response-pending");
     const body = node.parentElement;
     if (body) {
       renderStandaloneMessageContent({
@@ -4690,26 +5266,19 @@ export function healStaleStreamingRows() {
  */
 export function refreshProcessGroupCompletion() {
   const group = getLastProcessGroup();
-  if (!group) return;
-  updateProcessGroupHeader(group);
+  if (group) updateProcessGroupHeader(group);
+  // The turn-end transition arrives with no step to repaint the status row.
+  updateTurnStatuses(getChatHistoryEl());
 }
 
 // manually complete last process group
-export function completeLastProcessGroup({ force = false } = {}) {
+export function completeLastProcessGroup(_options = {}) {
   const group = getLastProcessGroup();
   if (!group || isProcessGroupComplete(group)) return;
-  // A live turn must never be force-completed. `data-turn-active` is the
-  // authoritative progress flag (set from log_progress_active); without this the
-  // header showed END with a frozen 3s duration 3.2s in, while the turn ran on
-  // and kept appending steps.
-  const historyEl = document.getElementById("chat-history");
-  if (historyEl?.dataset?.turnActive === "1" && !force) return;
-  const response = group.querySelector(".process-group-response");
-  // While streaming, only an explicit force (sustained inactivity, error path)
-  // may close the group; normal callers must not end a live answer.
-  if (response?.getAttribute("data-response-pending") === "1" && !force) return;
-  response?.removeAttribute("data-response-pending");
   group.setAttribute("data-group-complete", "true");
+  group
+    .querySelectorAll(".step-title.shiny-text")
+    .forEach((element) => element.classList.remove("shiny-text"));
   updateProcessGroupHeader(group);
   if (hasJsExtensions("process_group_rendered")) {
     const previous = _pluginGroupCompletion.get(group);

@@ -6,7 +6,7 @@ from agent import AgentContext, UserMessage, AgentContextType
 from helpers.api import ApiHandler, Request, Response
 from helpers import files, projects
 from helpers.print_style import PrintStyle
-from helpers.message_admission import AttachmentConflict, attachment_conflict_response, encoded_attachment_identity, reserve_message
+from helpers.message_admission import AttachmentConflict, DuplicateMessage, attachment_conflict_response, encoded_attachment_identity, reserve_message
 from helpers.projects import activate_project
 from helpers.security import safe_filename
 from initialize import initialize_agent
@@ -102,6 +102,12 @@ class ApiMessage(ApiHandler):
                 context, incoming_id, message, (name for name, _ in uploads if name),
                 content_digest=content_digest, stable_digest=stable_digest,
             ) as admission:
+                if isinstance(admission, DuplicateMessage):
+                    return {
+                        "context_id": context_id,
+                        "response": "Duplicate message ignored.",
+                        "attachment_verification_unavailable": True,
+                    }
                 if admission is None:
                     return {"context_id": context_id, "response": "Duplicate message ignored."}
 

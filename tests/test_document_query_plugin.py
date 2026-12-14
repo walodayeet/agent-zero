@@ -77,6 +77,58 @@ class _StoreAgent:
         self.context = _StoreContext(context_id)
 
 
+def _registered_document_tool():
+    from plugins._document_query.extensions.python.skill_tools._10_document_query import RegisterDocumentQuery
+
+    bindings = {}
+    RegisterDocumentQuery(None).execute(bindings)
+    agent = _StoreAgent("document-tool-test")
+    agent.config = SimpleNamespace(profile="default")
+    agent.read_prompt = lambda name, **kwargs: f"{name}: {kwargs}"
+    tool = bindings["document_query"].factory(
+        agent=agent, name="document_query", method=None,
+        args={"document": "sample.txt"}, message="", loop_data=None,
+    )
+    tool.log = SimpleNamespace(update=lambda **kwargs: None)
+    return tool
+
+
+def test_registered_document_tool_reports_unavailable_sandbox(monkeypatch):
+    monkeypatch.setattr(document_query_module.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(document_query_module.runtime, "is_local_runtime", lambda: False)
+    stopped = []
+    monkeypatch.setattr(document_query_module.worker, "stop", lambda: stopped.append(True))
+    tool = _registered_document_tool()
+
+    result = run_async(tool.execute(document="sample.txt"))
+
+    assert result.message == (
+        "Document Query requires a supported sandbox; run Agent Zero in Docker "
+        "to use it. For trusted local plain text only, use text_editor "
+        "with action=read and destination=local. This does not extract PDFs "
+        "or other document formats."
+    )
+    assert result.break_loop is False
+    assert stopped == [True]
+
+
+def test_registered_document_tool_preserves_other_permission_errors(monkeypatch):
+    monkeypatch.setattr(document_query_module.os, "geteuid", lambda: 0)
+    stopped = []
+    monkeypatch.setattr(document_query_module.worker, "stop", lambda: stopped.append(True))
+
+    def deny(_directory):
+        raise PermissionError("unrelated denial")
+    monkeypatch.setattr(document_query_module.worker, "prepare_directory", deny)
+    tool = _registered_document_tool()
+
+    result = run_async(tool.execute(document="sample.txt"))
+
+    assert "unrelated denial" in result.message
+    assert "fw.document_query.error.md" in result.message
+    assert stopped == [True]
+
+
 def test_fetch_file_detects_mimetype_and_reads_once(tmp_path):
     document = tmp_path / "notes.txt"
     document.write_text("hello\nworld\n", encoding="utf-8", newline="\n")
@@ -522,6 +574,7 @@ def test_document_query_allows_uncapped_index_chunks():
 
 
 def test_document_query_store_reuses_vector_db_per_context(monkeypatch):
+    monkeypatch.setattr(document_query_module.os, "geteuid", lambda: 0)
     from plugins._sandboxing.helpers.storage import prepare_workspace
     monkeypatch.setattr('plugins._document_query.helpers.sandbox.worker.prepare_directory', prepare_workspace)
     monkeypatch.setattr(

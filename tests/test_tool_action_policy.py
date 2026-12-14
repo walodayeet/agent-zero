@@ -207,10 +207,12 @@ def test_browser_denial_hides_scoped_skill_overrides(monkeypatch, tmp_path, brow
 
 @pytest.mark.asyncio
 async def test_scheduler_skill_uses_whole_tool_access(monkeypatch):
+    monkeypatch.setenv("A0_PROMPT_CACHE", "1")
     tool_id = "plugin:_scheduler:scheduler"
     state = {}
     agent = object.__new__(Agent)
     agent.config = SimpleNamespace(profile="scheduler-skill-binding")
+    agent._turn_started = 1
     agent.context = SimpleNamespace(
         id="scheduler-skill-binding", get_data=state.get, set_data=state.__setitem__,
     )
@@ -235,8 +237,6 @@ async def test_scheduler_skill_uses_whole_tool_access(monkeypatch):
     # The fork's skill doc shows bare tool arguments (the decoder unwraps the
     # legacy `tool_name`/`tool_args` envelope), so assert the example command.
     assert '"action": "find_task_by_name"' in loader._load("scheduled-tasks").message
-    agent.data.pop(responses_tools.TOOL_SCHEMA_CACHE_KEY, None)
-    responses_tools._GLOBAL_TOOL_CACHE.clear()
     schemas, names = responses_tools.build_responses_function_tools(agent)
     assert names == {"scheduler": "scheduler"}
     assert schemas[0]["parameters"]["required"] == ["action"]
@@ -248,8 +248,20 @@ async def test_scheduler_skill_uses_whole_tool_access(monkeypatch):
     agent.loop_data.current_tool = tool
     await EnforceToolPolicy(agent).execute(tool_name="scheduler", tool_args=args)
 
+    other = object.__new__(Agent)
+    other.config = agent.config
+    other._turn_started = agent._turn_started
+    other.context = SimpleNamespace(id="other-scheduler-chat", get_data={}.get)
+    other.data = {}
+    assert responses_tools.build_responses_function_tools(other) == ([], {})
+    skills.set_loaded_skill_names(agent, [])
+    assert responses_tools.build_responses_function_tools(agent) == ([], {})
+    with pytest.raises(RepairableException, match="skill to be visible and loaded"):
+        await EnforceToolPolicy(agent).execute(tool_name="scheduler", tool_args=args)
+    loader._load("scheduled-tasks")
+
     run_args = {"action": "run_task", "uuid": "fixture"}
-    for denied_id in (tool_id, action_policy_id(tool_id, "run_task")):
+    for denied_id in (tool_id, "local:scheduler", action_policy_id(tool_id, "run_task")):
         policy(monkeypatch, allowed=[tool_id], blocked=[denied_id])
         assert responses_tools.build_responses_function_tools(agent) == ([], {})
         assert isinstance(agent.get_tool("scheduler", None, run_args, "", agent.loop_data), Unknown)

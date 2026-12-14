@@ -367,3 +367,55 @@ async def test_warm_system_prompt_cache_restores_responses_prompt_replacements(m
     assert builds["count"] == 1, (
         f"get_system_prompt must run once per turn, ran {builds['count']} times"
     )
+
+
+@pytest.mark.asyncio
+async def test_project_prompt_real_loading_skips_framework_agents_alias(
+    monkeypatch, tmp_path
+):
+    from helpers import files, projects
+
+    monkeypatch.setattr(files, "_base_dir", str(tmp_path))
+    (tmp_path / "usr" / "projects").mkdir(parents=True)
+    (tmp_path / "usr" / "plugins").mkdir(parents=True)
+    (tmp_path / "plugins").mkdir(parents=True)
+    projects.create_project("demo", {"title": "Demo"})
+    (tmp_path / "AGENTS.md").write_text("framework doc", encoding="utf-8")
+    project_root = tmp_path / "usr" / "projects" / "demo"
+    (project_root / "AGENTS.md").symlink_to(tmp_path / "AGENTS.md")
+
+    class FakeContext:
+        def get_data(self, key):
+            assert key == project_prompt.projects.CONTEXT_DATA_KEY_PROJECT
+            return "demo"
+
+    class FakeAgent:
+        context = FakeContext()
+
+        def read_prompt(self, prompt_file: str, **kwargs) -> str:
+            if prompt_file == "agent.system.projects.main.md":
+                return "project context may be active"
+            if prompt_file == "agent.system.projects.active.md":
+                return f"active project: {kwargs['project_path']}"
+            if prompt_file == "agent.protocol.projects.instructions.md":
+                return "protocol project instructions:\n" + kwargs["project_instructions"]
+            raise AssertionError(f"Unexpected prompt file: {prompt_file}")
+
+    loop_data = LoopData()
+    prompt = await project_prompt.build_prompt.__wrapped__(  # type: ignore[attr-defined]
+        FakeAgent(),
+        loop_data=loop_data,
+    )
+
+    assert "framework doc" not in prompt
+    assert "agents_md_instructions" not in loop_data.protocol_persistent
+    assert "framework doc" not in "\n".join(loop_data.protocol_persistent.values())
+
+    (project_root / "AGENTS.md").unlink()
+    (project_root / "AGENTS.md").write_text("project doc", encoding="utf-8")
+    loop_data = LoopData()
+    await project_prompt.build_prompt.__wrapped__(  # type: ignore[attr-defined]
+        FakeAgent(),
+        loop_data=loop_data,
+    )
+    assert "project doc" in loop_data.protocol_persistent["project_instructions"]

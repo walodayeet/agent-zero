@@ -357,3 +357,196 @@ def test_limited_poll_consumes_repeated_update_run(monkeypatch):
     rest = ss._windowed_log_output(log, from_no=first.end, limit=2)
     assert [item["content"] for item in rest.items] == ["B"]
     assert rest.end == 4
+
+
+def _turn_log():
+    log = Log()
+    user = log.log(type="user", content="hello")
+    for index in range(5):
+        log.log(type="tool", content=f"step {index}")
+    log.log(
+        type="response",
+        content="answer",
+        agentno=0,
+        kvps={"response_completed_at": 999.0},
+    )
+    return log, user
+
+
+def test_last_turn_summary_counts_whole_turn_and_uses_completion_time():
+    from helpers import state_snapshot as snapshot
+
+    log, user = _turn_log()
+    items = list(log.logs)
+    updates = list(log.updates)
+    index = snapshot._find_last_user_index(items)
+
+    summary = snapshot._last_turn_summary(log, items, log.guid, len(updates), False, index)
+    assert summary["steps"] == 5
+    assert summary["start"] == user.timestamp
+    assert summary["end"] == 999.0
+    assert summary["state"] == "completed"
+    assert summary["warning_steps"] == 0
+    assert summary["info_steps"] == 0
+    assert summary["last"] == items[-1].timestamp
+    assert summary["key"] == "no:0", "an id-less user row falls back to its item number"
+
+    running = snapshot._last_turn_summary(log, items, log.guid, len(updates), True, index)
+    assert running["state"] == "running"
+    assert running["end"] is None
+
+
+def test_mid_commentary_finished_is_not_completion_and_stop_marker_wins():
+    from helpers import state_snapshot as snapshot
+
+    log = Log()
+    log.log(type="user", content="hello")
+    log.log(type="response", content="commentary", agentno=0, kvps={"finished": True})
+    items = list(log.logs)
+    index = snapshot._find_last_user_index(items)
+    summary = snapshot._last_turn_summary(log, items, log.guid, len(log.updates), False, index)
+    assert summary["state"] == "ended", "mid-commentary finished must not complete the turn"
+
+    log.log(type="info", content="Agent process stopped.", finished=True)
+    items = list(log.logs)
+    summary = snapshot._last_turn_summary(log, items, log.guid, len(log.updates), True, index)
+    assert summary["state"] == "stopped", "the stop marker wins even while turn_active is true"
+    assert summary["end"] == items[-1].timestamp
+    assert summary["info_steps"] == 0, "the terminal stop row is a marker, not a counted step"
+
+
+def test_stopped_turn_metadata_on_the_user_row_is_authoritative():
+    from helpers import state_snapshot as snapshot
+
+    log = Log()
+    log.log(type="user", content="hello", kvps={"turn_stopped_at": 123.0})
+    log.log(type="agent", content="working")
+    items = list(log.logs)
+    index = snapshot._find_last_user_index(items)
+    summary = snapshot._last_turn_summary(log, items, log.guid, len(log.updates), True, index)
+    assert summary["state"] == "stopped"
+    assert summary["end"] == 123.0
+
+
+def test_turn_summary_attaches_to_user_rows_and_to_one_delta_row(monkeypatch):
+    from helpers import state_snapshot as snapshot
+
+    monkeypatch.setenv("A0_LOG_WINDOW", "3")
+    log, user = _turn_log()
+    items = list(log.logs)
+    updates = list(log.updates)
+    index = snapshot._find_last_user_index(items)
+    summary = snapshot._last_turn_summary(log, items, log.guid, len(updates), False, index)
+
+    window = snapshot._windowed_log_output(
+        log, 0, 0, captured=(items, updates, log.guid)
+    )
+    assert len(window.items) == 3
+    assert all(row["type"] != "user" for row in window.items)
+    snapshot._attach_turn_summaries(
+        log, items, window.items, log.guid, len(updates), False, index, summary
+    )
+    carriers = [row for row in window.items if "turn_summary" in row]
+    assert len(carriers) == 1, "the active summary rides one shipped row, not every row"
+    assert carriers[0]["turn_summary"]["steps"] == 5
+
+    page = snapshot._windowed_log_output(
+        log, 0, 1, page_from_no=0, captured=(items, updates, log.guid)
+    )
+    snapshot._attach_turn_summaries(
+        log, items, page.items, log.guid, len(updates), False, index, summary
+    )
+    assert page.items[0]["type"] == "user"
+    assert page.items[0]["kvps"]["turn_summary"]["steps"] == 5
+    assert "turn_summary" not in page.items[0], "user rows use kvps, never a duplicate top-level copy"
+
+
+@pytest.mark.asyncio
+async def test_liveness_only_push_carries_the_fresh_whole_turn_summary(monkeypatch):
+    from dataclasses import replace
+
+    from helpers import state_snapshot as snapshot
+
+    monkeypatch.setenv("A0_LOG_WINDOW", "3")
+    log, _user = _turn_log()
+    ctx = SimpleNamespace(id="synthetic-turn-summary", log=log, paused=False, _turn_state="active")
+
+    class Notifications:
+        def output_with_state(self, start=0):
+            return [], "notifications", 0
+
+    monkeypatch.setattr(snapshot.AgentContext, "get", staticmethod(lambda _: ctx))
+    monkeypatch.setattr(
+        snapshot.AgentContext,
+        "get_notification_manager",
+        staticmethod(lambda: Notifications()),
+    )
+    monkeypatch.setattr(snapshot.TaskScheduler, "get", staticmethod(lambda: object()))
+    # Target the summary delivery path, not whichever turn-active detector this
+    # tree carries (HEAD and the shared working tree intentionally differ here).
+    turn_state = {"active": True}
+    monkeypatch.setattr(snapshot, "_context_turn_active", lambda _ctx: turn_state["active"])
+    request = snapshot.StateRequestV1(
+        context=ctx.id,
+        log_from=0,
+        notifications_from=0,
+        timezone="UTC",
+    )
+
+    first = await snapshot.build_snapshot_from_request(request=request, include_collections=False)
+    assert first["turn_active"] is True
+    assert len(first["logs"]) == 3
+    assert first["log_turn_summary"]["state"] == "running"
+    assert first["log_turn_summary"]["steps"] == 5
+    assert any("turn_summary" in row for row in first["logs"])
+
+    turn_state["active"] = False
+    second = await snapshot.build_snapshot_from_request(
+        request=replace(request, log_from=first["log_version"]),
+        include_collections=False,
+    )
+    assert second["logs"] == [], "liveness-only push ships no rows"
+    assert second["log_version"] == first["log_version"], "the cursor does not advance"
+    assert second["turn_active"] is False
+    assert second["log_turn_summary"]["state"] == "completed"
+    assert second["log_turn_summary"]["end"] == 999.0
+
+
+def test_summary_counts_stop_at_the_true_final_answer():
+    from helpers import state_snapshot as snapshot
+
+    log = Log()
+    log.log(type="user", content="hello")
+    log.log(type="tool", content="real step")
+    log.log(type="response", content="answer", agentno=0,
+            kvps={"response_completed_at": 999.0})
+    log.log(type="warning", content="late warning")
+    log.log(type="tool", content="late tool result")
+    log.log(type="info", content="late bookkeeping")
+    items = list(log.logs)
+    index = snapshot._find_last_user_index(items)
+    summary = snapshot._last_turn_summary(
+        log, items, log.guid, len(log.updates), False, index
+    )
+    assert summary["steps"] == 1, "only the step before the final counts"
+    assert summary["warning_steps"] == 0, "post-final warnings do not inflate the turn"
+    assert summary["info_steps"] == 0, "post-final bookkeeping does not inflate the turn"
+    assert summary["state"] == "completed"
+    assert summary["end"] == 999.0
+
+
+def test_finished_only_historical_turn_is_ended_honestly():
+    from helpers import state_snapshot as snapshot
+
+    log = Log()
+    log.log(type="user", content="hello")
+    log.log(type="agent", content="generation")
+    response = log.log(type="response", content="legacy answer", agentno=0,
+                       kvps={"finished": True})
+    log.log(type="user", content="next turn")
+    items = list(log.logs)
+    summary = snapshot._summarize_turn(
+        items, 0, turn_active=False, is_last_turn=False, version=len(log.updates)
+    )
+    assert summary["state"] == "ended", "finished alone is not a sound completion marker"
+    assert summary["end"] == response.timestamp

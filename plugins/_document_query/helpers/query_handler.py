@@ -5,7 +5,12 @@ from urllib.parse import unquote, urlparse
 
 from helpers.tool import Tool, Response
 from helpers.strings import truncate_text
-from plugins._document_query.helpers.document_query import DocumentQueryHelper
+from plugins._document_query.helpers.document_query import (
+    DocumentQueryHelper, DocumentSandboxUnavailable, NativeIndexUnavailable, NativeParserUnavailable, use_native_document_worker,
+)
+
+
+MAX_NATIVE_DOCUMENTS = 4
 
 
 class DocumentQueryTool(Tool):
@@ -34,7 +39,10 @@ class DocumentQueryTool(Tool):
         )
         from plugins._document_query.helpers.sandbox import worker
 
+        native = use_native_document_worker()
         try:
+            if native and len(document_uris) > MAX_NATIVE_DOCUMENTS:
+                raise ValueError(f"Native Document Query accepts up to {MAX_NATIVE_DOCUMENTS} documents per call")
             progress = []
 
             def progress_callback(msg):
@@ -46,8 +54,7 @@ class DocumentQueryTool(Tool):
             )
             helper.destination = str(kwargs.get("destination") or "local")
             progress_callback("Preparing document parser")
-            _, mounts = helper.store.settings()
-            await worker.aprepare(mounts=mounts)
+            await helper.store.prepare()
             if not queries:
                 gather_timeout = helper.config.get("gather_timeout", 120)
                 try:
@@ -68,13 +75,24 @@ class DocumentQueryTool(Tool):
             else:
                 _, content = await helper.document_qa(document_uris, queries)
             return Response(message=content, break_loop=False)
+        except (DocumentSandboxUnavailable, NativeIndexUnavailable, NativeParserUnavailable):
+            return Response(
+                message=(
+                    "Document Query requires a supported sandbox; run Agent Zero in Docker "
+                    "to use it. For trusted local plain text only, use text_editor "
+                    "with action=read and destination=local. This does not extract PDFs "
+                    "or other document formats."
+                ),
+                break_loop=False,
+            )
         except Exception as e:  # pylint: disable=broad-exception-caught
             return Response(
                 message=self.agent.read_prompt("fw.document_query.error.md", error=e),
                 break_loop=False,
             )
         finally:
-            await asyncio.to_thread(worker.stop)
+            if not native:
+                await asyncio.to_thread(worker.stop)
 
     def _stream_answer(self, text: str):
         self.log.update(content=text)

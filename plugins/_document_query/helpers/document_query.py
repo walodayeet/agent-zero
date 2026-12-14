@@ -10,6 +10,8 @@ import uuid
 import weakref
 import json
 import mimetypes
+import os
+import sys
 import threading
 from datetime import datetime
 from typing import Any, Callable, List, Sequence, Tuple
@@ -19,13 +21,17 @@ from langchain_core.messages import SystemMessage, HumanMessage
 import numpy as np
 from langchain_core.documents import Document
 
-from helpers import files, errors
+from helpers import files, errors, runtime
 from helpers.print_style import PrintStyle
 from helpers.sandbox import SandboxMount
 from agent import Agent
 
 from plugins._document_query.helpers.fetch import FetchedDocument, fetch_public_resource
 from plugins._document_query.helpers.sandbox import worker, parser_config, payload
+from plugins._document_query.helpers.native_linux_index import NativeIndexUnavailable, call_native_index
+from plugins._document_query.helpers.native_linux_parser import (
+    MAX_INPUT_BYTES, NativeParserUnavailable, parse_native_document, probe_native_parser,
+)
 
 
 DEFAULT_SEARCH_THRESHOLD = 0.5
@@ -64,6 +70,14 @@ def _load_config(agent: Agent) -> dict:
     return get_plugin_config("_document_query", agent=agent) or {}
 
 
+class DocumentSandboxUnavailable(Exception):
+    """No supported document sandbox can start in this runtime."""
+
+
+def use_native_document_worker() -> bool:
+    return sys.platform == "linux" and os.geteuid() != 0 and runtime.is_local_runtime()
+
+
 class DocumentQueryStore:
     """FAISS Store for document query results."""
 
@@ -92,11 +106,20 @@ class DocumentQueryStore:
     def __init__(self, agent: Agent):
         self.agent = agent
         self.config = _load_config(agent)
-        directory = Path(tempfile.gettempdir()) / f"a0-doc-query-{uuid.uuid4().hex}"
-        if not worker.prepare_directory(directory):
-            raise FileExistsError(directory)
+        self.native_index = None
+        self.index_mount = None
+        if use_native_document_worker():
+            directory = Path(tempfile.mkdtemp(prefix="a0-doc-query-"))
+            self.native_index = directory
+        else:
+            # The PRoot sandbox needs root to allocate a separate worker identity.
+            if getattr(os, "geteuid", lambda: -1)() != 0:
+                raise DocumentSandboxUnavailable()
+            directory = Path(tempfile.gettempdir()) / f"a0-doc-query-{uuid.uuid4().hex}"
+            if not worker.prepare_directory(directory):
+                raise FileExistsError(directory)
+            self.index_mount = SandboxMount(directory, "/index", read_only=False)
         weakref.finalize(self, shutil.rmtree, directory, True)
-        self.index_mount = SandboxMount(directory, "/index", read_only=False)
         self._model = None
 
     @property
@@ -109,9 +132,20 @@ class DocumentQueryStore:
         config, mounts = parser_config(self.config)
         return config, [self.index_mount, *mounts]
 
+    async def prepare(self):
+        if self.native_index is not None:
+            await probe_native_parser()
+            await call_native_index(self.native_index, None)
+        else:
+            _, mounts = self.settings()
+            await worker.aprepare(mounts=mounts)
+
     async def _call(self, operation, **fields):
+        request = {"operation": operation, **fields}
+        if self.native_index is not None:
+            return await call_native_index(self.native_index, request)
         _, mounts = self.settings()
-        return await worker.acall({"operation": operation, **fields}, mounts=mounts)
+        return await worker.acall(request, mounts=mounts)
 
     @staticmethod
     def normalize_uri(uri: str) -> str:
@@ -143,6 +177,8 @@ class DocumentQueryStore:
                 metadata={**(metadata or {}), "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
             )
             return True, ids
+        except NativeIndexUnavailable:
+            raise
         except Exception as exc:
             PrintStyle.error(f"Error indexing {uri}: {errors.format_error(exc)}")
             return False, []
@@ -171,6 +207,8 @@ class DocumentQueryStore:
             vector = await self.model.aembed_query(query)
             rows = await self._call("search", vector=vector, limit=limit, threshold=threshold, filter=filter, uris=uris)
             return [Document(**row) for row in rows]
+        except NativeIndexUnavailable:
+            raise
         except Exception as exc:
             PrintStyle.error(f"Error searching documents: {exc}")
             return []
@@ -357,10 +395,20 @@ class DocumentQueryHelper:
         self.progress_callback(f"Fetching document content")
         await self.agent.handle_intervention()
         parsed = urlparse(document_uri)
+        native = getattr(self.store, "native_index", None) is not None
+        limit = self.config.get("max_remote_bytes", 50 * 1024 * 1024)
+        if native:
+            limit = min(MAX_INPUT_BYTES, int(limit))
         if self.destination == "local" or (parsed.scheme and parsed.scheme != "file" and len(parsed.scheme) != 1):
-            document = await fetch_public_resource(
-                document_uri, self.config, self.agent.handle_intervention,
-            )
+            if native:
+                document = await fetch_public_resource(
+                    document_uri, {**self.config, "max_remote_bytes": limit},
+                    self.agent.handle_intervention, max_local_bytes=limit,
+                )
+            else:
+                document = await fetch_public_resource(
+                    document_uri, self.config, self.agent.handle_intervention,
+                )
         else:
             from helpers import destination_files
 
@@ -370,14 +418,20 @@ class DocumentQueryHelper:
                 raise ValueError(f"Unsupported document type: {path}")
             data = await destination_files.read(
                 self.agent, self.destination, path,
-                limit=int(self.config.get("max_remote_bytes", 50 * 1024 * 1024)),
+                limit=int(limit),
             )
             revision = hashlib.sha256(data).hexdigest()
             uri = f"destination-file://{quote(str(self.agent.context.id), safe='')}/{quote(self.destination, safe='')}/{revision}/{quote(path.lstrip('/'), safe='/')}"
             document = FetchedDocument(uri=uri, source_uri=document_uri, scheme="file", mimetype=mime, content=data)
             self._destination_uris[document_uri] = self.store.normalize_uri(uri)
 
+        if native and document.mimetype not in {"text/plain", "application/pdf"}:
+            raise ValueError("Native Document Query supports plain text and text PDFs only; use the guest sandbox for other formats")
         document_uri_norm = self.store.normalize_uri(document.uri)
+        if native and document.scheme == "file" and not document.uri.startswith("destination-file://"):
+            revision = hashlib.sha256(document.content).hexdigest()
+            document_uri_norm = f"{document_uri_norm}#sha256={revision}"
+            self._destination_uris[document_uri] = document_uri_norm
         await self.agent.handle_intervention()
         exists = await self.store.document_exists(document_uri_norm)
         document_content = ""
@@ -410,5 +464,7 @@ class DocumentQueryHelper:
     async def _parse_document(self, document: FetchedDocument, timeout: float) -> str:
         async with _parser_semaphore(self.config):
             self.progress_callback("Parsing document content in sandbox")
+            if getattr(self.store, "native_index", None) is not None:
+                return await parse_native_document(document.content, document.mimetype, timeout)
             config, mounts = self.store.settings()
             return await worker.acall(payload(document, config), timeout=timeout, mounts=mounts)

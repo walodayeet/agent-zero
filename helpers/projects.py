@@ -1,5 +1,5 @@
 import os
-from typing import NotRequired, TypedDict, TYPE_CHECKING, cast
+from typing import Callable, NotRequired, TypedDict, TYPE_CHECKING, cast
 
 from helpers import files, dirty_json, persist_chat, file_tree, extension
 from helpers.print_style import PrintStyle
@@ -15,13 +15,7 @@ PROJECT_KNOWLEDGE_DIR = "knowledge"
 PROJECT_SKILLS_DIR = "skills"
 PROJECT_HEADER_FILE = "project.json"
 PROJECT_MCP_SERVERS_FILE = "mcp_servers.json"
-PROJECT_AGENTS_MD_FILES = (
-    "AGENTS.override.md",
-    "AGENTS.Override.md",
-    "AGENTS.md",
-    "Agents.md",
-    "agents.md",
-)
+PROJECT_AGENTS_MD_FILES = files.AGENTS_MD_FILES
 DEFAULT_MCP_SERVERS_CONFIG = '{\n    "mcpServers": {}\n}'
 
 CONTEXT_DATA_KEY_PROJECT = "project"
@@ -586,7 +580,11 @@ def get_agents_md_chain(root: str, target: str) -> list[tuple[str, str]]:
     chain = []
     for dir_path in dirs:
         for filename in PROJECT_AGENTS_MD_FILES:
-            matches = files.read_text_files_in_dir(dir_path, pattern=filename)
+            matches = files.read_text_files_in_dir(
+                dir_path,
+                pattern=filename,
+                exclude=files.is_framework_agents_md_file,
+            )
             if filename not in matches:
                 continue
             chain.append((files.get_abs_path(dir_path, filename), matches[filename]))
@@ -625,11 +623,14 @@ def build_agents_md_protocol(name: str, target: str | None = None) -> str:
     ).strip()
 
 
-def get_additional_instructions_files(name: str):
+def get_additional_instructions_files(
+    name: str,
+    exclude: Callable[[str], bool] | None = None,
+):
     instructions_folder = files.get_abs_path(
         get_project_folder(name), PROJECT_META_DIR, PROJECT_INSTRUCTIONS_DIR
     )
-    return files.read_text_files_in_dir(instructions_folder)
+    return files.read_text_files_in_dir(instructions_folder, exclude=exclude)
 
 
 def get_project_instruction_files(
@@ -644,7 +645,10 @@ def get_project_instruction_files(
         if agents_md:
             result.append(agents_md)
 
-    additional_instructions = get_additional_instructions_files(name)
+    additional_instructions = get_additional_instructions_files(
+        name,
+        exclude=files.is_framework_agents_md_file,
+    )
     for filename in sorted(additional_instructions):
         path = files.get_abs_path(
             project_folder,

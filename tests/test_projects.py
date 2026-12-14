@@ -464,7 +464,8 @@ def test_project_system_prompt_respects_disabled_agents_md(monkeypatch, tmp_path
 
 def test_agents_md_chain_walks_direct_path_only(monkeypatch, tmp_path):
     _prepare_project_tree(monkeypatch, tmp_path)
-    root = tmp_path
+    root = tmp_path / "workspace"
+    root.mkdir()
     (root / "AGENTS.md").write_text("root doc", encoding="utf-8")
     target = root / "services" / "payments"
     sibling = root / "services" / "auth"
@@ -505,6 +506,115 @@ def test_agents_md_protocol_excludes_project_root_and_keeps_subdir(
         target=str(api_dir / "handler.py"),
     )
 
-    assert "framework doc" in protocol
+    assert "framework doc" not in protocol
+    assert "### path: /a0/AGENTS.md" not in protocol
     assert "api doc" in protocol
     assert "project root doc" not in protocol
+
+
+def test_framework_agents_md_identity_guard(monkeypatch, tmp_path):
+    _prepare_project_tree(monkeypatch, tmp_path)
+    (tmp_path / "AGENTS.md").write_text("framework doc", encoding="utf-8")
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    (tools_dir / "AGENTS.md").write_text("tools doc", encoding="utf-8")
+    alias_root = tmp_path / "a0-alias"
+    alias_root.symlink_to(tmp_path, target_is_directory=True)
+
+    assert files.is_framework_agents_md_file(str(tmp_path / "AGENTS.md"))
+    assert files.is_framework_agents_md_file("/a0/AGENTS.md")
+    assert files.is_framework_agents_md_file(str(alias_root / "AGENTS.md"))
+    assert not files.is_framework_agents_md_file(str(tools_dir / "AGENTS.md"))
+    assert not files.is_framework_agents_md_file(str(tmp_path / "tools" / "notes.md"))
+
+
+def test_framework_agents_md_guard_matches_outbound_root_symlink_aliases(
+    monkeypatch, tmp_path, tmp_path_factory
+):
+    _prepare_project_tree(monkeypatch, tmp_path)
+    outbound = tmp_path_factory.mktemp("framework-doc")
+    outbound_doc = outbound / "framework.md"
+    outbound_doc.write_text("outbound framework doc", encoding="utf-8")
+    (tmp_path / "AGENTS.md").symlink_to(outbound_doc)
+    alias_root = tmp_path / "root-alias"
+    alias_root.symlink_to(tmp_path, target_is_directory=True)
+    project = tmp_path / "usr" / "projects" / "demo"
+    project.mkdir(parents=True)
+    (project / "AGENTS.md").symlink_to(alias_root / "AGENTS.md")
+    (project / "regular.md").write_text("project rule", encoding="utf-8")
+
+    assert files.is_framework_agents_md_file(str(alias_root / "AGENTS.md"))
+    assert files.is_framework_agents_md_file(str(project / "AGENTS.md"))
+    assert not files.is_framework_agents_md_file(str(project / "regular.md"))
+    assert projects.get_agents_md_chain(str(tmp_path), str(project)) == []
+
+
+def test_agents_md_chain_skips_framework_root_and_keeps_legit_files(
+    monkeypatch, tmp_path, tmp_path_factory
+):
+    _prepare_project_tree(monkeypatch, tmp_path)
+    (tmp_path / "AGENTS.md").write_text("framework doc", encoding="utf-8")
+    project_root = tmp_path / "usr" / "projects" / "demo"
+    project_root.mkdir(parents=True)
+    (project_root / "AGENTS.md").write_text("project doc", encoding="utf-8")
+
+    chain = projects.get_agents_md_chain(str(tmp_path), str(project_root))
+    assert [content for _, content in chain] == ["project doc"]
+
+    alias_root = tmp_path / "a0-alias"
+    alias_root.symlink_to(tmp_path, target_is_directory=True)
+    chain = projects.get_agents_md_chain(
+        str(alias_root), str(alias_root / "usr" / "projects" / "demo")
+    )
+    assert [content for _, content in chain] == ["project doc"]
+
+    external = tmp_path_factory.mktemp("external-project")
+    (external / "AGENTS.md").write_text("linked doc", encoding="utf-8")
+    linked = tmp_path / "usr" / "projects" / "linked"
+    linked.symlink_to(external, target_is_directory=True)
+    chain = projects.get_agents_md_chain(str(external), str(linked))
+    assert [content for _, content in chain] == ["linked doc"]
+
+
+def test_project_agents_md_symlink_to_framework_is_skipped(monkeypatch, tmp_path):
+    _prepare_project_tree(monkeypatch, tmp_path)
+    projects.create_project("demo", {"title": "Demo"})
+    (tmp_path / "AGENTS.md").write_text("framework doc", encoding="utf-8")
+    project_root = tmp_path / "usr" / "projects" / "demo"
+    (project_root / "AGENTS.md").symlink_to(tmp_path / "AGENTS.md")
+
+    assert projects.get_project_agents_md_instruction_file("demo") is None
+    instructions = projects.build_system_prompt_vars("demo")["project_instructions"]
+    assert "framework doc" not in instructions
+    assert "AGENTS.md" not in instructions
+
+    (project_root / "AGENTS.md").unlink()
+    (project_root / "AGENTS.md").write_text("project doc", encoding="utf-8")
+    instructions = projects.build_system_prompt_vars("demo")["project_instructions"]
+    assert "project doc" in instructions
+    assert "### path: /a0/usr/projects/demo/AGENTS.md" in instructions
+
+
+def test_project_instruction_alias_to_framework_agents_is_skipped(monkeypatch, tmp_path):
+    _prepare_project_tree(monkeypatch, tmp_path)
+    projects.create_project("demo", {"title": "Demo"})
+    (tmp_path / "AGENTS.md").write_text("framework doc", encoding="utf-8")
+    instructions_dir = (
+        tmp_path / "usr" / "projects" / "demo" / ".a0proj" / "instructions"
+    )
+    (instructions_dir / "inherited.md").symlink_to(tmp_path / "AGENTS.md")
+    (instructions_dir / "ordinary.md").write_text("ordinary rule", encoding="utf-8")
+    (tmp_path / "docs.md").write_text("linked ordinary doc", encoding="utf-8")
+    (instructions_dir / "linked.md").symlink_to(tmp_path / "docs.md")
+
+    instructions = projects.build_system_prompt_vars("demo")["project_instructions"]
+
+    assert "ordinary rule" in instructions
+    assert "linked ordinary doc" in instructions
+    assert "framework doc" not in instructions
+
+    # Explicit/editor surface keeps the authored file listing; only the
+    # automatic prompt collection applies the framework alias exclusion.
+    raw = projects.get_additional_instructions_files("demo")
+    assert raw["inherited.md"] == "framework doc"
+    assert raw["ordinary.md"] == "ordinary rule"

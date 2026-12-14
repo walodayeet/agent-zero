@@ -1,8 +1,8 @@
 ### code_execution_tool
-run terminal, python, or nodejs commands
+run terminal, python, or nodejs commands in a destination listed in EXTRAS; `local` means direct host execution and is not isolated
 args:
 - `runtime`: `terminal`, `python`, `nodejs`, or `output`
-- `destination`: execution target from EXTRAS; default `default`
+- `destination`: execution target from EXTRAS; on a host without a sandbox, pass `local` for ordinary authorized work
 - `code`: command or script code as a single string, required for `terminal`, `python`, and `nodejs`
 - `session`: terminal session id; default `0`. Distinct session ids are independent terminals: concurrent calls on different sessions run in parallel, while calls on the SAME session are queued one after another (each session is one PTY). Use distinct sessions when you want independent commands to run at the same time.
 - `reset`: kill a session before running; `true` or `false`
@@ -10,9 +10,9 @@ args:
 - `background`: same as `wait: false`; use it for long servers, builds and tests, then read the result with the `task` tool
 rules:
 - place the command or script in `code`
-- for ad hoc tasks, development, builds, tests, and experiments, create a named temporary sandbox with the `sandbox` tool and reuse it for the task. Honor an explicitly requested or already assigned destination.
+- use a named temporary sandbox for ad hoc tasks, development, builds, tests, and experiments when EXTRAS lists a sandbox destination, and reuse it for the task. Honor an explicitly requested or already assigned destination.
 - save needed results outside a task sandbox before deleting it, or let the temporary sandbox expire after inactivity
-- use `destination=local` only for work that requires direct access to the running Agent Zero framework or its operating system. If no sandbox is available for a task that belongs in one, report the blocker.
+- when EXTRAS lists no sandbox destination but lists an available local destination, ordinary authorized work on this host uses an explicit `destination=local` in an authorized workspace; it is not isolated. Stop and report the blocker if the task requires isolation.
 - keep the same `destination` for a session's commands, output polls, interactive input, and reset
 - for connected-host workflows, load the `host-code-execution` skill. Use `destination=host` only when the task requires the connected computer and that computer has enabled code execution. Use `input` with the same destination and session for terminal input.
 - use `runtime=output` to poll running work

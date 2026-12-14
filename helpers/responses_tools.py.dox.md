@@ -23,7 +23,7 @@
 - Code execution, terminal input, the text editor, vision, document queries, and browser file actions expose a destination argument. The execution schema omits the framework-owned `allow_running` input flag.
 - Native local descriptions preserve full policy-filtered operational guidance. Convert unfenced and JSON-fenced A0 envelope examples to argument-only examples using the shared tool-request parser; preserve unrelated JSON and non-JSON code fences. Catalog summaries remain separate.
 - Web search is skill/CLI-owned and has no bundled function-tool schema.
-- Emit registered skill tools from the declaration returned by Tool Access. Existing tool declarations take precedence over a duplicate name.
+- Emit registered skill tools from the declaration returned by Tool Access. Existing tool declarations take precedence over a duplicate name. Key native schema caches by current approved skill declarations so a skill load or unload takes effect mid-turn and another chat's cached schema cannot advertise an inactive skill.
 - Native Browser calls expose the CDP method, arbitrary parameter object, tab ID and attached session ID after the Browser skill is loaded.
 - Preserve original Agent Zero tool names through the native Responses name map.
 - Keep MCP tool schemas merged after local prompt-derived tools.

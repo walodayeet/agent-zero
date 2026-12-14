@@ -26,6 +26,7 @@
 - LiteParse uses its bundled OCR implementation and must not trigger installation of the legacy system OCR packages.
 - LiteParse subprocesses use the guest interpreter and derive their import root from the module path before resolving the `/app/plugins/_document_query` symlink to `/plugin`. Parser source depends only on the standalone `helpers/document.py` value object, standard-library logging and guest packages. First-use installation is outside the document processing deadline; cancellation stops the child sandbox.
 - The tool stops its prepared worker on every exit, including cache hits and fetch failures before any parse.
+- On unprivileged native Linux x86-64, Document Query accepts UTF-8 text and text PDFs only, with a 4 MiB per-file and four-document per-call limit. Parsing uses a separate Landlock- and seccomp-restricted child without filesystem access; indexing uses a separate restricted child scoped to the private per-context directory. Both must be ready before fetching. Other runtimes retain the root-managed guest. Unsupported isolation fails closed; memory knowledge loading remains guest-only.
 
 - Create new temporary index directories writable by the document worker at creation and release them with their store.
 

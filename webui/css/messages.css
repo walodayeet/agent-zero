@@ -1,5 +1,5 @@
 /* Chat History */
-#chat-history {
+:is(#chat-history, .message-window-staging) {
   background-color: transparent;
   position: relative;
   display: -webkit-flex;
@@ -16,15 +16,18 @@
   overflow-anchor: auto;
   scroll-behavior: auto !important; /* avoid infinite scrolling! */
   padding-left: var(--spacing-sm) !important;
-  padding-right: var(--spacing-md) !important;
+  padding-right: max(
+    var(--spacing-md),
+    var(--transcript-rail-inset, 0px)
+  ) !important;
   padding-top: 4rem !important;
   padding-bottom: 4rem !important;
   /* No `transition: all` here: a transition on the scrolling container is a
      style-recalc/jank source, and nothing uses it. */
 }
 
-#chat-history.message-window-staging,
-#chat-history.message-window-staging * {
+.message-window-staging,
+.message-window-staging * {
   animation: none !important;
   transition: none !important;
 }
@@ -79,6 +82,182 @@
   position: relative;
   width: 100%;
   padding-left: 20%;
+}
+
+/* The single whole-turn status directly below the user row. It reuses the
+   process-header metric grammar; it is not a disclosure and never carries run
+   chrome. `margin-top` cancels `.message-user`'s action-row compensation so the
+   status sits under the actions, not over them. */
+/* The user container is a row for the bubble; the status must be a full-width
+   row BELOW it, aligned to the assistant prose edge, not beside it. */
+.message-container.user-container:has(> .turn-status) {
+  flex-direction: column;
+  align-items: flex-end;
+  padding-left: 0;
+}
+
+.message-container.user-container:has(> .turn-status) > .message.message-user {
+  margin-bottom: 0;
+  padding-bottom: 2px;
+}
+
+/* On pointer devices the user action tray must not reserve a row between the
+   bubble and the turn status: zero height, revealed on hover/focus. Touch keeps
+   the existing always-visible action contract (no hover exists there). */
+.device-pointer
+  .message-container.user-container:has(> .turn-status)
+  > .message.message-user
+  > .step-action-buttons {
+  padding: 0;
+  margin: 0;
+  height: 0;
+  min-height: 0;
+  overflow: hidden;
+  transition: height 0.15s ease;
+}
+
+.device-pointer
+  .message-container.user-container:has(> .turn-status)
+  > .message.message-user:hover
+  > .step-action-buttons,
+.device-pointer
+  .message-container.user-container:has(> .turn-status)
+  > .message.message-user:focus-within
+  > .step-action-buttons {
+  height: auto;
+  overflow: visible;
+  margin-top: 1px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.turn-status.process-group-header {
+  /* The status reuses the header grammar but is not a disclosure. Higher
+     specificity than the later-loaded process-group.css ties. */
+  cursor: default;
+  user-select: none;
+  padding: 2px 0;
+  min-height: 0;
+  gap: 6px;
+}
+
+.turn-status.process-group-header .group-metrics {
+  margin-left: 0.75em;
+}
+
+.turn-status.process-group-header .turn-status-label {
+  font-size: var(--font-size-medium);
+  font-weight: 600;
+  opacity: 1;
+}
+
+.turn-status {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  align-self: stretch;
+  gap: 6px;
+  width: 100%;
+  margin-top: 2px;
+  margin-bottom: 1px;
+  padding: 2px 0;
+  cursor: default;
+  user-select: none;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.turn-status .group-metrics {
+  margin-left: 0.75em;
+}
+
+.turn-status .turn-status-label {
+  font-size: var(--font-size-medium);
+  font-weight: 600;
+  opacity: 1;
+}
+
+.turn-status[data-turn-state="running"] .turn-status-label {
+  color: var(--color-text);
+}
+
+.turn-status[data-turn-state="completed"] .turn-status-label,
+.turn-status[data-turn-state="ended"] .turn-status-label {
+  color: var(--color-text-muted);
+}
+
+.turn-status[data-turn-state="stopped"] .turn-status-label {
+  color: var(--color-warning-text);
+}
+
+.turn-status .metric-duration.display-none {
+  display: none;
+}
+
+/* Scaffold-to-scaffold 4px, answer-to-scaffold 12px (measured reference). The
+   single turn status owns the large spacing above the run. */
+.message-group.message-group-left {
+  /* Higher specificity than the later `.message-group { gap: var(--spacing-xs) }`
+     so the measured 4px scaffold gap is the one that wins. */
+  gap: 4px;
+}
+
+/* The user group's 4em bottom margin is turn separation, but when the turn
+   status is directly above the run the run must start tight under it. */
+.message-group-right:has(+ .message-group-left) {
+  margin-bottom: 0;
+}
+
+.message-group.message-group-left {
+  margin-top: 0;
+}
+
+/* Plain, tight answers: content-fit padding. The action tray reserves ZERO flow
+   height while hidden (no gap between reply and the next caret) and reveals on
+   hover/focus inside the answer, so it never obscures prose. */
+.message.message-agent-response {
+  padding: 2px var(--spacing-sm);
+}
+
+.device-pointer .message.message-agent-response > .step-action-buttons {
+  padding: 0;
+  margin: 0;
+  gap: 6px;
+  height: 0;
+  min-height: 0;
+  overflow: hidden;
+  transition: height 0.15s ease;
+}
+
+/* A collapsed long answer keeps its Show more control in flow. */
+.message.message-agent-response.has-overflow:not(.expanded)
+  > .step-action-buttons {
+  height: auto;
+  overflow: visible;
+}
+
+.device-pointer .message.message-agent-response:hover > .step-action-buttons,
+.device-pointer
+  .message.message-agent-response:focus-within
+  > .step-action-buttons {
+  height: auto;
+  overflow: visible;
+  margin-top: 1px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.message.message-agent-response > .step-action-buttons .action-button {
+  padding: 0 2px;
+}
+
+.message-group-left > .message-container.ai-container:not(.has-process-group) {
+  margin-top: 8px;
+}
+
+.message-group-left
+  > .message-container.ai-container:not(.has-process-group):first-child {
+  margin-top: 0;
 }
 
 .ai-container {
@@ -629,22 +808,26 @@
 /* Media Queries */
 /* Chat width controlled by --chat-max-width CSS variable (set via preferences, default 55em) */
 @media (min-width: 1025px) {
-  #chat-history {
+  :is(#chat-history, .message-window-staging) {
     padding-left: max(
       var(--spacing-sm),
       calc((100% - var(--chat-max-width, 55em)) / 2)
     ) !important;
     padding-right: max(
       var(--spacing-sm),
-      calc((100% - var(--chat-max-width, 55em)) / 2)
+      calc((100% - var(--chat-max-width, 55em)) / 2),
+      var(--transcript-rail-inset, 0px)
     ) !important;
   }
 }
 
 @media (max-width: 1024px) {
-  #chat-history {
+  :is(#chat-history, .message-window-staging) {
     padding-left: var(--spacing-sm) !important;
-    padding-right: var(--spacing-md) !important;
+    padding-right: max(
+      var(--spacing-md),
+      var(--transcript-rail-inset, 0px)
+    ) !important;
     padding-top: 4rem !important;
     padding-bottom: 3rem !important;
   }
@@ -934,19 +1117,19 @@
 }
 
 /* ALL detail mode: force full response bodies and hide the expand control */
-#chat-history[data-detail-mode="expanded"]
+:is(#chat-history, .message-window-staging)[data-detail-mode="expanded"]
   .message.message-agent-response.message-collapsible
   .message-collapse-content {
   max-height: none !important;
 }
 
-#chat-history[data-detail-mode="expanded"]
+:is(#chat-history, .message-window-staging)[data-detail-mode="expanded"]
   .message.message-agent-response.message-collapsible
   .message-collapse-content::after {
   opacity: 0;
 }
 
-#chat-history[data-detail-mode="expanded"]
+:is(#chat-history, .message-window-staging)[data-detail-mode="expanded"]
   .message.message-agent-response.message-collapsible
   .expand-btn {
   display: none !important;
@@ -954,19 +1137,19 @@
 
 /* Long history replays keep oversized bodies as previews until explicitly opened,
    even when the global preference is ALL. */
-#chat-history[data-detail-mode="expanded"]
+:is(#chat-history, .message-window-staging)[data-detail-mode="expanded"]
   .message.message-collapsible.lazy-content:not(.expanded)
   .message-collapse-content {
   max-height: 15em !important;
 }
 
-#chat-history[data-detail-mode="expanded"]
+:is(#chat-history, .message-window-staging)[data-detail-mode="expanded"]
   .message.message-collapsible.lazy-content:not(.expanded)
   .message-collapse-content::after {
   opacity: 1;
 }
 
-#chat-history[data-detail-mode="expanded"]
+:is(#chat-history, .message-window-staging)[data-detail-mode="expanded"]
   .message.message-collapsible.lazy-content
   .expand-btn {
   display: inline-flex !important;
@@ -1008,4 +1191,30 @@
   to {
     opacity: 0;
   }
+}
+
+/* The right canvas rail is absolutely positioned over the transcript's right
+   edge. Reserve a scoped transcript INSET while the rail is actually rendered:
+   it is only a minimum inside the existing responsive `max()` paddings, so wide
+   viewports keep their centered chat width and narrow presets only widen by the
+   rail's real 48-54px. `x-show` hides the rail with an inline display:none. */
+:root {
+  --transcript-rail-inset: 0px;
+}
+
+body:has(.right-canvas-rail:not([style*="display: none"])) {
+  --transcript-rail-inset: 54px;
+}
+
+/* Mobile rail chrome sits flush against the viewport edge and is a few px
+   wider visually; reserve the larger gutter whenever the mobile canvas exists
+   so glyph ranges never reach under it. */
+body.right-canvas-mobile-mode:has(#right-canvas) {
+  --transcript-rail-inset: 58px;
+}
+
+/* Meaningful content that arrives after the turn final: a plain row, no run
+   disclosure and no second status. */
+.message-container.post-final-message-container > .message.message-post-final {
+  padding: 2px var(--spacing-sm);
 }

@@ -52,9 +52,11 @@
       </button>
     </div>
     <template x-if="$store.chats.isExpanded(context.id) && $store.chats.hasChildren(context.id)">
-    <ul class="chat-child-list">
-      <template x-for="(child, childIndex) in $store.chats.childContexts(context.id)" :key="child.id">
-        <li :class="{ 'sidebar-list-divider': $store.sidebar.hasRowDividerBefore('chat', child, childIndex, $store.chats.childContexts(context.id)) }">
+    <!-- Children are materialized per expanded parent: `childContexts()` sorts with
+         the plugin row sorts, so keeping it inside `x-for` re-sorted on every digest. -->
+    <ul class="chat-child-list" x-data="{ rows: [] }" x-effect="rows = $store.chats.childContexts(context.id)">
+      <template x-for="(child, childIndex) in rows" :key="child.id">
+        <li :class="{ 'sidebar-list-divider': $store.sidebar.hasRowDividerBefore('chat', child, childIndex, rows) }">
           <div x-data="{ get context() { return child; } }">
             <x-component path="sidebar/chats/chat-tree.html"></x-component>
           </div>

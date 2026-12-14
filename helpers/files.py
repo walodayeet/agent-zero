@@ -10,12 +10,24 @@ import tempfile
 import time as _time
 
 monotonic = _time.monotonic
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 import zipfile
 import glob
 import mimetypes
 from simpleeval import simple_eval
 from helpers import yaml
+
+#: Runtime install-root AGENTS documents. These are contracts for the framework
+#: checkout itself; automatic project readers (AGENTS discovery, promptinclude,
+#: project instruction folders) must not treat them as project content.
+AGENTS_MD_FILES = (
+    "AGENTS.override.md",
+    "AGENTS.Override.md",
+    "AGENTS.md",
+    "Agents.md",
+    "agents.md",
+)
+_AGENTS_MD_FILES_NORMCASE = frozenset(os.path.normcase(name) for name in AGENTS_MD_FILES)
 
 AGENTS_DIR = "agents"
 PLUGINS_DIR = "plugins"
@@ -845,6 +857,41 @@ def get_base_dir():
     return _base_dir
 
 
+def is_framework_agents_md_file(path: str) -> bool:
+    """True when `path` is one of this runtime's install-root AGENTS documents.
+
+    The install-root AGENTS family is a contract for the framework checkout, not
+    an automatic project instruction, so automatic project readers skip it.
+    Symlink aliases that resolve to the same file are skipped too, while the same
+    filename inside a project, a nested folder, or a linked external checkout
+    stays an ordinary project document. Recognition is by exact file identity
+    (or the logical install-root slot), never by basename alone.
+    """
+    candidate = os.path.normcase(os.path.abspath(fix_dev_path(path)))
+    name = os.path.basename(candidate)
+    base = os.path.normcase(os.path.abspath(get_base_dir()))
+    base_real = os.path.normcase(os.path.realpath(base))
+    if name in _AGENTS_MD_FILES_NORMCASE:
+        if os.path.dirname(candidate) == base:
+            # Protected logical slot: a root doc that symlinks out of the
+            # checkout is still the framework's own instruction file.
+            return True
+        parent_real = os.path.normcase(os.path.realpath(os.path.dirname(candidate)))
+        if parent_real == base_real:
+            # Directory alias of the install root: the same logical root slot.
+            return True
+    elif not os.path.islink(candidate):
+        # Only the AGENTS family names can match by location; any other
+        # existing path needs a symlink (possibly relative, possibly chained)
+        # to resolve to the framework file, so a non-link is ordinary content.
+        return False
+    framework = {
+        os.path.normcase(os.path.realpath(os.path.join(base_real, filename)))
+        for filename in _AGENTS_MD_FILES_NORMCASE
+    }
+    return os.path.normcase(os.path.realpath(candidate)) in framework
+
+
 def basename(path: str, suffix: str | None = None):
     if suffix:
         return os.path.basename(path).removesuffix(suffix)
@@ -969,7 +1016,10 @@ def safe_file_name(filename: str) -> str:
 
 
 def read_text_files_in_dir(
-    dir_path: str, max_size: int = 1024 * 1024, pattern: str = "*"
+    dir_path: str,
+    max_size: int = 1024 * 1024,
+    pattern: str = "*",
+    exclude: Callable[[str], bool] | None = None,
 ) -> dict[str, str]:
 
     abs_path = get_abs_path(dir_path)
@@ -981,6 +1031,8 @@ def read_text_files_in_dir(
             if not os.path.isfile(file_path):
                 continue
             if not fnmatch(os.path.basename(file_path), pattern):
+                continue
+            if exclude is not None and exclude(file_path):
                 continue
             if max_size > 0 and os.path.getsize(file_path) > max_size:
                 continue

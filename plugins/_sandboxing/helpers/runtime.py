@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
+import platform
 import threading
 from pathlib import Path
 from typing import Any
 
 from helpers import files, plugins, runtime
 
+from plugins._sandboxing.helpers import bootstrap
 from plugins._sandboxing.helpers.builtin_image import BUILTIN_IMAGE, LEGACY_BUILTIN_IMAGES
 
 from plugins._sandboxing.helpers.images import (
@@ -140,6 +143,29 @@ def reset_manager() -> None:
     with _manager_lock:
         _manager = None
         _manager_config = None
+
+
+def unavailable_reason(
+    *, agent: object | None = None, manager: SandboxManager | None = None
+) -> str | None:
+    """Explain why PRoot sandboxes cannot run here; None when they can.
+
+    Capability-based on purpose: a supported host that has no sandbox yet still
+    returns None so a named sandbox can be created lazily on first use. When a
+    manager does not model `config.proot` (tests, alternate backends), only the
+    process-level requirements are checked.
+    """
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        return "PRoot sandboxes need Linux and a root manager for separate guest UIDs"
+    if manager is None:
+        manager = get_manager(agent=agent)
+    config = getattr(manager, "config", None)
+    proot = getattr(config, "proot", None) if config is not None else None
+    if proot is not None and not bootstrap.usable(proot):
+        if bootstrap.ready(proot):
+            return "sandbox bindings need the acl package (setfacl)"
+        return f"PRoot copy-on-write runtime not found at {proot}"
+    return None
 
 
 def defaults(*, agent: object | None = None) -> tuple[str, str, str]:

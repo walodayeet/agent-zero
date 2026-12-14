@@ -64,7 +64,14 @@ private per-chat directory. Agent Zero supplies embeddings and handles model que
 
 ## Sandbox runtime
 
-Heavy execution and dependency installation run inside a child PRoot sandbox on
+On unprivileged native Linux x86-64, Document Query requires Landlock and
+libseccomp. It supports UTF-8 plain text and text-based PDF only, at most four
+files per call and 4 MiB per file; OCR, images and Office documents require the
+PRoot guest. Parsing runs in a restricted child; a separate restricted child
+indexes extracted text in a private per-chat directory. The configured framework
+still provides embeddings and answers. Memory knowledge loading uses the guest.
+
+In the guest runtime, heavy execution and dependency installation run inside a child PRoot sandbox on
 first use. Root files and model downloads persist; no extra host service starts
 at Agent Zero startup. Manage it with `python -m helpers.sandbox list` and the
 existing start/stop/delete commands. See [plugin sandbox guide](../../docs/developer/plugin-sandboxes.md)

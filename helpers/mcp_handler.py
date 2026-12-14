@@ -26,6 +26,7 @@ from datetime import timedelta
 import json
 import shlex
 import uuid
+import itertools
 from helpers import errors
 from helpers import settings
 from helpers.log import LogItem
@@ -56,6 +57,22 @@ MAX_MCP_RESOURCE_TEXT_CHARS = 12_000
 MCP_SESSION_CLEANUP_TIMEOUT_SECONDS = 5.0
 MCP_OPERATION_TIMEOUT_GRACE_SECONDS = MCP_SESSION_CLEANUP_TIMEOUT_SECONDS + 2.0
 DEFAULT_MCP_SERVERS_CONFIG = '{\n    "mcpServers": {}\n}'
+
+# Bumped only when accepted MCP definitions or their visibility change. Schema
+# builders can check this integer on every model call without serializing tools.
+_mcp_definition_counter = itertools.count(1)
+_mcp_definition_generation = 0
+_mcp_definition_lock = threading.Lock()
+
+
+def mcp_definition_generation() -> int:
+    return _mcp_definition_generation
+
+
+def _advance_mcp_definitions() -> None:
+    global _mcp_definition_generation
+    with _mcp_definition_lock:
+        _mcp_definition_generation = next(_mcp_definition_counter)
 
 # Server instructions (the MCP initialize result's `instructions`).
 MAX_MCP_SERVER_INSTRUCTIONS_CHARS = 4096
@@ -730,6 +747,7 @@ class MCPServerRemote(BaseModel):
                         value = _normalize_disabled_tools(value)
 
                     setattr(self, key, value)
+            _advance_mcp_definitions()
             return self
 
     async def initialize(self) -> "MCPServerRemote":
@@ -847,6 +865,7 @@ class MCPServerLocal(BaseModel):
                     setattr(self, key, value)
             self.command = command
             self.args = args
+            _advance_mcp_definitions()
             return self
 
     async def initialize(self) -> "MCPServerLocal":
@@ -883,6 +902,7 @@ class MCPConfig(BaseModel):
     def clear_project_instances(cls):
         with cls.__lock:
             cls.__project_instances = {}
+            _advance_mcp_definitions()
 
     @classmethod
     def parse_config_string(cls, config_str: str) -> List[Dict[str, Any]]:
@@ -976,6 +996,7 @@ class MCPConfig(BaseModel):
         instance = cls(servers_list=servers_data, config_scope=f"project:{project_key}")
         with cls.__lock:
             cls.__project_instances[project_key] = (cache_key, instance)
+            _advance_mcp_definitions()
         return instance
 
     @classmethod
@@ -983,6 +1004,7 @@ class MCPConfig(BaseModel):
         project_key = str(project_name or "").strip()
         with cls.__lock:
             cls.__project_instances.pop(project_key, None)
+            _advance_mcp_definitions()
         return cls.get_project_instance(project_key, force=True)
 
     @classmethod
@@ -1019,6 +1041,7 @@ class MCPConfig(BaseModel):
                 instance.config_scope = new_instance.config_scope
             cls.__project_instances = {}
             cls.__initialized = True
+            _advance_mcp_definitions()
             return instance
 
     @classmethod
@@ -1667,6 +1690,7 @@ class MCPClientBase(ABC):
                 self.tools = tools
                 self.instructions = instructions
                 self.error = ""
+                _advance_mcp_definitions()
             PrintStyle(font_color="green").print(
                 f"MCPClientBase ({self.server.name}): Tools updated. Found {len(tools)} tools."
             )
@@ -1681,6 +1705,7 @@ class MCPClientBase(ABC):
             )
             with self.__lock:
                 self.tools = []  # Ensure tools are cleared on failure
+                _advance_mcp_definitions()
                 self.instructions = ""
                 self.error = f"Failed to initialize. {error_text[:200]}{'...' if len(error_text) > 200 else ''}"  # store error from tools fetch
         return self

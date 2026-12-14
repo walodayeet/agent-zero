@@ -1354,9 +1354,15 @@ class SandboxManager:
 
     def _require_runtime_artifacts(self):
         if os.geteuid() != 0:
-            raise SandboxError('The PRoot manager needs root to allocate separate Linux UIDs; use Docker')
+            raise SandboxError(
+                'The PRoot manager needs root to allocate separate Linux UIDs; '
+                'sandboxes are unavailable in this runtime.'
+            )
         if not bootstrap.ready(self.config.proot):
-            raise SandboxError(f'PRoot copy-on-write runtime not found at {self.config.proot}; rebuild the image or run docker/sandbox/proot/install.sh')
+            raise SandboxError(
+                f'PRoot copy-on-write runtime not found at {self.config.proot}; '
+                'sandboxes are unavailable in this installation.'
+            )
         if not shutil.which('setfacl'):
             raise SandboxError('Sandbox bindings need the acl package; rebuild the image or run the runtime installer')
 

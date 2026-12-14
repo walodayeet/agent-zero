@@ -2474,14 +2474,15 @@ class Agent:
         _loop_timing_mark("builtin_items_begin")
         await self._log_response_builtin_items(llm_result)
         _loop_timing_mark("builtin_items_done")
-        if llm_result.function_calls:
+        function_calls = llm_result.function_calls
+        if function_calls:
             import os as _os
 
             from helpers import tool_runtime
 
             calls = []
-            for function_call in llm_result.function_calls:
-                name_map = self.get_data(Agent.DATA_NAME_RESPONSES_TOOL_NAME_MAP)
+            name_map = self.get_data(Agent.DATA_NAME_RESPONSES_TOOL_NAME_MAP)
+            for function_call in function_calls:
                 tool_name = original_tool_name(function_call.name, name_map)
                 response_item_factory = lambda response, call=function_call: function_call_output_item(
                     call.call_id,
@@ -2804,20 +2805,27 @@ class Agent:
                 pass
 
         try:
-            await self._run_tool_before(tool, tool_name, tool_args)
             try:
-                response = await tool.execute(**tool_args)
+                await self._run_tool_before(tool, tool_name, tool_args)
             except RepairableException as exc:
-                # The model can fix these (bad/missing args). Killing the turn
-                # would discard the whole answer, so report it as a tool result.
-                await _notify_tool_error(exc, repairable=True)
-                response = self._tool_error_response(exc)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                await _notify_tool_error(exc, repairable=False)
-                raise
-            await self._run_tool_after(tool, tool_name, response, responses_item_factory)
+                if responses_item_factory is None:
+                    raise
+                response = self._record_native_admission_failure(
+                    tool_name, exc, responses_item_factory
+                )
+            else:
+                try:
+                    response = await tool.execute(**tool_args)
+                except RepairableException as exc:
+                    # The model can correct arguments without losing the turn.
+                    await _notify_tool_error(exc, repairable=True)
+                    response = self._tool_error_response(exc)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await _notify_tool_error(exc, repairable=False)
+                    raise
+                await self._run_tool_after(tool, tool_name, response, responses_item_factory)
         finally:
             self.loop_data.current_tool = None
         if response.break_loop:
@@ -2831,6 +2839,18 @@ class Agent:
             self._empty_answer_strikes = 0
             return message
         return None
+
+    def _record_native_admission_failure(self, tool_name, exc, responses_item_factory):
+        # Never run post-execution hooks for an invocation denied before execution.
+        from helpers.secrets import get_secrets_manager
+
+        detail = get_secrets_manager(self.context).mask_values(str(exc))
+        response = self._tool_error_response(RepairableException(detail))
+        self.hist_add_tool_result(
+            tool_name, response.message,
+            _responses_output_item=responses_item_factory(response),
+        )
+        return response
 
     def _empty_answer_strike(self) -> str | None:
         """Count empty answers; on the limit, end the turn with a visible note."""
@@ -2879,9 +2899,14 @@ class Agent:
             return None
         prepared = list(zip(calls, tools))
 
-        for call, tool in prepared:
+        rejected: dict[int, RepairableException] = {}
+        for index, (call, tool) in enumerate(prepared):
             try:
                 await self._run_tool_before(tool, call["tool_name"], call["tool_args"])
+            except RepairableException as exc:
+                if not call.get("responses_item_factory"):
+                    raise
+                rejected[index] = exc
             finally:
                 self.loop_data.current_tool = None
 
@@ -2947,12 +2972,14 @@ class Agent:
             return response
 
         tasks = [
-            asyncio.create_task(run(call, tool)) for call, tool in prepared
+            asyncio.create_task(run(call, tool))
+            for index, (call, tool) in enumerate(prepared)
+            if index not in rejected
         ]
         try:
             done, pending = await asyncio.wait(
                 tasks, return_when=asyncio.FIRST_EXCEPTION
-            )
+            ) if tasks else (set(), set())
         except asyncio.CancelledError:
             # User stop: cancel the tools too, or their spans stay open forever
             # and the tasks keep running after the turn is gone.
@@ -2992,17 +3019,28 @@ class Agent:
 
         first_error: BaseException | None = None
         final: str | None = None
-        for (call, tool), response in zip(prepared, results):
-            if isinstance(response, BaseException):
-                if first_error is None:
-                    first_error = response
-                continue
-            await self._run_tool_after(
-                tool,
-                call["tool_name"],
-                response,
-                call.get("responses_item_factory"),
-            )
+        completed = iter(results)
+        for index, (call, tool) in enumerate(prepared):
+            if index in rejected:
+                self.loop_data.current_tool = tool
+                try:
+                    response = self._record_native_admission_failure(
+                        call["tool_name"], rejected[index], call["responses_item_factory"]
+                    )
+                finally:
+                    self.loop_data.current_tool = None
+            else:
+                response = next(completed)
+                if isinstance(response, BaseException):
+                    if first_error is None:
+                        first_error = response
+                    continue
+                await self._run_tool_after(
+                    tool,
+                    call["tool_name"],
+                    response,
+                    call.get("responses_item_factory"),
+                )
             if response.break_loop:
                 self._clear_responses_pending_state()
                 if str(getattr(response, "message", "") or "").strip():

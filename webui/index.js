@@ -1,4 +1,8 @@
 import * as msgs from "/js/messages.js";
+import {
+  clearActiveTurnSummary,
+  setActiveTurnSummary,
+} from "/js/message-window.js";
 import * as api from "/js/api.js";
 import { callJsExtensions } from "/js/extensions.js";
 import * as css from "/js/css.js";
@@ -83,6 +87,29 @@ function finishChatLoading(id) {
 }
 
 // Sidebar toggle logic is now handled by sidebar-store.js
+
+/**
+ * Legacy attachment duplicate notice gate.
+ *
+ * Only a regular send endpoint's successful 200 response that explicitly says
+ * the message is a duplicate AND that attachment verification was unavailable
+ * (no stored fingerprint to compare) warrants the informational notice. A 409
+ * conflict, a same-fingerprint duplicate, a text-only duplicate, or a failed
+ * send never qualifies.
+ */
+export function isLegacyAttachmentDuplicateNotice(response, data) {
+  // Backend contract: the regular send endpoint returns HTTP 200 with exactly
+  // `attachment_verification_unavailable: true` for a duplicate whose stored
+  // message has no attachment fingerprint. That flag alone identifies this case;
+  // no English-message or duplicate-boolean test is allowed.
+  return Boolean(
+    response &&
+    response.ok === true &&
+    Number(response.status) === 200 &&
+    data &&
+    data.attachment_verification_unavailable === true
+  );
+}
 
 export async function sendMessage(options = {}) {
   // Rapid clicks or Enter presses must not issue duplicate sends while the first
@@ -187,6 +214,12 @@ export async function sendMessage(options = {}) {
 
       // Handle response
       const jsonResponse = await response.json();
+      if (isLegacyAttachmentDuplicateNotice(response, jsonResponse)) {
+        justToast(
+          "Duplicate message ignored. This older message has no file fingerprint, so attachment contents couldn’t be compared.",
+          "warning",
+        );
+      }
       if (response.status === 409 && jsonResponse?.code === "MESSAGE_ATTACHMENT_CONFLICT") {
         justToast("Attachments changed. Send again as a new message.", "error");
         return false;
@@ -367,6 +400,34 @@ let lastSpokenNo = 0;
 let messageSyncEpoch = 0;
 let logStartInitialized = false;
 let olderLogRecovery = null;
+const OLDER_LOGS_CANCELLED = Symbol("older-logs-cancelled");
+const olderLogCancels = new Set();
+
+/**
+ * Resolve every in-flight older-page await immediately.
+ *
+ * The underlying HTTP request cannot always be aborted through the shared API
+ * helper, but the render queue must not stay blocked behind a page for a chat
+ * the user already left: resolving the loader lets messages.js observe its own
+ * generation fence and drop the stale render.
+ */
+function cancelOlderLogRequests() {
+  for (const resolve of olderLogCancels) resolve(OLDER_LOGS_CANCELLED);
+  olderLogCancels.clear();
+}
+
+/**
+ * Publish the chat identity a navigation/older-page request was issued under.
+ * A request that resumes after a chat switch, a guid reset, or an A->B->A
+ * round trip must observe a changed identity and abort instead of merging the
+ * stale response into the new transcript.
+ */
+function syncChatHistoryIdentity() {
+  const history = document.getElementById("chat-history");
+  if (!history) return;
+  history.dataset.chatContext = context || "";
+  history.dataset.chatSyncEpoch = String(messageSyncEpoch);
+}
 
 /**
  * Forget the log cursor without touching what is on screen.
@@ -379,6 +440,8 @@ let olderLogRecovery = null;
 export function resetLogCursor() {
   messageSyncEpoch++;
   logStartInitialized = false;
+  cancelOlderLogRequests();
+  syncChatHistoryIdentity();
   lastLogVersion = -1;
   lastLogStart = 0;
   lastLogGuid = "";
@@ -389,6 +452,9 @@ export function resetLogCursor() {
 export function resetMessageSyncState() {
   messageSyncEpoch++;
   logStartInitialized = false;
+  clearActiveTurnSummary();
+  cancelOlderLogRequests();
+  syncChatHistoryIdentity();
   try {
     msgs.resetMessageRenderState();
   } catch (_error) {}
@@ -438,6 +504,9 @@ export async function applySnapshot(snapshot, options = {}) {
   ) {
     return { updated: false, skipped: true };
   }
+  // Accepting a snapshot for the selected context also re-seals the identity
+  // fences after any reset that happened while it was in flight.
+  syncChatHistoryIdentity();
 
   const hasCollections =
     Array.isArray(snapshot.contexts) && Array.isArray(snapshot.tasks);
@@ -465,12 +534,14 @@ export async function applySnapshot(snapshot, options = {}) {
     if (lastLogGuid) {
       messageSyncEpoch++;
       logStartInitialized = false;
+      clearActiveTurnSummary();
       modelGateStore.resetContext(snapshot.context);
       msgs.resetMessageRenderState();
       lastLogVersion = 0;
       lastLogStart = 0;
       lastSpokenNo = 0;
       lastLogGuid = snapshot.log_guid;
+      syncChatHistoryIdentity();
       if (typeof onLogGuidReset === "function") {
         await onLogGuidReset();
       }
@@ -480,6 +551,25 @@ export async function applySnapshot(snapshot, options = {}) {
     lastLogVersion = 0;
     lastLogStart = 0;
     lastLogGuid = snapshot.log_guid;
+  }
+
+  // A delayed poll/WS response can carry a lower log version than what a newer
+  // push already applied (poll fallback racing push sync). Applying it would
+  // overwrite newer rows with stale copies and regress turn state, so treat it
+  // as a skipped snapshot: the caller must not advance its own cursor either.
+  const incomingLogVersion = Number(snapshot.log_version);
+  if (Number.isFinite(incomingLogVersion) && Number.isFinite(lastLogVersion) &&
+      lastLogVersion >= 0 && incomingLogVersion < lastLogVersion) {
+    return { updated: false, skipped: true };
+  }
+
+  // The bounded whole-turn summary travels on every snapshot, including a
+  // liveness-only state push that has no rows and the same log version. It does
+  // not advance the log cursor; it only refreshes the authoritative status data.
+  if (snapshot.log_turn_summary && typeof snapshot.log_turn_summary === "object") {
+    setActiveTurnSummary(snapshot.log_turn_summary);
+  } else if (Object.prototype.hasOwnProperty.call(snapshot, "log_turn_summary")) {
+    clearActiveTurnSummary();
   }
 
   // A response row's completion is a SAME-`no` update push. If that push is ever
@@ -642,17 +732,28 @@ export async function loadOlderLogs(limit = 40) {
   const requestContext = context;
   const requestGuid = lastLogGuid;
   const requestEpoch = messageSyncEpoch;
+  const requestStart = lastLogStart;
   const from = Math.max(0, lastLogStart - pageSize);
+  let cancelResolve = null;
+  const cancelled = new Promise((resolve) => {
+    cancelResolve = resolve;
+    olderLogCancels.add(resolve);
+  });
   try {
-    const response = await sendJsonData("/poll", {
-      context,
-      log_from: 0,
-      notifications_from: 0,
-      timezone: getUserTimezone(),
-      log_limit: lastLogStart - from,
-      log_page_from: from,
-    });
-    if (context !== requestContext || lastLogGuid !== requestGuid || messageSyncEpoch !== requestEpoch) return false;
+    const response = await Promise.race([
+      sendJsonData("/poll", {
+        context,
+        log_from: 0,
+        notifications_from: 0,
+        timezone: getUserTimezone(),
+        log_limit: lastLogStart - from,
+        log_page_from: from,
+      }),
+      cancelled,
+    ]);
+    if (response === OLDER_LOGS_CANCELLED) return false;
+    if (context !== requestContext || lastLogGuid !== requestGuid ||
+        messageSyncEpoch !== requestEpoch || lastLogStart !== requestStart) return false;
     if (requestGuid && response?.log_guid && response.log_guid !== requestGuid) {
       if (!olderLogRecovery || olderLogRecovery.context !== requestContext || olderLogRecovery.epoch !== requestEpoch) {
         const recovery = { context: requestContext, epoch: requestEpoch };
@@ -686,6 +787,8 @@ export async function loadOlderLogs(limit = 40) {
   } catch (error) {
     console.error("Error loading older logs:", error);
     return false;
+  } finally {
+    if (cancelResolve) olderLogCancels.delete(cancelResolve);
   }
 }
 
@@ -839,8 +942,11 @@ export const setContext = function (id) {
   if (id == context) return;
   messageSyncEpoch++;
   logStartInitialized = false;
+  clearActiveTurnSummary();
+  cancelOlderLogRequests();
   inputStore.setDraftContext(id);
   context = id;
+  syncChatHistoryIdentity();
   if (id) beginChatLoading(id);
   else beginChatLoading(null);
   // Always reset the log tracking variables when switching contexts

@@ -70,6 +70,31 @@ def _use_local_worker():
     return os.geteuid() != 0 and runtime.is_local_runtime()
 
 
+def _local_chromium_executable() -> str:
+    for name in ('chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable'):
+        if executable := shutil.which(name):
+            return executable
+
+    browsers_path = os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
+    if browsers_path != '0':
+        cache = Path(browsers_path).expanduser() if browsers_path else (
+            Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'ms-playwright'
+        )
+        installations = (
+            (int(revision), path)
+            for path in cache.glob('chromium-*')
+            if (revision := path.name.removeprefix('chromium-')).isdigit()
+        )
+        for _, installation in sorted(installations, reverse=True):
+            for candidate in sorted(installation.glob('chrome-*/chrome')):
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate.resolve())
+
+    raise RepairableException(
+        'Native Browser requires Chromium on PATH or a full Chromium installation in the Playwright cache.'
+    )
+
+
 worker = LocalBrowserWorker() if _use_local_worker() else SandboxWorker('_browser', idle_seconds=None)
 worker.support_files = {
     'native_display.py': root / 'helpers/native_display.py',
@@ -152,7 +177,9 @@ class BrowserConnection:
             from plugins._browser.helpers.config import get_browser_config, build_browser_launch_config
             config = get_browser_config()
             launch = build_browser_launch_config(config)
+            executable_path = None
             if isinstance(worker, LocalBrowserWorker):
+                executable_path = _local_chromium_executable()
                 self.profile.mkdir(parents=True, exist_ok=True)
                 self.downloads.mkdir(parents=True, exist_ok=True)
             else:
@@ -184,7 +211,9 @@ class BrowserConnection:
                 self.startup_progress('display', 'Starting browser runtime')
                 if isinstance(worker, LocalBrowserWorker):
                     command = [sys.executable, str(root / 'plugins/_browser/sandbox/rpc.py')]
-                    worker.log = open('/tmp/a0-browser-host.log', 'ab', buffering=0)
+                    log_path = Path(files.get_abs_path('tmp/browser/host-worker.log'))
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    worker.log = log_path.open('ab', buffering=0)
                     worker.process = await asyncio.create_subprocess_exec(*command, cwd=root,
                         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                         stderr=worker.log, limit=MAX_MESSAGE)
@@ -201,7 +230,7 @@ class BrowserConnection:
                 await self.request('init', context_id, [], {'config': config, 'launch_config': launch,
                     'profile': str(self.profile), 'downloads': str(self.downloads), 'tabs': tabs if exists else None,
                     'host_mode': isinstance(worker, LocalBrowserWorker),
-                    'executable_path': '/home/walos/.cache/ms-playwright/chromium-1234/chrome-linux64/chrome' if isinstance(worker, LocalBrowserWorker) else None,
+                    'executable_path': executable_path,
                     'keyboard': {'layout': config.get('keyboard_layout', ''), 'variant': config.get('keyboard_variant', '')}})
             except BaseException:
                 await self.close()

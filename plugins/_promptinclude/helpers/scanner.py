@@ -6,7 +6,7 @@ from typing import Literal, TypedDict
 
 from pathspec import PathSpec
 
-from helpers import tokens
+from helpers import files, tokens
 
 
 # ------------------------------------------------------------------
@@ -49,6 +49,8 @@ def scan_promptinclude_files(
     budget_exhausted = False
 
     for path in matched:
+        if files.is_framework_agents_md_file(path):
+            continue
         if budget_exhausted or len(result_files) >= max_file_count:
             skipped_count += 1
             continue

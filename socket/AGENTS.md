@@ -17,6 +17,7 @@
 - Do not add `__init__.py` here: a top-level `socket` package would shadow Python's standard library.
 - Derive handlers from `helpers.socket_api.SocketHandler`; implement `async def process(self, input: dict) -> dict`.
 - The dispatcher passes all entries of request `args` unchanged. Return JSON-safe dictionaries; the transport owns success/error envelopes.
+- `ping` returns `pong` by default. `work_counts: true` adds aggregate in-memory task, turn, job, wake and scheduler-claim indicators without hydrating or pruning contexts. Categories can overlap; this non-atomic snapshot is not an idle or restart-safety guarantee.
 - Raise `SocketError(code, message)` only for errors safe to expose to local callers. Other exceptions receive a generic error response.
 - Keep operations asynchronous; offload blocking work, respect cancellation, and validate operation-specific inputs.
 - Filesystem socket access authorizes invocation; it does not establish a trusted agent/chat identity. These administration handlers have instance-level authority, like an authenticated administrator. Chat controls require an existing explicit target, not an inferred current chat. Agent-tool handlers must separately establish trusted identity and apply action policy; caller-supplied IDs cannot do that. Do not proxy arbitrary tools/HTTP endpoints.

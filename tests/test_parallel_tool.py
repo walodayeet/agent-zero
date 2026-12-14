@@ -1598,7 +1598,7 @@ def test_native_batch_gate_opens_for_shell_and_read_only_tools():
         ("code_execution_tool", {"runtime": "terminal", "session": 0, "code": "echo A"}),
         ("code_execution_tool", {"runtime": "terminal", "session": 1, "code": "echo B"}),
         ("text_editor", {"action": "read", "path": "/tmp/x"}),
-        ("search_engine", {"query": "x"}),
+        ("skills_tool", {"action": "list"}),
     ]
     for name, args in cases:
         tool = agent._resolve_tool_for_call(name, args, "")
@@ -1606,6 +1606,11 @@ def test_native_batch_gate_opens_for_shell_and_read_only_tools():
         assert tool_runtime.can_run_concurrently(tool, **args) is True, (
             f"{name} must be declared concurrency-safe"
         )
+
+    from tools.unknown import Unknown
+    retired = agent._resolve_tool_for_call("search_engine", {"query": "x"}, "")
+    assert isinstance(retired, Unknown), "search_engine must resolve to the retired Unknown tool"
+    assert tool_runtime.can_run_concurrently(retired, query="x") is False
 
     # A mutating editor action must still serialise the batch.
     tool = agent._resolve_tool_for_call("text_editor", {"action": "write"}, "")

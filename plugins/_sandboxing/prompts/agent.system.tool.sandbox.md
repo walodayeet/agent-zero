@@ -1,5 +1,5 @@
 ### sandbox
-Manage direct PRoot sandboxes.
+Manage direct PRoot sandboxes. Sandboxes need the PRoot runtime and root; `doctor` reports availability. Sandboxes are optional isolation, not a permission or a prerequisite for ordinary host work.
 
 Arguments:
 - `action`: sandbox actions `list`, `inspect`, `doctor`, `create`, `start`, `stop`, `save`, `cleanup`, or `delete`; image actions `images`, `pull_image`, `inspect_image`, `cleanup_images`, or `delete_image`
@@ -10,9 +10,9 @@ Arguments:
 - `mounts`: optional list of `{source, destination, read_only}` folder binds; host sources and sandbox destinations must be absolute
 - `confirm`: must be `true` for destructive sandbox or image deletion
 
-Use `code_execution_tool` with the destination shown in EXTRAS to run Bash, Python, or Node.js inside a sandbox. Missing or sleeping execution destinations are created or woken automatically. `/shared` is visible to every sandbox; optional mounts are explicit additional host exposure.
+Use `code_execution_tool` with the destination shown in EXTRAS to run Bash, Python, or Node.js inside a sandbox when the runtime is available. A missing or stopped sandbox destination is created or woken automatically. `/shared` is visible to every sandbox; optional mounts are explicit additional host exposure.
 
-For ad hoc tasks, development, and testing, create a named `temporary` sandbox and reuse it for the task. Honor a requested or already assigned destination. Save needed results outside the sandbox before deleting it, or let it expire after inactivity.
+For ad hoc tasks, development, and testing, create a named `temporary` sandbox and reuse it for the task when the runtime is available. Without it, use a listed available execution destination for permitted work. If a task requires isolation, stop and report the blocker. Honor a requested or already assigned destination. Save needed results outside the sandbox before deleting it, or let it expire after inactivity.
 
 Images must provide `/bin/sh` and `/bin/bash`. Pulling or creating from a new reference may take time. `delete_image` refuses images referenced by any sandbox, and `cleanup_images` only removes old unreferenced images.
 

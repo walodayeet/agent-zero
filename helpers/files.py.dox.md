@@ -46,7 +46,9 @@
 - `move_dir_safe(src, dst, rename_format=...)`
 - `create_dir_safe(dst, rename_format=...)`
 - `create_dir(relative_path: str)`
-- Notable constants/configuration names: `AGENTS_DIR`, `PLUGINS_DIR`, `PROJECTS_DIR`, `EXTENSIONS_DIR`, `USER_DIR`, `TEMP_DIR`, `API_DIR`.
+- `is_framework_agents_md_file(path: str) -> bool`: exact install-root AGENTS identity guard used by automatic project readers.
+- `read_text_files_in_dir(dir_path: str, max_size=..., pattern=..., exclude: Callable[[str], bool] | None=...)`: text-file map; `exclude` skips a matched path before its content is read.
+- Notable constants/configuration names: `AGENTS_MD_FILES`, `AGENTS_DIR`, `PLUGINS_DIR`, `PROJECTS_DIR`, `EXTENSIONS_DIR`, `USER_DIR`, `TEMP_DIR`, `API_DIR`.
 
 ## Runtime Contracts
 
@@ -58,6 +60,8 @@
 - `fix_dev_path` remaps `/a0` and `/a0/...` display paths onto the local base dir, but a path already inside the checkout (a dev instance nested under `/a0`) is used as-is. Apply this only at local filesystem boundaries; provider paths retain their own roots.
 - `is_in_dir` is a containment check, not a string prefix test: the lexical `commonpath` result is kept, then `_resolves_outside` realpaths both sides as a VETO only. A symlink planted inside a served directory pointing out is rejected, including a link whose target does not exist yet; a nonexistent logical `/a0/...` path keeps its prefix. Any unexpected resolution error fails CLOSED.
 - `normalize_a0_path` also maps a path resolved through a `usr` junction/symlink back to `/a0/usr/...` via `_real_usr_dir` (cached realpath), because such a path no longer sits under the base dir.
+- `is_framework_agents_md_file` protects the runtime install-root `AGENTS_MD_FILES` family by exact file identity: the logical or canonical root slot (including a root doc that is itself a symlink out of the checkout), and any other path, including a differently named symlink, whose realpath is a root doc's canonical target. Family names deeper in the tree, linked external checkouts, and regular files stay ordinary content. Automatic project readers use it; explicit `read_file` callers do not.
+- `read_text_files_in_dir(..., exclude=...)` applies the exclusion before reading a matched file; omitting `exclude` preserves the full listing for explicit/editor surfaces.
 - Observed side-effect areas: filesystem reads, filesystem writes, filesystem deletion, subprocess/runtime control, plugin state, settings/state persistence, secret handling.
 - Imported dependency areas include: `abc`, `base64`, `fnmatch`, `glob`, `helpers`, `helpers.strings`, `json`, `mimetypes`, `os`, `re`, `shutil`, `simpleeval`, `tempfile`, `typing`, `zipfile`.
 

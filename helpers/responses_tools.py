@@ -136,6 +136,7 @@ BUNDLED_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "action": {
             "type": "string",
             "enum": ["start", "status", "logs", "await", "collect", "cancel", "list"],
+            "description": "start needs tool_name and tool_args; await waits without cancelling; collect returns finished tasks",
         },
         "tool_name": {"type": "string"},
         "tool_args": {"type": "object", "additionalProperties": True},
@@ -145,21 +146,22 @@ BUNDLED_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "tail": {"type": "integer"},
     },
     "tools/parallel.py": {
-        "tool_calls": {"type": "array", "items": {"type": "object", "additionalProperties": True}},
+        "tool_calls": {
+            "type": "array",
+            "description": "Independent calls: each has tool_name and tool_args; optional id and depends_on. Never nest parallel or include task, response, or goal.",
+            "items": {"type": "object", "properties": {
+                "tool_name": {"type": "string"},
+                "tool_args": {"type": "object", "additionalProperties": True},
+                "id": {"type": "string"},
+                "depends_on": {"description": "Call id or index, or an array of ids and indices."},
+            }, "additionalProperties": True},
+        },
         "job_ids": {"type": "array", "items": {"type": "string"}},
-        "wait": {"type": "boolean"},
+        "wait": {"type": "boolean", "description": "Default true; false starts background jobs for later await or collect."},
         "action": {"type": "string", "enum": ["start", "await", "collect", "cancel"]},
         "timeout": {"type": "number"},
     },
     "tools/response.py": {"text": {"type": "string"}},
-    "plugins/_notify_user/tools/notify_user.py": {
-        "message": {"type": "string"},
-        "title": {"type": "string"},
-        "detail": {"type": "string"},
-        "type": {"type": "string", "enum": ["info", "success", "warning", "error", "progress"]},
-        "priority": {"type": "integer", "enum": [10, 20]},
-        "timeout": {"type": "integer"},
-    },
     "plugins/_goal/tools/goal.py": {
         "action": {"type": "string", "enum": ["get", "create", "update"]},
         "objective": {"type": "string"},
@@ -247,20 +249,28 @@ def _turn_signature(agent: Any, policy: Any) -> tuple:
     """`_tool_schema_signature` memoized for one turn.
 
     The signature costs ~28 ms warm (path stats + model-config read) and is
-    asked for on every model call. Nothing it covers can change inside a turn:
-    prompt files, plugin prompts and the tool policy are rebuilt — and the
-    signature recomputed — on the next `monologue()`, which stamps a fresh
-    `agent._turn_started`.
+    asked for on every model call. Prompt input metadata is stable within a
+    turn, but the effective policy may change between iterations. Skill-backed
+    declarations are evaluated separately for each schema build.
     """
+    from helpers.mcp_handler import mcp_definition_generation
+    from helpers.projects import get_context_project_name
+
+    generation = mcp_definition_generation()
+    context = getattr(agent, "context", None)
+    project = get_context_project_name(context) if context is not None else ""
+    profile = getattr(getattr(agent, "config", None), "profile", "")
     token = getattr(agent, "_turn_started", None)
     if token is None:
-        return _tool_schema_signature(agent, policy)
+        return (*_tool_schema_signature(agent, policy), generation, project, profile)
     memo = getattr(agent, "_a0_tool_schema_signature", None)
-    if isinstance(memo, dict) and memo.get("token") == token:
+    if (isinstance(memo, dict) and memo.get("token") == token
+            and memo.get("policy") == policy and memo.get("mcp_generation") == generation
+            and memo.get("project") == project and memo.get("profile") == profile):
         return memo["signature"]
-    signature = _tool_schema_signature(agent, policy)
+    signature = (*_tool_schema_signature(agent, policy), generation, project, profile)
     try:
-        agent._a0_tool_schema_signature = {"token": token, "signature": signature}
+        agent._a0_tool_schema_signature = {"token": token, "policy": policy, "mcp_generation": generation, "project": project, "profile": profile, "signature": signature}
     except Exception:
         pass
     return signature
@@ -284,7 +294,12 @@ def build_responses_function_tools(agent: Any) -> tuple[list[dict[str, Any]], di
 def _build_responses_function_tools_inner(agent: Any) -> tuple[list[dict[str, Any]], dict[str, str]]:
     cache = getattr(agent, "data", None)
     policy = tool_policy.get_policy(agent)
-    signature = _turn_signature(agent, policy)
+    skill_definitions = {
+        name: definition
+        for name in skill_tools.registered(agent)
+        if (definition := tool_policy.resolve_tool(agent, name, _policy=policy).skill_definition)
+    }
+    signature = (*_turn_signature(agent, policy), repr(skill_definitions))
     if isinstance(cache, dict):
         cached = cache.get(TOOL_SCHEMA_CACHE_KEY)
         if cached and cached[0] == signature:
@@ -349,14 +364,10 @@ def _build_responses_function_tools_inner(agent: Any) -> tuple[list[dict[str, An
             }
         )
 
-    for name in skill_tools.registered(agent):
+    for name, (description, parameters) in skill_definitions.items():
         native_name = _native_tool_name(name)
         if native_name in name_map:
             continue
-        decision = tool_policy.resolve_tool(agent, name, _policy=policy)
-        if not decision.skill_definition:
-            continue
-        description, parameters = decision.skill_definition
         name_map[native_name] = name
         tools.append({
             "type": "function", "name": native_name, "strict": False,

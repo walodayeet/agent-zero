@@ -18,6 +18,7 @@ unkeyed attachment-content digest:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -77,6 +78,9 @@ class AttachmentHarness:
         self.attempts += 1
         return _Task()
 
+    def uploads_are(self, body: bytes) -> bool:
+        return (self.upload_dir / "input.txt").read_bytes() == body
+
     def reload(self):
         persist_chat.save_tmp_chat(self.ctx)
         ctxid = self.ctx.id
@@ -118,8 +122,97 @@ def _status(result):
     return getattr(result, "status_code", None)
 
 
+def _unverified(result):
+    return (
+        isinstance(result, dict)
+        and result.get("attachment_verification_unavailable") is True
+    )
+
+
 def _user_rows(context):
     return [row for row in context.log.logs if row.type == "user"]
+
+
+@pytest.mark.asyncio
+async def test_inflight_identical_multipart_retry_waits_and_duplicates(
+    harness, monkeypatch
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def pause(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(extension, "call_extensions_async", pause)
+    first = asyncio.create_task(_send(harness.ctx, [("input.txt", b"AAAA")]))
+    await asyncio.wait_for(entered.wait(), 3)
+    second = asyncio.create_task(_send(harness.ctx, [("input.txt", b"AAAA")]))
+    await asyncio.sleep(0.05)
+    assert not second.done(), "an identical in-flight retry must wait for the leader"
+    release.set()
+    first_result = await asyncio.wait_for(first, 3)
+    second_result = await asyncio.wait_for(second, 3)
+    assert first_result["message"] == "Message received."
+    assert second_result["message"] == "Duplicate message ignored."
+    assert not _unverified(second_result)
+    assert harness.attempts == 1
+    assert len(_user_rows(harness.ctx)) == 1
+
+
+@pytest.mark.asyncio
+async def test_inflight_changed_multipart_retry_waits_then_conflicts(
+    harness, monkeypatch
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def pause(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(extension, "call_extensions_async", pause)
+    first = asyncio.create_task(_send(harness.ctx, [("input.txt", b"AAAA")]))
+    await asyncio.wait_for(entered.wait(), 3)
+    second = asyncio.create_task(_send(harness.ctx, [("input.txt", b"BBBB")]))
+    await asyncio.sleep(0.05)
+    assert not second.done(), "a changed in-flight retry must wait for the leader"
+    release.set()
+    assert (await asyncio.wait_for(first, 3))["message"] == "Message received."
+    second_result = await asyncio.wait_for(second, 3)
+    assert _status(second_result) == 409
+    assert second_result.get_json()["code"] == "MESSAGE_ATTACHMENT_CONFLICT"
+    assert harness.uploads_are(b"AAAA")
+    assert harness.attempts == 1
+    assert len(_user_rows(harness.ctx)) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_legacy_duplicates_report_unverified(harness):
+    await _send(harness.ctx, [("input.txt", b"AAAA")])
+    serialized = persist_chat._serialize_log(harness.ctx.log)
+    for row in serialized["logs"]:
+        row.pop("attachment_fingerprint", None)
+    harness.ctx.log = persist_chat._deserialize_log(serialized)
+    harness.ctx.log.context = harness.ctx
+
+    results = await asyncio.gather(
+        _send(harness.ctx, [("input.txt", b"BBBB")]),
+        _send(harness.ctx, [("input.txt", b"CCCC")]),
+    )
+    assert all(isinstance(result, dict) for result in results)
+    assert all(
+        result["message"] == "Duplicate message ignored." for result in results
+    )
+    assert all(_unverified(result) for result in results)
+    assert harness.attempts == 1
+    assert len(_user_rows(harness.ctx)) == 1
 
 
 @pytest.mark.asyncio
@@ -137,6 +230,7 @@ async def test_changed_attachment_bytes_conflict_across_real_save_and_reload(har
 
     same = await _send(harness.ctx, [("input.txt", b"AAAA")])
     assert same["message"] == "Duplicate message ignored."
+    assert not _unverified(same), "a persisted fingerprint makes this duplicate verifiable"
     assert harness.attempts == 1
     assert len(_user_rows(harness.ctx)) == 1
 
@@ -198,10 +292,11 @@ async def test_legacy_row_without_fingerprint_falls_back_gracefully(harness):
     harness.ctx.log.context = harness.ctx
 
     changed = await _send(harness.ctx, [("input.txt", b"BBBB")])
-    # Legacy limitation, by design: without a persisted fingerprint the name/text
-    # match is the only evidence, so the changed retry is a duplicate.
+    # Without a persisted fingerprint the name/text match is the only evidence:
+    # keep the 200 duplicate but mark the attachment verification unavailable.
     assert isinstance(changed, dict)
     assert changed["message"] == "Duplicate message ignored."
+    assert _unverified(changed)
     assert harness.attempts == 1
 
     # A malformed persisted value is treated as absent, not as a crash/conflict.
@@ -212,6 +307,7 @@ async def test_legacy_row_without_fingerprint_falls_back_gracefully(harness):
     changed = await _send(harness.ctx, [("input.txt", b"CCCC")])
     assert isinstance(changed, dict)
     assert changed["message"] == "Duplicate message ignored."
+    assert _unverified(changed)
 
 
 @pytest.mark.asyncio
@@ -236,6 +332,7 @@ async def test_corrupt_persisted_fingerprints_fall_back_without_500(harness):
         changed = await _send(harness.ctx, [("input.txt", b"BBBB")])
         assert isinstance(changed, dict), metadata
         assert changed["message"] == "Duplicate message ignored.", metadata
+        assert _unverified(changed), metadata
         assert harness.attempts == 1
 
 
@@ -246,6 +343,7 @@ async def test_changed_second_attachment_conflicts_while_identical_batch_duplica
 
     same = await _send(harness.ctx, [("a.txt", b"one"), ("b.txt", b"two")])
     assert same["message"] == "Duplicate message ignored."
+    assert not _unverified(same)
 
     changed = await _send(harness.ctx, [("a.txt", b"one"), ("b.txt", b"TWO")])
     assert _status(changed) == 409
@@ -379,8 +477,10 @@ READER = textwrap.dedent(
     print("RESULT:" + json.dumps({
         "changed_status": status(changed),
         "same_message": same.get("message") if isinstance(same, dict) else None,
+        "same_unverified": bool(isinstance(same, dict) and same.get("attachment_verification_unavailable") is True),
         "transferred_status": status(transferred_changed),
         "export_changed_is_duplicate": isinstance(export_changed, dict),
+        "export_changed_unverified": bool(isinstance(export_changed, dict) and export_changed.get("attachment_verification_unavailable") is True),
         "attempts": attempts["n"],
         "transferred_ctxid": transferred.id,
     }))
@@ -433,8 +533,10 @@ def test_actual_process_reload_and_disk_transfer_keep_conflict_detection(
     )
     assert read["changed_status"] == 409, read
     assert read["same_message"] == "Duplicate message ignored.", read
+    assert read["same_unverified"] is False, read
     assert read["transferred_status"] == 409, read
     # Sanitized export: no persisted fingerprint, so the legacy name/text path
-    # reports a duplicate instead of a conflict.
+    # keeps the duplicate but marks attachment verification unavailable.
     assert read["export_changed_is_duplicate"] is True, read
+    assert read["export_changed_unverified"] is True, read
     assert read["attempts"] == 0, read

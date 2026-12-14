@@ -118,6 +118,83 @@ class Slow(SocketHandler):
         args = {"text": "line 1\nline 2 — 你好", "limit": 2, "flag": True, "nested": {"items": [1, None]}}
         self.assertEqual(await self.request("echo", args), {"ok": True, "result": args})
 
+    async def test_ping_work_counts_are_private_and_do_not_mutate_registries(self):
+        class Context:
+            def __init__(self, kind, running, turn, counts):
+                self.type, self.running, self._turn_state, self.counts = kind, running, turn, counts
+
+            def is_running(self):
+                return self.running
+
+        kinds = types.SimpleNamespace(USER=object(), BACKGROUND=object())
+        counts = {"active_background_jobs": 1, "pending_completion_wakes": 2, "active_completion_wakes": 1}
+        contexts = {
+            "private stale context": Context(kinds.USER, True, "pending", counts),
+            "secret background": Context(kinds.BACKGROUND, True, "active", dict.fromkeys(counts, 0)),
+        }
+        context_class = types.SimpleNamespace(_contexts_lock=threading.RLock(), _contexts=contexts)
+        fake_agent = types.ModuleType("agent")
+        fake_agent.AgentContext, fake_agent.AgentContextType = context_class, kinds
+        fake_parallel = types.ModuleType("helpers.task_runtime")
+        fake_parallel.parallel_work_counts = lambda ctx: ctx.counts
+        fake_scheduler = types.ModuleType("helpers.task_scheduler")
+        scheduler = types.SimpleNamespace(_running_tasks_lock=threading.RLock(), _running_deferred_tasks={"private claim": object()})
+        fake_scheduler.TaskScheduler = types.SimpleNamespace(_instance=scheduler)
+        with patch.dict(sys.modules, {"agent": fake_agent, "helpers.task_runtime": fake_parallel, "helpers.task_scheduler": fake_scheduler}):
+            for invalid in (None, False, 1, "true", {}, []):
+                self.assertEqual(await self.request("ping", {"work_counts": invalid}), {"ok": True, "result": {"message": "pong"}})
+            result = await self.request("ping", {"work_counts": True})
+            self.assertEqual(result, {"ok": True, "result": {"message": "pong", "work_counts": {
+                "ordinary_tasks": 1, "background_tasks": 1,
+                "ordinary_turns": 1, "background_turns": 1,
+                "active_background_jobs": 1, "pending_completion_wakes": 2,
+                "active_completion_wakes": 1, "scheduler_claims": 1,
+            }}})
+            self.assertEqual(len(contexts), 2)
+            self.assertNotIn("private", json.dumps(result))
+            fake_scheduler.TaskScheduler._instance = None
+            self.assertEqual((await self.request("ping", {"work_counts": True}))["result"]["work_counts"]["scheduler_claims"], 0)
+
+    async def test_ping_counts_real_job_and_wake_registries(self):
+        from agent import AgentContext, AgentContextType
+        from helpers.parallel_tools import ParallelJob
+        from helpers.task_runtime import ACTIVE_WAKES_KEY, PENDING_WAKES_KEY
+
+        class Context:
+            def __init__(self, kind, task, turn, data):
+                self.type, self._task, self._turn_state, self.data = kind, task, turn, data
+
+            def is_running(self):
+                return self._task
+
+            def get_data(self, key):
+                return self.data.get(key)
+
+        running = ParallelJob(id="secret", parent_context_id="secret", index=0,
+                              tool_name="secret", tool_args={}, kind="tool", state="running")
+        terminal = ParallelJob(id="done", parent_context_id="secret", index=1,
+                               tool_name="secret", tool_args={}, kind="tool", state="success")
+        ordinary = Context(AgentContextType.USER, True, "pending", {
+            "_parallel_jobs": {"secret": running, "done": terminal},
+            PENDING_WAKES_KEY: ["private-wake"], ACTIVE_WAKES_KEY: {"private-active"},
+        })
+        background = Context(AgentContextType.BACKGROUND, True, "active", {})
+        scheduler = types.SimpleNamespace(_running_tasks_lock=threading.RLock(), _running_deferred_tasks={"private-claim": object()})
+        fake_scheduler = types.ModuleType("helpers.task_scheduler")
+        fake_scheduler.TaskScheduler = types.SimpleNamespace(_instance=scheduler)
+        contexts = {"stale": ordinary, "background": background}
+        with patch.object(AgentContext, "_contexts", contexts), patch.dict(sys.modules, {"helpers.task_scheduler": fake_scheduler}):
+            result = await self.request("ping", {"work_counts": True})
+            self.assertEqual(result["result"]["work_counts"], {
+                "ordinary_tasks": 1, "background_tasks": 1,
+                "ordinary_turns": 1, "background_turns": 1,
+                "active_background_jobs": 1, "pending_completion_wakes": 1,
+                "active_completion_wakes": 1, "scheduler_claims": 1,
+            })
+            self.assertEqual(len(contexts), 2)
+            self.assertNotIn("private", json.dumps(result))
+            self.assertNotIn("secret", json.dumps(result))
+
     async def test_core_plugin_user_and_nested_routes(self):
         for name in ("socket/v1/nested.py", "plugins/demo/socket/nested/echo.py", "usr/plugins/custom/socket/echo.py", "usr/socket/custom_echo.py"):
             self.write(name, ECHO)

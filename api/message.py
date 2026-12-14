@@ -5,7 +5,7 @@ from helpers import files, extension, message_queue as mq
 import os
 from helpers.security import safe_filename
 from helpers.defer import DeferredTask
-from helpers.message_admission import AttachmentConflict, attachment_conflict_response, attachment_identity, reserve_message
+from helpers.message_admission import AttachmentConflict, DuplicateMessage, attachment_conflict_response, attachment_identity, reserve_message
 
 
 class EmptyMessage(Exception):
@@ -39,9 +39,12 @@ class Message(ApiHandler):
                 None,
                 AgentContext.current() or self.use_context(input.get("context", "")),
             )
-        if task is None:
+        if task is None or isinstance(task, DuplicateMessage):
             # Idempotent retry: this message id is already in the chat.
-            return {"message": "Duplicate message ignored.", "context": context.id}
+            payload = {"message": "Duplicate message ignored.", "context": context.id}
+            if isinstance(task, DuplicateMessage) and task.attachment_verification_unavailable:
+                payload["attachment_verification_unavailable"] = True
+            return payload
         return await self.respond(task, context)
 
     async def respond(self, task: DeferredTask, context: AgentContext):
@@ -85,6 +88,8 @@ class Message(ApiHandler):
             context, message_id, text, (name for name, _ in uploads),
             content_digest=content_digest, stable_digest=stable_digest,
         ) as admission:
+            if isinstance(admission, DuplicateMessage):
+                return admission, context
             if admission is None:
                 return None, context
 

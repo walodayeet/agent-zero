@@ -6,6 +6,7 @@ import asyncio
 import mimetypes
 import os
 import re
+import stat
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -43,6 +44,8 @@ async def fetch_public_resource(
     uri: str,
     config: dict | None = None,
     intervention_callback: InterventionCallback | None = None,
+    *,
+    max_local_bytes: int | None = None,
 ) -> FetchedDocument:
     """Fetch local or remote content once, then pass bytes to parsers."""
     config = config or {}
@@ -54,6 +57,8 @@ async def fetch_public_resource(
     handler = _PROTOCOL_HANDLERS.get(scheme)
     if not handler:
         raise ValueError(f"Unsupported document scheme: {scheme}")
+    if max_local_bytes is not None and handler is _fetch_file:
+        return await _fetch_file(uri, scheme, config, intervention_callback, max_bytes=max_local_bytes)
     return await handler(uri, scheme, config, intervention_callback)
 
 
@@ -62,6 +67,8 @@ async def _fetch_file(
     scheme: str,
     config: dict,
     intervention_callback: InterventionCallback | None,
+    *,
+    max_bytes: int | None = None,
 ) -> FetchedDocument:
     parsed = urlparse(uri)
     raw_path = parsed.path if parsed.scheme == "file" else uri
@@ -78,15 +85,34 @@ async def _fetch_file(
 
     if intervention_callback:
         await intervention_callback()
+    content = (
+        files.read_file_bin(path) if max_bytes is None
+        else await asyncio.to_thread(_read_bounded_regular_file, path, max_bytes)
+    )
     return FetchedDocument(
         uri=path,
         source_uri=uri,
         scheme=scheme,
         mimetype=mimetype,
         encoding=encoding,
-        content=files.read_file_bin(path),
+        content=content,
         local_path=path,
     )
+
+
+def _read_bounded_regular_file(path: str, limit: int) -> bytes:
+    # O_NONBLOCK lets us reject a FIFO without waiting for a writer.
+    fd = os.open(files.get_abs_path(path), os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Native Document Query requires a regular file")
+        if info.st_size > limit:
+            raise ValueError(f"Document exceeds the {limit}-byte native input limit")
+        content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError(f"Document exceeds the {limit}-byte native input limit")
+    return content
 
 
 async def _fetch_http(

@@ -34,6 +34,8 @@ trigger_patterns:
 
 Use the `document_query` tool to read, extract, summarize, compare, or answer questions over documents and document-like files.
 
+Document Query requires a supported sandbox. Unprivileged native Linux x86-64 supports UTF-8 plain text and text-based PDF only (up to four files, 4 MiB each); OCR, images and Office files require the guest sandbox. If unavailable, use `text_editor` with `action=read` and `destination=local` for trusted local plain text only; this does not extract PDFs or other document formats.
+
 ## When To Use
 
 Use `document_query` for:

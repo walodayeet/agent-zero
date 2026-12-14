@@ -21,6 +21,7 @@ from plugins._code_execution.helpers.shell_local import LocalInteractiveSession
 from plugins._code_execution.helpers import shell_pool
 from plugins._code_execution.helpers.destinations import (
     ExecutionDestination,
+    local_destination_disabled,
     resolve_code_execution_destination,
 )
 
@@ -196,26 +197,14 @@ class CodeExecution(Tool):
             return await HostExecution(self.agent, self.args, allow_running=self.allow_running).execute()
 
         config = plugins.get_plugin_config("_code_execution", agent=self.agent) or {}
-        if self.destination.kind == "local":
+        if self.destination.kind == "local" and local_destination_disabled(self.agent):
             # Older configurations could route "local" to a different machine.
-            legacy_mode = config.get("ssh_enabled")
-            if legacy_mode is None:
-                legacy_mode = settings.get_default_value("_code_execution__ssh_enabled", "")
-            if coerce_bool(legacy_mode, False) or (
-                str(legacy_mode).strip().lower() == "auto"
-                # dockerized: the shell lives in the container (local TTY).
-                # bare metal + local runtime: the shell lives on this host (local TTY).
-                # bare metal without a local runtime: SSH into the Dockerized
-                # counterpart (the documented IDE workflow).
-                and not runtime.is_dockerized()
-                and not runtime.is_local_runtime()
-            ):
-                return Response(
-                    message="This configuration used SSH for local execution. Use a sandbox or the "
-                    "connected host. To run on the Agent Zero machine, remove the old SSH setting "
-                    "from the Code Execution configuration or environment.",
-                    break_loop=False,
-                )
+            return Response(
+                message="This configuration used SSH for local execution. Use a sandbox or the "
+                "connected host. To run on the Agent Zero machine, remove the old SSH setting "
+                "from the Code Execution configuration or environment.",
+                break_loop=False,
+            )
 
         cfg = _parse_config(config)
 

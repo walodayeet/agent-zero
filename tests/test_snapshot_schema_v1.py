@@ -21,6 +21,7 @@ EXPECTED_SNAPSHOT_KEYS = {
     "log_guid",
     "log_version",
     "log_start",
+    "log_turn_summary",
     "log_progress",
     "log_progress_active",
     "turn_active",

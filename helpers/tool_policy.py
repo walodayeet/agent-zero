@@ -471,7 +471,9 @@ def resolve_tool(
         skill_tool=skill_tool,
         _policy=policy,
     )
-    memo["entries"][key] = decision
+    # Skills can load or unload between model calls within this same turn.
+    if decision.source != "skill" and decision.skill_definition is None:
+        memo["entries"][key] = decision
     return decision
 
 
@@ -605,9 +607,12 @@ def ensure_tool_allowed(
     if decision.allowed:
         return decision
     profile = str(getattr(getattr(agent, "config", None), "profile", "") or "default")
-    raise RepairableException(
-        f'Tool "{tool_name}" is blocked for agent profile "{profile}".'
+    reason = (
+        "Requires its skill to be visible and loaded."
+        if decision.source == "skill" else decision.reason
     )
+    message = f'Tool "{tool_name}" is blocked for agent profile "{profile}".'
+    raise RepairableException(f"{message} {reason}" if reason else message)
 
 
 def ensure_retired_host_tool_allowed(agent: Any, name: str, *, action=None, tool_args=None) -> None:

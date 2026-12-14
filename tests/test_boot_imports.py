@@ -11,6 +11,30 @@ from helpers import dotenv, runtime
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_litellm_warm_reports_safe_failure_and_success(monkeypatch, capsys):
+    from helpers import litellm_transport
+
+    def fail():
+        raise RuntimeError("private-config-value")
+
+    monkeypatch.setattr(litellm_transport, "_litellm", fail)
+    thread = litellm_transport.warm_after_ready()
+    thread.join(5)
+    assert not thread.is_alive()
+    output = capsys.readouterr().out
+    assert "litellm warm failed stage=import type=RuntimeError" in output
+    assert "private-config-value" not in output
+    assert "warm done" not in output
+
+    monkeypatch.setattr(litellm_transport, "_litellm", lambda: object())
+    thread = litellm_transport.warm_after_ready()
+    thread.join(5)
+    assert not thread.is_alive()
+    output = capsys.readouterr().out
+    assert "litellm warm done" in output
+    assert "warm failed" not in output
+
+
 def test_prepare_does_not_import_model_stack():
     subprocess.run(
         [sys.executable, "-c", r"""

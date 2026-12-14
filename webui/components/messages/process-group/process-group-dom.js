@@ -17,9 +17,10 @@ export function isAtLiveTail(
 }
 
 export function isGroupComplete(group) {
-  if (group.hasAttribute("data-group-complete")) return true;
-  const response = group.querySelector(".process-group-response");
-  return Boolean(response && response.getAttribute("data-response-pending") !== "1");
+  // Settled history: the classifier marks runs outside the newest turn, and a
+  // closed run stays closed. There is no embedded answer to inspect any more.
+  if (group?.dataset?.turnCurrent === "0") return true;
+  return group?.hasAttribute?.("data-group-complete") === true;
 }
 
 export function getCurrentStep(

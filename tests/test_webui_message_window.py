@@ -17,9 +17,12 @@ const PROCESS_GROUP_STEP_PAGE_SIZE = 50;
 const _messageProcessGroups = new WeakMap(), _messageIsProcessStep = new WeakSet();
 const _processGroupStepLimits = new Map(), _replayHiddenSteps = new Map();
 let _renderedProcessGroupPages = new Map();
+const _postFinalHousekeepingKeys = new Set();
+const _messageTurnInfosByKey = new Map([["u", { current: false }]]);
+const isTurnStatusLive = () => false;
 const getMessageCacheKey = m => m.id;
 ''' + pager + r'''
-const group = {key: "group"};
+const group = {key: "group", turnKey: "u"};
 const steps = Array.from({length: 35}, (_, i) => ({id: `s${i}`, type: "code_exe", heading: "terminal icon://done_all", kvps: {}}));
 const pending = {id: "pending", type: "code_exe", heading: "running", kvps: {wait: false}};
 const warning = {id: "warning", type: "warning"};
@@ -173,27 +176,30 @@ for (const type of ["code_exe", "text_editor", "custom_plugin_step"]) {{
   windowed.merge([{{ no: 67, type: "util", heading: "Searching memories..." }}]);
   const units = classify(windowed.visibleMessages());
   assert.equal(units.length, 67, `${{type}} must retain the whole process group`);
-  assert.ok(units.every(unit => unit.group === units[0].group && unit.isStep),
+  assert.ok(units.slice(1).every(unit => unit.group === units[1].group && unit.isStep),
     `${{type}} must keep memory search inside the substantive group`);
 
   const prefixed = classify([{{ type: "util" }}, {{ type }}]);
   assert.ok(prefixed[0].group && prefixed[0].group === prefixed[1].group);
   const completed = classify([
-    {{ type }}, {{ type: "response", agentno: 0 }}, {{ type: "util" }},
+    {{ type }}, {{ type: "response", agentno: 0, kvps: {{ response_completed_at: 5 }} }},
+    {{ type: "util" }},
   ]);
-  assert.equal(completed[0].group, completed[1].group);
-  assert.equal(completed[2].group, null, "post-response utilities must stay separate");
+  assert.ok(completed[0].group);
+  assert.equal(completed[1].group, null, "a root response is standalone");
+  assert.equal(completed[2].group, null, "post-final rows are standalone");
+  assert.equal(completed[2].afterFinal, true);
   const sequence = classify([
     {{ id: "first", type }}, {{ id: "answer", type: "response" }},
     {{ id: "second", type }}, {{ id: "answer2", type: "response" }},
     {{ id: "answer3", type: "response" }},
   ]);
-  assert.equal(sequence[0].group, sequence[1].group);
-  assert.notEqual(sequence[1].group, sequence[2].group);
-  assert.equal(sequence[2].group, sequence[3].group);
-  assert.notEqual(sequence[4].group, sequence[3].group, "consecutive answers must use distinct groups");
-assert.equal(sequence[3].group.turnFinal, false);
-assert.equal(sequence[4].group.turnFinal, true);
+  assert.ok(sequence[0].group);
+  assert.notEqual(sequence[0].group, sequence[2].group,
+    "every root response cuts the run");
+  assert.equal(sequence[1].group, null);
+  assert.equal(sequence[3].group, null);
+  assert.equal(sequence[4].group, null);
 }}
 const segmented = classifyMessageRenderUnits([
   {{ type: "user", timestamp: 100 }},
@@ -206,25 +212,25 @@ const segmented = classifyMessageRenderUnits([
   {{ id: "g3", type: "agent", timestamp: 107 }},
   {{ id: "r3", type: "response", timestamp: 110, kvps: {{ response_completed_at: 120 }} }},
 ], new Set([...PROCESS_STEP_TYPES, "code_exe"]));
-assert.equal(segmented[1].group.turnFinal, false);
-assert.equal(segmented[3].group.turnFinal, false);
-assert.equal(segmented[6].group.turnFinal, true);
-assert.equal(segmented[6].group.turnSteps, 2);
-assert.equal(segmented[6].group.turnStart, 100);
-assert.equal(segmented[6].group.turnEnd, 120, "completion time includes final stream duration");
+assert.equal(segmented[1].turn.state, "completed");
+assert.equal(segmented[3].turn.state, "completed");
+assert.equal(segmented[6].turn.state, "completed");
+assert.equal(segmented[6].turn.steps, 2);
+assert.equal(segmented[6].turn.start, 100);
+assert.equal(segmented[6].turn.end, 120, "completion time includes final stream duration");
 const legacy = classifyMessageRenderUnits([
   {{ type: "user", timestamp: 100 }},
   {{ id: "g", type: "agent", timestamp: 101 }},
   {{ id: "r", type: "response", timestamp: 110 }},
 ]);
-assert.equal(legacy[1].group.turnEnd, 110, "legacy replay uses response creation timestamp");
+assert.equal(legacy[1].turn.end, 110, "legacy replay uses response creation timestamp");
 const replay = new MessageWindow({{ getUnitKeys: rows => classifyMessageRenderUnits(rows).map(unit => unit.key) }});
 replay.reset([
   {{ no: 0, type: "user", timestamp: 100 }},
   {{ no: 1, id: "g", type: "agent", timestamp: 101 }},
   {{ no: 2, id: "r", type: "response", timestamp: 110, kvps: {{ response_completed_at: 120 }} }},
 ]);
-assert.equal(classifyMessageRenderUnits(replay.visibleMessages())[1].group.turnEnd, 120,
+assert.equal(classifyMessageRenderUnits(replay.visibleMessages())[1].turn.end, 120,
   "replayed final stream retains its completion time");
 """
     subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
@@ -252,12 +258,15 @@ const pluginBackedGroup = [
   {{ no: 6, id: "response-1", type: "response", agentno: 0 }},
 ];
 const pluginBackedUnits = classifyMessageRenderUnits(pluginBackedGroup, new Set([...PROCESS_STEP_TYPES, "code_exe"]));
+const pluginSteps = pluginBackedUnits.filter((unit) => unit.isStep);
 assert(
-  pluginBackedUnits.every((unit) => unit.key === pluginBackedUnits[0].key),
+  pluginSteps.every((unit) => unit.group === pluginSteps[0].group),
   "code execution records must remain inside their surrounding process group",
 );
+assert(pluginBackedUnits.at(-1).group === null,
+  "the root response is standalone");
 assert(
-  pluginBackedUnits.filter((unit) => unit.isStep).length === 5,
+  pluginSteps.length === 5,
   "the root response must close the group without becoming a process step",
 );
 
@@ -269,7 +278,8 @@ const prefixedUtilityGroup = [
 ];
 const prefixedUtilityUnits = classifyMessageRenderUnits(prefixedUtilityGroup);
 assert(
-  prefixedUtilityUnits.every((unit) => unit.key === prefixedUtilityUnits[0].key),
+  prefixedUtilityUnits[0].group &&
+    prefixedUtilityUnits[0].group === prefixedUtilityUnits[1].group,
   "utilities immediately before a real process step must stay in that group",
 );
 
@@ -351,12 +361,16 @@ const groupedWindow = new MessageWindow({{
 }});
 groupedWindow.reset(groupedLogs);
 groupedWindow.shiftOlder();
-assert(groupedWindow.visibleStart === 135 && groupedWindow.visibleEnd === 300, "a page boundary must expand to the complete process group");
-assert(groupedWindow.visibleMessages().filter((message) => message.unit === "large-process-group").length === 60, "a process group must never be split across the window");
+assert(groupedWindow.visibleStart === 180 && groupedWindow.visibleEnd === 300,
+  "a boundary page keeps the requested slice and stays tail-anchored");
+assert(groupedWindow.renderedCount <= 120,
+  "an oversize run cannot expand the window past its bound");
 groupedWindow.shiftOlder();
-assert(groupedWindow.visibleStart === 120 && groupedWindow.visibleEnd === 240, "older paging must retain the whole intersecting group");
+assert(groupedWindow.visibleStart === 120 && groupedWindow.visibleEnd === 240,
+  "older paging must progress through an oversize run");
 groupedWindow.shiftNewer();
-assert(groupedWindow.visibleStart === 135 && groupedWindow.visibleEnd === 300, "newer paging must restore the whole-group tail range");
+assert(groupedWindow.visibleStart === 180 && groupedWindow.visibleEnd === 300,
+  "newer paging must reverse exactly one bounded page");
 
 windowed.shiftOlder();
 assert(windowed.start === 880 && windowed.end === 1000, "first older page should retain the tail overlap");
@@ -561,11 +575,17 @@ def test_process_groups_are_atomic_and_page_steps_in_fifties():
     assert "current + PROCESS_GROUP_STEP_PAGE_SIZE" in messages
     assert "group.dataset.fullStartTimestamp" in messages
     assert 'else if (log.type === "util")' in messages
-    assert 'group?.classList.contains("utility-only")' in messages
+    assert 'group.classList.toggle("utility-only"' not in messages
     assert "allowCompletedGroup: false" in messages
     assert ".process-group.utility-only {" in group_css
     assert ".show-utility-messages .process-group.utility-only" in group_css
     assert ".process-group.utility-only[hidden]" not in group_css
+    # One turn status per user; runs are headerless disclosures and root answers
+    # are standalone rows, so the embedded answer class must be gone entirely.
+    assert "process-group-response" not in messages
+    assert 'group.classList.toggle("trailing-only"' in messages
+    assert "process-group-disclosure-compact" in messages
+    assert "return messages.map(" in messages
     assert ".process-group-show-more" in group_css
     show_more_css = group_css.split(".process-group-show-more {", 1)[1].split(
         "}", 1
@@ -747,8 +767,10 @@ def test_virtual_window_preserves_live_and_navigation_contracts():
     assert "result: { element: null, virtualized: true, dontScroll: true }" in messages
     assert 'scrollMessageWindowToEdge("start")' in navigation
     assert 'scrollMessageWindowToEdge("end")' in navigation
-    assert 'loadAdjacentMessageWindow("older")' in navigation
-    assert 'loadAdjacentMessageWindow("newer")' in navigation
+    # Navigation pages until the target row is mounted; the direction is a
+    # variable, not a per-literal call pair.
+    assert "loadAdjacentMessageWindow(direction)" in navigation
+    assert "_pageUntil" in navigation
     assert "_messageWindowFollowTail" in messages
     assert "hasUserScrollIntent" in messages
     assert "cancelPendingScroll(history)" in messages
@@ -792,332 +814,588 @@ def test_an_older_row_is_never_appended_below_newer_steps():
     assert "_messageWindow.isKeyVisible(key)" in messages
 
 
-def test_a_new_turn_answer_never_reuses_the_previous_turns_bubble():
-    """A new response id must not overwrite the previous turn's answer.
-
-    `drawMessageResponse` reused `:scope > .process-group-response` regardless of
-    its id and then renamed it to the new message id: a new answer replaced the
-    old bubble above it and never appeared below. The log number alone cannot
-    separate a trailing step from a new turn's first step; the rendered user
-    message's own message-group is the real divider.
-    """
+def test_root_answers_are_standalone_rows_never_inside_process_groups():
+    """Every root answer is its own row; a run never co-owns an answer."""
     if not shutil.which("node"):
-        pytest.skip("Node.js is required to execute the answer-takeover regression.")
+        pytest.skip("Node.js is required")
 
     source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    helpers = source[
+        source.index("function normalizeComparableText("):
+        source.index("export function drawMessageResponse(")
+    ]
     draw_response = source[
         source.index("export function drawMessageResponse("):
         source.index("\nexport function drawMessageModelSetupGate(")
     ].replace("export function", "function", 1)
-    group_resolver = source[
-        source.index("function getLastProcessGroup("):
-        source.index("\nfunction getOrCreateProcessGroup(")
-    ]
-    group_factory = source[
-        source.index("function getOrCreateProcessGroup("):
-        source.index("\nexport function buildDetailPayload(")
-    ]
+
+    assert 'classList.add("process-group-response")' not in draw_response
+    assert "getOrCreateProcessGroup" not in draw_response
+    assert 'getOrCreateMessageContainer(id, "left")' in draw_response
+    assert "completeLastProcessGroup({ force: true })" in draw_response
 
     harness = r"""
 import assert from "node:assert/strict";
 
-const idIndex = new Map();
-const createdGroups = [];
-const appended = [];
-let lastMessageGroup = null;
+const containers = new Map();
+const created = [];
+let completed = 0;
 
-function matchesSpec(element, spec) {
-  if (!spec.startsWith(".")) return false;
-  return spec.slice(1).split(".").every((name) => element.classes.has(name));
+function El(tag = "div") {
+  this.tagName = tag.toUpperCase();
+  this.children = [];
+  this.dataset = {};
+  this.id = "";
+  this.textContent = "";
+  this._classes = new Set();
+  this.classList = {
+    add: (...names) => names.forEach((name) => this._classes.add(name)),
+    remove: (...names) => names.forEach((name) => this._classes.delete(name)),
+    contains: (name) => this._classes.has(name),
+    toggle: (name, force) => {
+      const next = force === undefined ? !this._classes.has(name) : Boolean(force);
+      if (next) this._classes.add(name);
+      else this._classes.delete(name);
+      return next;
+    },
+  };
 }
+El.prototype.appendChild = function (child) {
+  this.children.push(child);
+  child.parentNode = this;
+  return child;
+};
+El.prototype.querySelector = function (selector) {
+  if (selector === ":scope > .message") return this.children.find((c) => c.classList.contains("message")) || null;
+  if (selector.startsWith(".")) {
+    const name = selector.slice(1);
+    return this.children.find((c) => c.classList.contains(name)) || null;
+  }
+  return null;
+};
+El.prototype.querySelectorAll = function () { return []; };
+
+function getChatHistoryEl() {
+  return { querySelectorAll: () => [], querySelector: () => null };
+}
+function getChatHistoryElementById(id) { return containers.get(id) || null; }
+function getOrCreateMessageContainer(id, position) {
+  const existing = containers.get(`message-${id}`);
+  if (existing) return existing;
+  const container = new El("div");
+  container.id = `message-${id}`;
+  container.classList.add("message-container", position === "left" ? "ai-container" : "user-container");
+  containers.set(container.id, container);
+  created.push({ id, position, container });
+  return container;
+}
+function _drawMessage({ messageContainer, mainClass, content }) {
+  let message = messageContainer.querySelector(":scope > .message");
+  if (!message) {
+    message = new El("div");
+    message.classList.add("message", mainClass);
+    messageContainer.appendChild(message);
+  }
+  message.textContent = String(content ?? "");
+  return message;
+}
+function setupCollapsible() {}
+function completeLastProcessGroup() { completed += 1; }
+function createActionButton() { return null; }
+function copyToClipboard() {}
+function isMassRender() { return false; }
+const ttsService = { speak() {} };
+"""
+
+    scenarios = r"""
+const first = drawMessageResponse({
+  id: "A", type: "response", content: "first answer",
+  kvps: { finished: true }, agentno: 0,
+});
+assert.equal(completed, 1, "a new root answer closes the run before it");
+assert.equal(first.element.id, "message-A");
+assert.equal(created.length, 1);
+assert.equal(created[0].position, "left");
+assert.ok(first.element.querySelector(":scope > .message").classList.contains("message-agent-response"));
+assert.equal(first.element.querySelector(".process-group-response"), null);
+
+// Updating the same answer must not re-close runs or mint a second row.
+containers.set("message-A", first.element);
+drawMessageResponse({
+  id: "A", type: "response", content: "first answer, finished",
+  kvps: { finished: true }, agentno: 0,
+});
+assert.equal(completed, 1, "an in-place update does not close another run");
+assert.equal(created.length, 1, "an in-place update reuses its row");
+assert.equal(first.element.children.filter((c) => c.classList.contains("message")).length, 1);
+
+// Commentary then final: consecutive root answers stay distinct and ordered.
+const commentary = drawMessageResponse({
+  id: "B", type: "response", content: "commentary",
+  kvps: { finished: false }, agentno: 0,
+});
+const final = drawMessageResponse({
+  id: "C", type: "response", content: "final",
+  kvps: { finished: true, response_completed_at: 2000 }, agentno: 0,
+});
+assert.notEqual(commentary.element, final.element);
+assert.deepEqual(created.map((entry) => entry.id), ["A", "B", "C"]);
+assert.equal(completed, 3, "each new root answer closes the run before it");
+"""
+
+    script = harness + helpers + "\n" + draw_response + "\n" + scenarios
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+
+
+def test_structural_turn_metadata_is_consumed_without_reaggregation():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
+
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    adapter = source[
+        source.index("function isRenderableAgentContent("):
+        source.index("function getMessageRenderUnitKeys(")
+    ]
+    script = r'''
+import assert from "node:assert/strict";
+''' + adapter + r'''
+const getKey = (m) => `id:${m.id}:type:${m.type}`;
+const user = { no: 0, id: "u9", type: "user", timestamp: 10, kvps: {} };
+const tool = { no: 1, id: "t9", type: "code_exe", timestamp: 11 };
+const turn = {
+  key: "id:u9:type:user", userNo: 3, current: true, start: 10, end: 20,
+  last: 15, steps: 7, warningSteps: 1, infoSteps: 2, partial: false,
+  stepsExact: true, final: true, completed: true, stopped: false,
+  state: "completed",
+};
+const units = [{ group: null, isStep: false, turn }, { group: null, isStep: true, turn }];
+const { infos } = collectTurnInfos([user, tool], units, getKey);
+const info = infos.get("id:u9:type:user");
+assert.equal(info.steps, 7, "classifier steps are used verbatim");
+assert.equal(info.completed, true);
+assert.equal(info.stopped, false);
+assert.equal(info.warningCount, 1);
+assert.equal(info.infoCount, 2);
+assert.equal(info.partial, false);
+assert.equal(info.serverExact, true);
+
+// Server projection is the classifier's job; the renderer never re-applies it.
+user.kvps.turn_summary = { steps: 12, state: "completed", end: 99 };
+const projected = collectTurnInfos([user, tool], units, getKey)
+  .infos.get("id:u9:type:user");
+assert.equal(projected.steps, 7, "structural summary stays authoritative");
+
+// State/drafts without boolean flags still map to the status terminal states.
+const stoppedTurn = { key: "id:u9:type:user", current: true, steps: 2, state: "stopped" };
+const stopped = collectTurnInfos([user], [{ group: null, isStep: false, turn: stoppedTurn }], getKey);
+assert.equal(stopped.infos.get("id:u9:type:user").stopped, true);
+const partialTurn = { key: "id:u9:type:user", steps: 2, stepsExact: false };
+const partial = collectTurnInfos([user], [{ group: null, isStep: false, turn: partialTurn }], getKey);
+assert.equal(partial.infos.get("id:u9:type:user").partial, true);
+assert.equal(partial.infos.get("id:u9:type:user").serverExact, false);
+
+// A cached final marker is decisive when the liveness summary still says
+// running: the status must settle Completed, not flicker through Ended.
+const staleRunning = {
+  key: "id:u9:type:user", current: true, steps: 3, state: "running", final: true,
+};
+const settled = collectTurnInfos([user], [{ group: null, isStep: false, turn: staleRunning }], getKey)
+  .infos.get("id:u9:type:user");
+assert.equal(settled.completed, true);
+assert.equal(settled.stopped, false);
+'''
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+
+
+def test_turn_status_state_rules_and_elapsed_format():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
+
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    helpers = source[
+        source.index("function formatTurnElapsed("):
+        source.index("function createTurnStatus(")
+    ]
+    script = r'''
+import assert from "node:assert/strict";
+let active = "1";
+function getChatHistoryEl() {
+  return { dataset: active ? { turnActive: active } : {} };
+}
+''' + helpers + r'''
+const now = { key: "u", current: true, stopped: false, completed: true };
+assert.equal(resolveTurnStatusState(now), "running",
+  "turn_active trumps an encountered final until the authoritative end");
+assert.equal(resolveTurnStatusState({ ...now, stopped: true }), "stopped",
+  "only an explicit stop overrides a live authoritative turn");
+active = "";
+assert.equal(resolveTurnStatusState(now), "completed");
+assert.equal(resolveTurnStatusState({ ...now, completed: false }), "ended");
+active = "1";
+assert.equal(resolveTurnStatusState({ ...now, current: false }), "completed",
+  "an older turn is never live");
+assert.equal(formatTurnElapsed(0), "0:00");
+assert.equal(formatTurnElapsed(42000), "0:42");
+assert.equal(formatTurnElapsed(3723000), "1:02:03");
+'''
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+
+
+def test_process_group_disclosure_is_arrow_only_and_accessible():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
+
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    factory = source[
+        source.index("function createProcessGroup("):
+        source.index("/**\n * Create or get nested container")
+    ]
+    script = r'''
+import assert from "node:assert/strict";
 
 class El {
-  constructor(tagName = "div") {
-    this.tagName = tagName.toUpperCase();
+  constructor(tag = "div") {
+    this.tagName = tag.toUpperCase();
     this.children = [];
-    this.parentNode = null;
     this.attrs = new Map();
-    this.classes = new Set();
     this.dataset = {};
-    this.style = {};
+    this.id = "";
+    this.innerHTML = "";
     this.textContent = "";
-    this._id = "";
-    this.__order = 0;
-  }
-  get id() { return this._id; }
-  set id(value) { this._id = String(value); idIndex.set(this._id, this); }
-  get lastElementChild() { return this.children[this.children.length - 1] || null; }
-  get classList() {
-    const classes = this.classes;
-    return {
-      add: (...names) => names.forEach((name) => classes.add(name)),
-      remove: (...names) => names.forEach((name) => classes.delete(name)),
-      contains: (name) => classes.has(name),
-      toggle(name, force) {
-        const next = force === undefined ? !classes.has(name) : Boolean(force);
-        if (next) classes.add(name); else classes.delete(name);
+    this.inert = false;
+    this._classes = new Set();
+    this.classList = {
+      add: (...names) => names.forEach((name) => this._classes.add(name)),
+      remove: (...names) => names.forEach((name) => this._classes.delete(name)),
+      contains: (name) => this._classes.has(name),
+      toggle: (name, force) => {
+        const next = force === undefined ? !this._classes.has(name) : Boolean(force);
+        if (next) this._classes.add(name);
+        else this._classes.delete(name);
         return next;
       },
     };
   }
-  appendChild(child) { this.children.push(child); child.parentNode = this; return child; }
-  insertBefore(child, before) {
-    const index = before ? this.children.indexOf(before) : -1;
-    if (index < 0) this.children.push(child);
-    else this.children.splice(index, 0, child);
-    child.parentNode = this;
-    return child;
-  }
-  getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
   setAttribute(name, value) { this.attrs.set(name, String(value)); }
-  hasAttribute(name) { return this.attrs.has(name); }
-  removeAttribute(name) { this.attrs.delete(name); }
-  descendants() {
-    return this.children.flatMap((child) => [child, ...child.descendants()]);
-  }
-  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  querySelectorAll(selector) {
-    if (selector === "[data-log-no]") {
-      return this.descendants().filter((el) => el.dataset.logNo !== undefined);
-    }
-    const scoped = selector.match(/^:scope > (.+)$/);
-    if (scoped) {
-      return this.children.filter((child) => matchesSpec(child, scoped[1]));
-    }
-    if (selector.startsWith(".")) {
-      return this.descendants().filter((el) => matchesSpec(el, selector));
-    }
-    return [];
-  }
+  getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+  appendChild(child) { this.children.push(child); return child; }
+  insertBefore(child) { this.children.push(child); return child; }
+  addEventListener() {}
+  remove() { this._removed = true; }
+  querySelectorAll() { return []; }
 }
+globalThis.document = { createElement: (tag) => new El(tag) };
+const preferencesStore = { detailMode: "collapsed" };
+''' + factory + r'''
+const group = createProcessGroup("g1", {});
+const header = group.children[0];
+const content = group.children[1];
+assert.equal(header.getAttribute("role"), "button");
+assert.equal(header.getAttribute("tabindex"), "0");
+assert.equal(header.getAttribute("aria-expanded"), "false");
+assert.equal(header.getAttribute("aria-label"), "Show process steps");
+assert.equal(content.id, "process-group-content-g1");
+assert.equal(header.getAttribute("aria-controls"), content.id);
+assert.equal(content.inert, true, "collapsed content is inert");
+assert.ok(header.classList.contains("process-group-disclosure-compact"));
+assert.ok(!/GEN|END|metric|Processing|step-badge|group-title|Steps/.test(header.innerHTML),
+  "the disclosure carries no visible label or status chrome");
+group.__setExpanded(true);
+assert.equal(header.getAttribute("aria-expanded"), "true");
+assert.equal(content.inert, false);
+assert.ok(group.classList.contains("expanded"));
+group.__setExpanded(false);
+assert.equal(header.getAttribute("aria-expanded"), "false");
+assert.equal(content.inert, true);
+'''
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
 
-const history = new El("div");
-history.id = "chat-history";
 
-const preferencesStore = { detailMode: "expanded" };
-const PROCESS_GROUP_RENDER_INFO = Symbol("render-info");
-let _scrollOnNextProcessGroup = null;
+def test_duplicate_generation_titles_are_regularized():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
 
-globalThis.document = {
-  createElement: (tagName) => new El(tagName),
-  getElementById(id) { return id === "chat-history" ? history : null; },
-};
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    helpers = source[
+        source.index("function normalizeComparableText("):
+        source.index("function regularizeDuplicateGenerationStep(")
+    ]
+    script = r'''
+import assert from "node:assert/strict";
+''' + helpers + r'''
+assert.equal(isDuplicateGenerationTitle("THIRD COMMENTARY BEFORE ANSWER.",
+  "THIRD COMMENTARY BEFORE ANSWER."), true);
+const long = "the same streamed commentary text with many words";
+assert.equal(isDuplicateGenerationTitle(`${long.slice(0, 30)}...`, `${long.slice(0, 30)} and more`), true,
+  "a truncated step heading still duplicates its answer");
+assert.equal(isDuplicateGenerationTitle("Done", "Done and more"), false,
+  "short incidental matches are not treated as duplicates");
+assert.equal(isDuplicateGenerationTitle("Ran the tests", "The answer text"), false);
+'''
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
 
-function getChatHistoryEl() { return history; }
-function getChatHistoryElementById(id) { return idIndex.get(id) || null; }
-function getLastMessageGroup() { return lastMessageGroup; }
-function isProcessGroupComplete(group) {
-  if (group.hasAttribute("data-group-complete")) return true;
-  if (history.dataset.turnActive === "1") return false;
-  const response = group.querySelector(".process-group-response");
-  if (!response) return false;
-  if (response.getAttribute("data-response-pending") === "1") return false;
-  return true;
-}
-function createProcessGroup(id) {
-  const group = new El("div");
-  group.id = "process-group-" + id;
-  group.classList.add("process-group");
-  createdGroups.push(group);
-  return group;
-}
-function appendToMessageGroup(container, position = "left", forceNewGroup = false) {
-  appended.push(container);
-  if (forceNewGroup || !lastMessageGroup) {
-    const messageGroup = new El("div");
-    messageGroup.classList.add("message-group", `message-group-${position}`);
-    messageGroup.setAttribute("data-group-type", position);
-    messageGroup.appendChild(container);
-    history.appendChild(messageGroup);
-    lastMessageGroup = messageGroup;
-  } else {
-    lastMessageGroup.appendChild(container);
-  }
-}
-function updateProcessGroupHeader() {}
-function scheduleStepCollapse() {}
-function _drawMessage() { return new El("div"); }
-function setupCollapsible() {}
-function isMassRender() { return false; }
-function createActionButton() { return null; }
-function copyToClipboard() {}
-function getStepTitle() { return ""; }
-function drawProcessStep() { return { element: null }; }
-const ttsService = { speak() {} };
 
-function makeGroup({ id, complete = false, responses = [], steps = [] }) {
-  const group = new El("div");
-  group.id = "process-group-" + id;
-  group.classList.add("process-group");
-  if (complete) group.setAttribute("data-group-complete", "true");
-  responses.forEach((response) => group.appendChild(response));
-  steps.forEach((step) => group.appendChild(step));
-  return group;
+def test_empty_generated_runs_and_labels_stay_out_of_the_transcript():
+    messages = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    group_css = (
+        PROJECT_ROOT
+        / "webui"
+        / "components"
+        / "messages"
+        / "process-group"
+        / "process-group.css"
+    ).read_text()
+
+    assert "function agentRowHasPayload(" in messages
+    assert "group.emptyRun = true" in messages
+    assert 'group.classList.toggle("empty-run"' in messages
+    assert ".process-group.empty-run" in group_css
+    assert "trailing-only" in group_css
+    # Zero visible run labels: the caret is the control, aria-label is the name.
+    assert "process-group-disclosure-label" not in messages
+    assert "process-group-disclosure-label" not in group_css
+    assert "group.dataset.firstRun" not in messages
+    assert 'header.setAttribute("aria-label", "Show process steps")' in messages
+    # One status per user row, keyed by that row's identity.
+    assert "renderTurnStatus(messageContainer, turn)" in messages
+    assert "turn-status-count" in messages
+    assert "turn-status-elapsed" in messages
+    assert "statusEl.dataset.turnState" in messages
+    assert "_messageRenderQueue = Promise.resolve()" in messages
+    assert "stopTurnStatusTicker()" in messages
+    assert "staging.removeAttribute(\"id\")" in messages
+    assert "staging.style.setProperty(" in messages
+    assert "`padding-${side}`" in messages
+    assert '"important"' in messages
+
+
+def test_post_final_content_is_preserved_and_housekeeping_stays_narrow():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
+
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    css = (PROJECT_ROOT / "webui" / "css" / "messages.css").read_text()
+    helpers = source[
+        source.index("function isRenderableAgentContent("):
+        source.index("function collectTurnInfos(")
+    ]
+    script = r'''
+import assert from "node:assert/strict";
+''' + helpers + r'''
+const housekeeping = [
+  { type: "info" },
+  { type: "info", content: "Agent process stopped.", kvps: { finished: true } },
+  { type: "agent" },
+  { type: "agent", kvps: {} },
+];
+for (const message of housekeeping) {
+  assert.equal(isPostFinalHousekeeping(message), true, `${message.type} bookkeeping`);
 }
-function makeResponse(id, text) {
-  const element = new El("div");
-  element.classList.add("process-group-response");
-  element.id = "message-" + id;
-  element.textContent = text;
-  return element;
+const meaningful = [
+  { type: "info", content: "Safety warning: lab mode disables network egress" },
+  { type: "info", content: "Turn completed." },
+  { type: "info", content: "Processing finished." },
+  { type: "util", content: "Searching memories..." },
+  { type: "warning", content: "Rate limit reached" },
+  { type: "warning", content: "Agent process stopped.", kvps: { finished: true } },
+  { type: "error", content: "Tool failed" },
+  { type: "error", content: "Agent process stopped.", kvps: { finished: true } },
+  { type: "code_exe", content: "late terminal output" },
+  { type: "custom_plugin_step", content: "plugin result" },
+  { type: "agent", kvps: { reasoning: "late thought" } },
+  { type: "agent", content: "substantive agent output", kvps: {} },
+  { type: "response", content: "late answer" },
+];
+for (const message of meaningful) {
+  assert.equal(isPostFinalHousekeeping(message), false, `${message.type} content must stay visible`);
 }
-function makeStep(no) {
-  const step = new El("div");
-  step.classList.add("process-step");
-  step.dataset.logNo = String(no);
-  return step;
-}
-function mountAsLast(container) {
-  const messageGroup = new El("div");
-  messageGroup.appendChild(container);
-  lastMessageGroup = messageGroup;
-  return messageGroup;
-}
+assert.equal(agentRowHasPayload({ type: "agent", content: "real output" }), true,
+  "agent content is substantive even without kvps");
+assert.equal(agentRowHasPayload({ type: "agent", heading: "Responding" }), false,
+  "a payload-free placeholder stays empty");
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"tool_name":"code_execution_tool","tool_args":{"a":1}}' }), false,
+  "a canonical tool envelope is not renderable prose");
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"tool_args":{"a":1}}' }), true,
+  "tool_args alone is content-only JSON");
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"arguments":{"a":1}}' }), true,
+  "arguments alone is content-only JSON");
+assert.equal(isRenderableAgentContent('{"note":"ordinary json"}'), true,
+  "object JSON without tool fields is still prose");
+'''
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+
+    # Meaningful post-final rows render as their own plain row, never a run
+    # disclosure or a status; the housekeeping filter is keyed by role/marker.
+    assert "_postFinalStandaloneMessages" in source
+    assert "renderPostFinalMessage(handlerArgs)" in source
+    assert "message-post-final" in source
+    assert "message-post-final" in css
+    assert "Agent process stopped." in source
+    assert '_postFinalHousekeepingKeys.has(getMessageCacheKey(message))' in source
+    assert 'if (type === "util" || type === "info") return true;' not in source
+    assert "t65" not in source
+    assert "classifier landing" not in source
+
+
+def test_content_only_agent_step_renders_its_prose():
+    messages = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    predicate = messages[
+        messages.index("function isRenderableAgentContent("):
+        messages.index("function agentRowHasPayload(")
+    ]
+    start = messages.index("export function agentStepContent(")
+    end = messages.index("export function drawMessageAgent(")
+    helper = messages[start:end].replace("export function", "function", 1)
+    script = (
+        'import assert from "node:assert/strict";\n'
+        + predicate
+        + helper
+        + """
+assert.equal(agentStepContent({ content: "unique prose marker" }), "unique prose marker");
+assert.equal(agentStepContent({ content: "   " }), undefined);
+assert.equal(agentStepContent({ content: "echo", title: "echo" }), undefined);
+assert.equal(agentStepContent({ content: "text", kvps: { thoughts: "t" } }), undefined);
+assert.equal(agentStepContent({ content: "text", reasoningText: "r" }), undefined);
+assert.equal(agentStepContent({ content: "text", kvps: { tool_name: "response" } }), undefined);
+assert.equal(agentStepContent({ content: '{"tool_name":"code_execution_tool","tool_args":{"a":1}}' }), undefined);
+assert.equal(agentStepContent({ content: '{"tool_args":{"a":1}}' }), '{"tool_args":{"a":1}}');
+assert.equal(agentStepContent({ content: '{"arguments":{"a":1}}' }), '{"arguments":{"a":1}}');
+assert.equal(agentStepContent({ content: '{"note":"ordinary json"}' }), '{"note":"ordinary json"}');
+assert.equal(agentStepContent({ content: "not closed { json" }), "not closed { json");
 """
+    )
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+    assert (
+        "content: agentStepContent({ content, kvps, reasoningText, title })"
+        in messages
+    ), "the agent step body must route through the duplicate-safe gate"
 
-    scenarios = r"""
-// --- Turn A is finished; its answer bubble lives in a completed group. ---
-const responseA = makeResponse("A", "old answer");
-const groupA = makeGroup({
-  id: "a", complete: true, responses: [responseA], steps: [makeStep(40)],
-});
-const aiA = new El("div");
-aiA.classList.add("ai-container", "has-process-group");
-aiA.appendChild(groupA);
-mountAsLast(aiA);
 
-// The next turn's answer arrives with a new id while its group has no DOM yet.
-// The classifier assigns a root response to the preceding process unit, so even a
-// new turn's answer can name the PREVIOUS (completed) group in its render info.
-drawMessageResponse({
-  id: "B", type: "response", content: "new answer",
-  kvps: { finished: true }, agentno: 0,
-  [PROCESS_GROUP_RENDER_INFO]: { id: "a", key: "process:a" },
-});
+def test_envelope_only_generation_run_is_not_substantive():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
 
-assert.equal(responseA.id, "message-A", "the previous answer kept its identity");
-assert.equal(responseA.textContent, "old answer", "the previous answer text is untouched");
-assert.equal(groupA.querySelectorAll(".process-group-response").length, 1,
-  "the completed group still holds only its own answer");
-assert.equal(createdGroups.length, 1, "the new answer gets its own group");
-// The fresh group must NOT inherit the escaped group's render identity: that
-// would duplicate `process-group-a` in the DOM and reuse its anchor key.
-assert.equal(createdGroups[0].id, "process-group-B",
-  "fresh group takes the new response id");
-assert.notEqual(createdGroups[0].id, groupA.id,
-  "fresh group id is unique against the group it escaped");
-assert.equal(createdGroups[0].dataset.renderGroupKey, undefined,
-  "fresh group does not reuse the escaped group's anchor key");
-assert.equal(createdGroups[0].hasAttribute("data-group-complete"), false,
-  "the new answer's group is not a completed one");
-const responseB = createdGroups[0].querySelector(".process-group-response");
-assert.ok(responseB, "the new answer is rendered in the new group");
-assert.equal(responseB.id, "message-B");
-assert.notEqual(responseB, responseA, "the new answer is a separate element");
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    helpers = source[
+        source.index("function isRenderableAgentContent("):
+        source.index("function isPostFinalHousekeeping(")
+    ]
+    script = (
+        'import assert from "node:assert/strict";\n'
+        + helpers
+        + """
+// A run whose only agent row is a native JSON envelope has nothing to render:
+// it must not count as substantive (the renderer then marks it empty-run and
+// never mints a phantom disclosure).
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"tool_name":"parallel_tool_calls","tool_args":{"calls":[]}}' }), false);
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"tool_name":"response","tool_args":{}}' }), false);
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"tool_args":{}}' }), true);
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"arguments":{"x":1}}' }), true);
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"tool_name":"response"}' }), true);
+assert.equal(agentRowHasPayload({ type: "agent", content: '{"plain":1}' }), true);
+assert.equal(agentRowHasPayload({ type: "agent", content: "actual prose marker" }), true);
+assert.equal(agentRowHasPayload({ type: "agent", kvps: { reasoning: "think" } }), true);
+assert.equal(agentRowHasPayload({ type: "agent", kvps: { tool_name: "code_execution_tool" } }), true);
+"""
+    )
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+    assert (
+        "if (agentRowHasPayload(message)) state.substantive = true;"
+        in source
+    ), "run substantiveness must consume the renderable predicate"
+    assert (
+        "if (state.hasAgent && !state.substantive) group.emptyRun = true;"
+        in source
+    ), "an envelope-only run must stay empty-run (no phantom disclosure)"
 
-// --- Completed group with no answer yet: the late answer still joins it. ---
-createdGroups.length = 0;
-const groupLate = makeGroup({ id: "late", complete: true, steps: [makeStep(60)] });
-const aiLate = new El("div");
-aiLate.classList.add("ai-container", "has-process-group");
-aiLate.appendChild(groupLate);
-mountAsLast(aiLate);
 
-drawMessageResponse({
-  id: "late-answer", type: "response", content: "late answer",
-  kvps: { finished: true }, agentno: 0,
-  [PROCESS_GROUP_RENDER_INFO]: { id: "late", key: "process:late" },
-});
+def test_staged_detail_mode_never_overwrites_a_racing_preference():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
 
-assert.equal(createdGroups.length, 0, "a late answer of the same turn stays in its group");
+    source = (PROJECT_ROOT / "webui" / "js" / "messages.js").read_text()
+    helper = source[
+        source.index("function stagedDetailModeRaced("):
+        source.index("function getMessageWindowAnchorCandidates(")
+    ]
+    script = (
+        'import assert from "node:assert/strict";\n'
+        + helper
+        + """
+// Normal rebuild: same mode -> no second detail apply, manual expansion kept.
+assert.equal(stagedDetailModeRaced("collapsed", "collapsed"), false);
+assert.equal(stagedDetailModeRaced("expanded", "expanded"), false);
+// A preference click raced the staged render -> re-apply before the swap.
+assert.equal(stagedDetailModeRaced("expanded", "collapsed"), true);
+assert.equal(stagedDetailModeRaced("collapsed", "expanded"), true);
+assert.equal(stagedDetailModeRaced(undefined, "collapsed"), true);
+
+// Consumer-level commit: the live dataset ends at the preference store's value,
+// never the clone's stale snapshot.
+let liveDataset = "collapsed";
+let stagedDataset = "collapsed";
+const storeMode = "expanded";
+const raced = stagedDetailModeRaced(storeMode, stagedDataset);
+if (raced) stagedDataset = storeMode; // applyCurrentDetailMode(staging)
+// stagedWindowState no longer carries detailMode; only the authoritative value
+// is written after the swap.
+if (raced) liveDataset = storeMode;
+assert.equal(liveDataset, "expanded", "live detail mode follows the store");
+assert.equal(stagedDataset, "expanded", "staged nodes were re-applied");
+"""
+    )
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)
+
+    assert (
+        "detailMode: stagingHistory.dataset.detailMode" not in source
+    ), "the clone snapshot must not overwrite the live detail mode"
+    assert "stagedDetailModeRaced(" in source
+    assert "preferencesStore.applyCurrentDetailMode(stagingHistory)" in source
+    assert "history.dataset.detailMode = liveDetailMode" in source
+    race = source[
+        source.index("const stagedDetailRaced"):
+        source.index("const stagedChildren = Array.from")
+    ]
+    assert "generation !== _messageRenderGeneration" in race
+    assert "_messageWindowIntentEpoch" in race
+
+
+def test_content_only_json_renders_while_native_envelopes_stay_hidden():
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required")
+    source = (PROJECT_ROOT / "webui/js/messages.js").read_text()
+    helpers = source[
+        source.index("function isRenderableAgentContent("):
+        source.index("\nfunction collectTurnInfos(")
+    ]
+    script = r'''
+import assert from "node:assert/strict";
+''' + helpers + r'''
+const envelope = '{"tool_name":"code_execution_tool","tool_args":{"code":"echo hi"}}';
+const parallel = '{"tool_name":"parallel_tool_calls","tool_args":{"calls":[]}}';
+const response = '{"tool_name":"response","tool_args":{"text":"done"}}';
+assert.equal(isRenderableAgentContent(envelope), false);
+assert.equal(isRenderableAgentContent(parallel), false);
+assert.equal(isRenderableAgentContent(response), false);
+for (const content of [
+  '{"arguments":"value"}',
+  '{"args":[1]}',
+  '{"tool_name":"field"}',
+  '{"tool_args":{"code":"echo hi"}}',
+  '{"arguments":"value","other":1}',
+  '{"tool_name":"field","tool_args":[1]}',
+]) {
+  assert.equal(isRenderableAgentContent(content), true, content);
+}
+assert.equal(agentRowHasPayload({content: envelope}), false);
+assert.equal(agentRowHasPayload({content: '{"arguments":"value"}'}), true);
+assert.equal(agentRowHasPayload({content: "", kvps: {reasoning: "hidden"}}), true);
+assert.equal(agentRowHasPayload({content: "", kvps: {thoughts: "hidden"}}), true);
+assert.equal(isPostFinalHousekeeping({type: "agent", content: envelope}), true);
 assert.equal(
-  groupLate.querySelector(".process-group-response")?.id,
-  "message-late-answer",
+  isPostFinalHousekeeping({type: "agent", content: '{"arguments":"value"}'}),
+  false,
+  "content-only JSON must stay visible as a standalone row",
 );
-
-// --- A live turn's open group already holds a different answer item. ---
-createdGroups.length = 0;
-appended.length = 0;
-history.dataset.turnActive = "1";
-const responseOld = makeResponse("old", "open answer");
-const groupOpen = makeGroup({ id: "open", complete: false, responses: [responseOld] });
-const aiOpen = new El("div");
-aiOpen.classList.add("ai-container", "has-process-group");
-aiOpen.appendChild(groupOpen);
-mountAsLast(aiOpen);
-
-const appendedBeforeNext = appended.length;
-drawMessageResponse({
-  id: "next", type: "response", content: "next answer",
-  kvps: { finished: true }, agentno: 0,
-});
-
-assert.equal(responseOld.id, "message-old", "the open answer must not be renamed");
-assert.equal(responseOld.textContent, "open answer", "the old answer text is unchanged");
-assert.equal(groupOpen.querySelectorAll(".process-group-response").length, 1,
-  "the prior active group keeps exactly its original response");
-assert.equal(createdGroups.length, 1, "a different response id forces a fresh process group");
-const groupNext = createdGroups[0];
-assert.notEqual(groupNext, groupOpen);
-assert.equal(groupNext.id, "process-group-next");
-const responseNext = groupNext.querySelector(".process-group-response");
-assert.ok(responseNext, "the new answer is inside its own group");
-assert.equal(responseNext.id, "message-next");
-assert.equal(responseNext.textContent, "");
-assert.equal(appended.length - appendedBeforeNext, 1,
-  "the fresh group is appended as a new left message-group");
-const oldLeftGroup = aiOpen.parentNode;
-const newLeftGroup = appended.at(-1).parentNode;
-assert.notEqual(newLeftGroup, oldLeftGroup, "new answer has a separate left message-group");
-assert.equal(newLeftGroup.getAttribute("data-group-type"), "left");
-assert.equal(responseNext.parentNode, groupNext, "new answer is contained by its own process group");
-assert.notEqual(responseNext.parentNode, groupOpen, "new answer is outside the old process group");
-
-// --- Group reuse: a trailing step stays; a rendered user row is the divider. ---
-history.dataset.turnActive = "";
-createdGroups.length = 0;
-appended.length = 0;
-const responseA2 = makeResponse("A2", "old answer 2");
-const groupA2 = makeGroup({
-  id: "a2", complete: true, responses: [responseA2], steps: [makeStep(40)],
-});
-groupA2.__order = 0;
-const aiA2 = new El("div");
-aiA2.classList.add("ai-container", "has-process-group");
-aiA2.appendChild(groupA2);
-mountAsLast(aiA2);
-
-// Same turn, no user row since: a trailing status step still joins its group.
-const reused = getOrCreateProcessGroup("step-41", false, null, 41);
-assert.equal(reused, groupA2, "a trailing status step still joins its own group");
-assert.equal(createdGroups.length, 0, "no new group for a trailing status step");
-
-// Classified steps after an answer must use their own contiguous unit, even
-// while the whole turn is live and the preceding group has not reached END.
-history.dataset.turnActive = "1";
-const separated = getOrCreateProcessGroup("step-42", false,
-  { id: "step-42", key: "process:step-42" }, 42);
-assert.notEqual(separated, groupA2, "a response delimits the next process group");
-assert.equal(separated.id, "process-group-step-42");
-assert.equal(separated.dataset.renderGroupKey, "process:step-42");
-history.dataset.turnActive = "";
-
-// A rendered user message forces its own message-group, so the last process
-// group is no longer visible and the next turn's first step starts a new one.
-createdGroups.length = 0;
-const userContainer = new El("div");
-userContainer.classList.add("message-container", "user-container");
-userContainer.id = "message-user-2";
-const userMessageGroup = new El("div");
-userMessageGroup.classList.add("message-group", "message-group-right");
-userMessageGroup.appendChild(userContainer);
-lastMessageGroup = userMessageGroup;
-const nextTurnGroup = getOrCreateProcessGroup("step-43", false, null, 43);
-assert.equal(createdGroups.length, 1, "a new turn's first step starts a new group");
-assert.equal(nextTurnGroup.id, "process-group-step-43");
-assert.notEqual(nextTurnGroup, groupA2);
-assert.equal(responseA2.id, "message-A2", "the finished answer is untouched");
-"""
-
-    script = harness + draw_response + "\n" + group_resolver + "\n" + group_factory + "\n" + scenarios
+'''
     subprocess.run(["node", "--input-type=module", "-e", script], check=True, text=True)

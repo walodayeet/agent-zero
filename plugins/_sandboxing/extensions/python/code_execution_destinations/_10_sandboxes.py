@@ -19,18 +19,16 @@ class IncludeSandboxDestinations(Extension):
         # `_sandboxing` is `always_enabled: true`, so this cannot be solved by a
         # plugin toggle; degrade at the hook that offers the destinations.
         try:
-            from plugins._sandboxing.helpers import bootstrap
+            from plugins._sandboxing.helpers import runtime as sandbox_runtime
 
             # Use the module-level `get_manager` so callers can substitute it
             # (tests, alternate backends); a function-local import bypasses the
             # patch and silently uses the real manager.
             manager = get_manager(agent=self.agent)
-            # Only skip when we can positively prove the PRoot runtime is missing.
-            # A manager that does not model `config.proot` (test doubles, alternate
-            # backends) must not disable the feature.
-            config = getattr(manager, "config", None)
-            proot = getattr(config, "proot", None) if config is not None else None
-            if proot is not None and not bootstrap.ready(proot):
+            # Check the runtime capability itself, not this list: a supported host
+            # with no sandbox yet must still advertise the default so a named
+            # sandbox can be created lazily on first use.
+            if sandbox_runtime.unavailable_reason(agent=self.agent, manager=manager) is not None:
                 return
         except ImportError:
             return

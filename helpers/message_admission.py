@@ -5,6 +5,7 @@ import hmac
 from collections.abc import AsyncIterator, Callable, Iterable
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from hashlib import blake2b, sha256
 from os import urandom
 from threading import Lock
@@ -23,6 +24,18 @@ _fingerprint_key = urandom(32)
 
 class AttachmentConflict(Exception):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicateMessage:
+    """A committed duplicate whose attachment bytes could not be verified.
+
+    Emitted by reserve_message only in that case (always with the flag true), so
+    callers can keep the existing 200 duplicate response and add an explicit
+    unavailability marker without changing stored state or re-uploading bytes.
+    """
+
+    attachment_verification_unavailable: bool = False
 
 
 def attachment_identity(streams):
@@ -204,8 +217,14 @@ async def reserve_message(
     context: "AgentContext", message_id: str | None, text: str,
     attachment_names: Iterable[str] = (), *, attachment_refs: Iterable[str] | None = None,
     content_digest: bytes | None = None, stable_digest: bytes | None = None,
-) -> AsyncIterator[MessageAdmission | None]:
-    """Yield an admission or None for a matching in-flight/accepted request."""
+) -> AsyncIterator[MessageAdmission | DuplicateMessage | None]:
+    """Yield an admission, a duplicate marker, or None.
+
+    None is a plain duplicate of a comparable message. DuplicateMessage is a
+    duplicate of a committed legacy/malformed row matched by a byte-carrying
+    retry whose attachment bytes cannot be compared; callers keep the existing
+    200 duplicate response and expose attachment_verification_unavailable.
+    """
     log = context.log
     guid = log.guid
     if not message_id:
@@ -243,6 +262,7 @@ async def reserve_message(
             return
 
     duplicate = False
+    unverifiable = False
     try:
         with log._lock:
             for row in reversed(log.logs):
@@ -270,9 +290,18 @@ async def reserve_message(
                     if persisted_match is False:
                         duplicate = False
                         raise AttachmentConflict()
+                    unverifiable = (
+                        content_digest is not None
+                        and stable_digest is not None
+                        and previous_content is None
+                        and persisted_match is None
+                    )
                     break
         if duplicate:
-            yield None
+            if unverifiable:
+                yield DuplicateMessage(attachment_verification_unavailable=True)
+            else:
+                yield None
         else:
             admission.check_current()
             yield admission

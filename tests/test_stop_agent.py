@@ -62,7 +62,7 @@ async def test_stop_endpoint_cancels_without_replacing_the_run(monkeypatch) -> N
             "content": "Agent process stopped.",
             "finished": True,
         }
-    ]
+    ], "a log double without a user row keeps the legacy visible marker"
     assert result == {
         "message": "Agent process stopped.",
         "context": context.id,
@@ -102,8 +102,94 @@ def test_composer_stop_button_preserves_queue_keyboard_behavior() -> None:
     assert 'return "Press Enter to send queued messages";' in input_store
 
 
-def test_terminal_stop_info_closes_the_active_process_group() -> None:
-    messages_js = (PROJECT_ROOT / "webui/js/messages.js").read_text(encoding="utf-8")
+def _stop_harness(monkeypatch, *, running=True, turn_state="active", on_kill=None):
+    from helpers.log import Log
+    from helpers import persist_chat, task_runtime
 
-    assert "delete displayKvps.finished;" in messages_js
-    assert "if (kvps?.finished) completeLastProcessGroup();" in messages_js
+    log = Log()
+    log.log(type="user", content="hello", id="user-1")
+    log.log(type="agent", content="working", id="step-1")
+    saves = []
+
+    monkeypatch.setattr(task_runtime, "clear_pending_wakes", lambda context: None)
+    monkeypatch.setattr(task_runtime, "suppress_wakes", lambda context: None)
+    monkeypatch.setattr(task_runtime, "cancel_context_tasks_sync", lambda *args, **kwargs: None)
+    monkeypatch.setattr(persist_chat, "save_tmp_chat", lambda context: saves.append(context))
+
+    class Context:
+        id = "stop-harness"
+
+        def __init__(self) -> None:
+            self.paused = True
+            self.log = log
+            self._turn_state = turn_state
+
+        def is_running(self) -> bool:
+            return running
+
+        def kill_process(self) -> None:
+            if on_kill is not None:
+                on_kill(log)
+
+    return Context(), log, saves
+
+
+def test_stop_marks_the_owning_user_row_and_persists_once(monkeypatch) -> None:
+    from api.stop import stop_context
+    from helpers import state_snapshot
+
+    context, log, saves = _stop_harness(monkeypatch)
+    result = stop_context(context)
+
+    assert result["stopped"] is True
+    marker = log.logs[0].kvps["turn_stopped_at"]
+    assert isinstance(marker, float) and marker > 0
+    assert len(log.logs) == 2, "no legacy terminal row is appended"
+    assert not any(
+        item.type == "info" and item.content == "Agent process stopped."
+        for item in log.logs
+    )
+    assert len(saves) == 1, "the durable marker is persisted exactly once"
+    summary = state_snapshot._summarize_turn(
+        list(log.logs), 0, turn_active=False, is_last_turn=True, version=1
+    )
+    assert summary["state"] == "stopped"
+    assert marker <= summary["end"] < marker + 1, "terminal end is the stop instant"
+
+
+def test_idle_stop_does_not_fabricate_a_turn_or_write(monkeypatch) -> None:
+    from api.stop import stop_context
+
+    context, log, saves = _stop_harness(monkeypatch, running=False, turn_state="ended")
+    before = len(log.logs)
+    result = stop_context(context)
+
+    assert result["stopped"] is False
+    assert len(log.logs) == before, "an idle Stop appends no terminal row"
+    assert "turn_stopped_at" not in (log.logs[0].kvps or {})
+    assert saves == []
+
+
+def test_stop_raced_new_user_marks_the_old_turn_without_appending_after_it(monkeypatch) -> None:
+    from api.stop import stop_context
+    from helpers import state_snapshot
+
+    def accept_new_user(log):
+        log.log(type="user", content="next turn", id="user-2")
+
+    context, log, saves = _stop_harness(monkeypatch, on_kill=accept_new_user)
+    result = stop_context(context)
+
+    assert result["stopped"] is True
+    assert log.logs[0].kvps["turn_stopped_at"] > 0
+    assert len(log.logs) == 3, "no stop row is appended into the new user's turn"
+    assert log.logs[-1].type == "user" and log.logs[-1].id == "user-2"
+    assert not any(
+        item.type == "info" and item.content == "Agent process stopped."
+        for item in log.logs
+    )
+    assert len(saves) == 1
+    summary = state_snapshot._summarize_turn(
+        list(log.logs), 0, turn_active=False, is_last_turn=False, version=1
+    )
+    assert summary["state"] == "stopped"

@@ -2,7 +2,7 @@
 send keyboard input to an interactive terminal program
 use keyboard arg for terminal program input
 use session arg for terminal session number
-use the same destination as the terminal session; default is `default`
+use the same destination as the terminal session; omitting it can fail when no default sandbox exists
 answer dialogues enter passwords etc
 not for browser
 usage:
@@ -16,7 +16,7 @@ usage:
     "tool_args": {
         "keyboard": "Y",
         "session": 0,
-        "destination": "default"
+        "destination": "local"
     }
 }
 ~~~

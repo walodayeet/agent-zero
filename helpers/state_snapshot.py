@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import types
+import weakref
 from datetime import datetime
 from typing import Any, Mapping, TypedDict, Union, get_args, get_origin, get_type_hints
 
@@ -38,6 +40,10 @@ class SnapshotV1(TypedDict):
     # (`log.py:354-359`), including the informational steps plugins emit from
     # their own `monologue_end` hook, so it stays True after a turn has ended.
     turn_active: bool
+    # Bounded authoritative summary of the newest turn, delivered even when a
+    # liveness-only push carries no log rows (same log_version). None when the
+    # selected context has no user turn yet.
+    log_turn_summary: dict[str, Any] | None
     paused: bool
     notifications: list[dict[str, Any]]
     notifications_guid: str
@@ -296,6 +302,264 @@ def _instant_key(value: Any) -> float:
         return datetime.fromisoformat(str(value)).timestamp()
     except (TypeError, ValueError):
         return 0.0
+
+
+# Types that are never counted as semantic tool steps by the WebUI classifier:
+# agent rows have their own count, and utility/status/answer rows are hidden.
+_TURN_NON_STEP_TYPES = frozenset(
+    {
+        "user",
+        "agent",
+        "info",
+        "util",
+        "warning",
+        "rate_limit",
+        "response",
+        "error",
+        "hint",
+        "model_setup_gate",
+    }
+)
+_TURN_STOP_PATTERN = re.compile(r"Agent process stopped")
+# One small summary per log/update version. Keyed weakly so chat removal drops it.
+_TURN_SUMMARY_CACHE: "weakref.WeakKeyDictionary[object, dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _row_cache_key(row: Any) -> str | None:
+    """Mirror the WebUI's getMessageCacheKey for a user row."""
+    row_id = getattr(row, "id", None)
+    if row_id is not None and str(row_id) != "":
+        return f"id:{row_id}:type:{getattr(row, 'type', '')}"
+    no = getattr(row, "no", None)
+    if no is not None and str(no) != "":
+        return f"no:{no}"
+    return None
+
+
+def _timestamp_value(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+    return number if number > 0 else None
+
+
+def _is_user_row(item: Any) -> bool:
+    return str(getattr(item, "type", "")) == "user"
+
+
+def _summarize_turn(
+    items: list[Any],
+    user_index: int,
+    *,
+    turn_active: bool,
+    is_last_turn: bool,
+    version: int,
+) -> dict[str, Any] | None:
+    """Authoritative whole-turn summary, scanning only that turn's rows.
+
+    ``state`` order is stopped > running while the turn is still active (late
+    cleanup may still run even after the final response) > completed when a root
+    response carries ``response_completed_at`` > ended. A mid-commentary
+    ``kvps.finished`` is never treated as completion.
+    """
+    if user_index < 0 or user_index >= len(items) or not _is_user_row(items[user_index]):
+        return None
+    user = items[user_index]
+    end_index = len(items)
+    for index in range(user_index + 1, len(items)):
+        if _is_user_row(items[index]):
+            end_index = index
+            break
+
+    agent_count = 0
+    tool_count = 0
+    warning_count = 0
+    info_count = 0
+    first_ts: float | None = None
+    last_ts: float | None = None
+    completed_at: float | None = None
+    stopped_at: float | None = None
+    terminal_index: int | None = None
+    for index in range(user_index, end_index):
+        item = items[index]
+        item_type = str(getattr(item, "type", ""))
+        kvps = getattr(item, "kvps", None) or {}
+        timestamp = _timestamp_value(getattr(item, "timestamp", None))
+        is_final_row = (
+            item_type == "response"
+            and int(getattr(item, "agentno", 0) or 0) == 0
+            and _timestamp_value(kvps.get("response_completed_at")) is not None
+        )
+        is_stop_row = (
+            item_type == "info"
+            and kvps.get("finished")
+            and bool(_TURN_STOP_PATTERN.search(str(getattr(item, "content", "") or "")))
+        )
+        if terminal_index is None and (is_final_row or is_stop_row):
+            terminal_index = index
+        if timestamp is not None:
+            if first_ts is None or timestamp < first_ts:
+                first_ts = timestamp
+            if last_ts is None or timestamp > last_ts:
+                last_ts = timestamp
+        # Counts stop at the first positional terminal row: bookkeeping logged
+        # after a true final answer must not inflate the whole-turn numbers.
+        if terminal_index is None or index < terminal_index:
+            if item_type == "agent":
+                agent_count += 1
+            elif item_type == "warning":
+                warning_count += 1
+            elif item_type == "info":
+                info_count += 1
+            elif item_type not in _TURN_NON_STEP_TYPES:
+                tool_count += 1
+        if item_type == "response" and int(getattr(item, "agentno", 0) or 0) == 0:
+            completed = _timestamp_value(kvps.get("response_completed_at"))
+            if completed is not None:
+                completed_at = completed if completed_at is None else max(completed_at, completed)
+        stopped_meta = _timestamp_value(kvps.get("turn_stopped_at"))
+        if stopped_meta is not None:
+            stopped_at = stopped_meta if stopped_at is None else max(stopped_at, stopped_meta)
+        if is_stop_row and timestamp is not None:
+            stopped_at = timestamp if stopped_at is None else max(stopped_at, timestamp)
+
+    if stopped_at is not None:
+        state = "stopped"
+        end = stopped_at
+    elif is_last_turn and turn_active:
+        state = "running"
+        end = None
+    elif completed_at is not None:
+        state = "completed"
+        end = completed_at
+    else:
+        state = "ended"
+        end = last_ts
+
+    return {
+        "key": _row_cache_key(user),
+        "user_no": getattr(user, "no", None),
+        "start": _timestamp_value(getattr(user, "timestamp", None)) or first_ts,
+        "end": end,
+        "steps": max(tool_count, agent_count - 1, 0),
+        "warning_steps": warning_count,
+        "info_steps": info_count,
+        "last": last_ts,
+        "state": state,
+        "version": int(version),
+    }
+
+
+def _find_last_user_index(items: list[Any]) -> int:
+    for index in range(len(items) - 1, -1, -1):
+        if _is_user_row(items[index]):
+            return index
+    return -1
+
+
+def _last_turn_summary(
+    log: Any,
+    items: list[Any],
+    guid: str,
+    version: int,
+    turn_active: bool,
+    user_index: int,
+) -> dict[str, Any] | None:
+    """Cached last-turn summary. Identity is the captured (guid, version) pair,
+    never the live ``log.guid``: a reset between capture and serialization must
+    not cache a summary for a different log identity."""
+    cached = _TURN_SUMMARY_CACHE.get(log)
+    if (
+        cached
+        and cached.get("guid") == guid
+        and cached.get("version") == version
+        and cached.get("turn_active") == turn_active
+        and cached.get("user_index") == user_index
+    ):
+        return cached.get("summary")
+    summary = None
+    if user_index >= 0:
+        summary = _summarize_turn(
+            items,
+            user_index,
+            turn_active=turn_active,
+            is_last_turn=True,
+            version=version,
+        )
+    _TURN_SUMMARY_CACHE[log] = {
+        "guid": guid,
+        "version": version,
+        "turn_active": turn_active,
+        "user_index": user_index,
+        "summary": summary,
+    }
+    return summary
+
+
+def _attach_turn_summaries(
+    log: Any,
+    items: list[Any],
+    serialized: list[dict[str, Any]],
+    guid: str,
+    version: int,
+    turn_active: bool,
+    last_user_index: int,
+    last_summary: dict[str, Any] | None,
+) -> None:
+    """Attach bounded per-user turn summaries to an already-serialized window.
+
+    Every emitted user row carries its own turn summary (including historical
+    rows in explicit older pages), so a paged-in user shows the exact whole-turn
+    count/start/end even when the rest of that turn is not in the client cache.
+    When no last-turn user row is emitted, one emitted last-turn row carries the
+    active summary top-level; the client keeps it pending until the real user row
+    arrives and never mounts a synthetic user.
+    """
+    if not items or not serialized:
+        return
+    if last_user_index < 0:
+        return
+
+    last_user_emitted = False
+    last_turn_row: dict[str, Any] | None = None
+    for row in serialized:
+        if not isinstance(row, dict):
+            continue
+        no = row.get("no")
+        if row.get("type") == "user":
+            if not isinstance(no, int) or not (0 <= no < len(items)) or not _is_user_row(items[no]):
+                continue
+            is_last = no == last_user_index
+            if is_last:
+                last_user_emitted = True
+                summary = last_summary
+            else:
+                summary = _summarize_turn(
+                    items,
+                    no,
+                    turn_active=False,
+                    is_last_turn=False,
+                    version=version,
+                )
+            if summary:
+                kvps = row.get("kvps")
+                kvps = dict(kvps) if isinstance(kvps, dict) else {}
+                kvps["turn_summary"] = summary
+                row["kvps"] = kvps
+            continue
+        if isinstance(no, int) and last_user_index <= no < len(items):
+            last_turn_row = row
+
+    if not last_user_emitted and last_turn_row is not None and last_summary:
+        last_turn_row["turn_summary"] = last_summary
 
 
 def _log_window_size() -> int:
@@ -558,9 +822,21 @@ async def build_snapshot_from_request(
         active_context = await asyncio.to_thread(persist_chat.load_chat, ctxid)
 
     log_guid = ""
+    turn_active = _context_turn_active(active_context)
+    log_turn_summary: dict[str, Any] | None = None
     if active_context:
         captured = _capture_log_window(active_context.log)
         log_guid = captured[2]
+        last_user_index = _find_last_user_index(captured[0])
+        if last_user_index >= 0:
+            log_turn_summary = _last_turn_summary(
+                active_context.log,
+                captured[0],
+                log_guid,
+                len(captured[1]),
+                turn_active,
+                last_user_index,
+            )
         log_output = _windowed_log_output(
             active_context.log,
             from_no,
@@ -571,6 +847,17 @@ async def build_snapshot_from_request(
         logs = log_output.items
         log_end = log_output.end
         log_start = log_output.start
+        if logs:
+            _attach_turn_summaries(
+                active_context.log,
+                captured[0],
+                logs,
+                log_guid,
+                len(captured[1]),
+                turn_active,
+                last_user_index,
+                log_turn_summary,
+            )
     else:
         logs = []
         log_end = 0
@@ -659,7 +946,8 @@ async def build_snapshot_from_request(
         "log_start": log_start,
         "log_progress": active_context.log.progress if active_context else 0,
         "log_progress_active": bool(active_context.log.progress_active) if active_context else False,
-        "turn_active": _context_turn_active(active_context),
+        "turn_active": turn_active,
+        "log_turn_summary": log_turn_summary,
         "paused": active_context.paused if active_context else False,
         "notifications": notifications,
         "notifications_guid": notifications_guid,

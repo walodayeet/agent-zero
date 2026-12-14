@@ -177,10 +177,17 @@ if [ -z "${SEARXNG_URL:-}" ]; then
   fi
 fi
 
-# Preload litellm synchronously before the server binds its port. run_ui.py:88-96
-# documents that threaded preload is unsafe (litellm's logging filter re-enters
-# its module lock); without this the import happens lazily and can race the first
-# log record.
+# Preload litellm synchronously before the server binds its port, so the first
+# turn never pays the ~6-9 s import.
+#
+# Do NOT thread it. This comment used to blame "litellm's logging filter re-enters
+# its module lock"; that was measured and is NOT reproducible (307 PrintStyle +
+# logging records emitted from the main thread during a concurrent import: no hang,
+# no exception). The real reason is the GIL: `import litellm` holds it, so a
+# daemon-thread preload starves everything else. Measured 2026-12-08: threading it
+# took the port bind from 6.1 s to 2.4 s in a standalone probe, but on the real boot
+# `init_a0 -> bind` stayed 9.48 s AND post-bind health went from +1.4 s to +6.9 s.
+# Reverted; see CONTEXT.md, "Architecture invariants worth not relearning".
 export A0_PRELOAD_LLM_SYNC="${A0_PRELOAD_LLM_SYNC:-1}"
 
 exec .venv/bin/python run_ui.py --host="$A0_HOST" --port="$A0_PORT" "$@"

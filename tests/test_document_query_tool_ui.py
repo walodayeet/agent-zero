@@ -57,6 +57,7 @@ def test_empty_queries_read_documents():
 def test_prepared_worker_stops_when_no_parse_runs(monkeypatch, fail):
     from plugins._document_query.helpers.sandbox import worker
     from plugins._document_query.helpers import query_handler
+    from plugins._document_query.helpers.document_query import DocumentQueryStore
 
     events = []
 
@@ -69,10 +70,18 @@ def test_prepared_worker_stops_when_no_parse_runs(monkeypatch, fail):
             raise ValueError('fetch failed')
         return 'cached document'
 
+    class GuestStore:
+        native_index = None
+        prepare = DocumentQueryStore.prepare
+
+        def settings(self):
+            return {}, []
+
     monkeypatch.setattr(worker, 'aprepare', prepare)
     monkeypatch.setattr(worker, 'stop', lambda: events.append('stop'))
+    monkeypatch.setattr(query_handler, 'use_native_document_worker', lambda: False)
     monkeypatch.setattr(query_handler, 'DocumentQueryHelper', lambda *a, **kw: SimpleNamespace(
-        config={}, document_get_content=content, store=SimpleNamespace(settings=lambda: ({}, []))))
+        config={}, document_get_content=content, store=GuestStore()))
     tool = _make_tool({'document': 'example.txt'})
     tool.log = SimpleNamespace(update=lambda **kw: None)
     response = asyncio.run(tool.execute(document='example.txt'))

@@ -1,4 +1,5 @@
 import json
+import time
 
 from helpers.errors import RepairableException
 from helpers.tool import Tool, Response
@@ -156,10 +157,12 @@ class ResponseTool(Tool):
         # commentary, and no live-response extension can supply the answer. The
         # heading changes from "Working…" to "Responding" so the bubble reads as
         # the final answer rather than in-progress narration.
+        completed_at = time.time()
         log.update(
             heading=f"icon://chat {self.agent.agent_name}: Responding",
             content=response.message,
             finished=True,
+            kvps={**(getattr(log, "kvps", None) or {}), "response_completed_at": completed_at},
         )
 
         # Belt and braces: if the write still did not land (guid changed between
@@ -172,7 +175,7 @@ class ResponseTool(Tool):
                 type="response",
                 heading=f"icon://chat {self.agent.agent_name}: Responding",
                 content=response.message,
-                kvps={"finished": True},
+                kvps={"finished": True, "response_completed_at": completed_at},
             )
             set_response_item(self.loop_data, fresh)
 
