@@ -578,7 +578,9 @@ def clone_repo(url: str, dest: str, token: str | None = None):
     env = os.environ.copy()
     env['GIT_TERMINAL_PROMPT'] = '0'
     
-    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env
+    )
     
     if result.returncode != 0:
         error_msg = result.stderr.strip() or result.stdout.strip() or 'Unknown error'

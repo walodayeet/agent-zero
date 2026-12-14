@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import errno
 import os
 from dataclasses import dataclass
@@ -45,6 +46,51 @@ def _group_multiline_command(command: str, powershell: bool = False) -> str:
         return body
     opener = ". {" if powershell else "{"
     return f"{opener}\n{body}\n}}"
+
+
+def _b64_payload(code: str) -> str:
+    return base64.b64encode(code.encode("utf-8")).decode("ascii")
+
+
+def _powershell_quote(executable: str) -> str:
+    """Quote an executable path for PowerShell.
+
+    A leading quoted token is a string literal there, so the call operator is
+    required whenever the path needs quotes.
+    """
+    if any(ch in executable for ch in " \\(") or not executable:
+        return f'& "{executable.replace(chr(34), chr(34) * 2)}"'
+    return executable
+
+
+def _windows_code_command(executable: str, code: str) -> str:
+    """Run Python source through PowerShell without any shell quoting.
+
+    The payload is alphanumeric base64, so PowerShell interpolation, PSReadLine
+    continuation prompts, and multi-line quotes cannot corrupt it.
+    """
+    inner = f"import base64;exec(base64.b64decode('{_b64_payload(code)}').decode('utf-8'))"
+    return f'{_powershell_quote(executable)} -c "{inner}"'
+
+
+def _node_executable() -> str:
+    """Node entry point for the Windows command line, preferring an absolute path."""
+    import shutil
+
+    return shutil.which("node") or "node"
+
+
+def _windows_node_command(executable: str, node_eval: str, code: str) -> str:
+    """Run Node source through the shared node_eval.js harness on Windows.
+
+    The payload is base64 behind a ``b64:`` prefix, so it stays one argv token
+    with no shell quoting, while vm/require/``Out[1]`` semantics stay identical
+    to the POSIX command that passes the raw source.
+    """
+    return (
+        f'{_powershell_quote(executable)} "{node_eval}" '
+        f'"b64:{_b64_payload(code)}"'
+    )
 
 
 @dataclass
@@ -376,25 +422,37 @@ class CodeExecution(Tool):
 
     def _command_parts(self, runtime_arg: str, code: str) -> tuple[str, str]:
         """Command line and display prefix for one runtime; shared by sync and background runs."""
+        destination = self._destination()
+        local_windows = destination.kind == "local" and runtime.is_windows()
         if runtime_arg == "python":
-            escaped_code = shlex.quote(code)
-            runner = (
-                f"{shlex.quote(sys.executable)} -m IPython"
-                if self._destination().kind == "local" and not runtime.is_windows()
-                else "ipython"
-            )
-            return f"{runner} -c {escaped_code}", "python> " + self.format_command_for_output(code) + "\n\n"
+            if local_windows:
+                # PowerShell has no POSIX quote escaping and PSReadLine does not
+                # accept multi-line quoted arguments, so ship an alphanumeric
+                # base64 payload instead of shell-quoting the source.
+                command = _windows_code_command(sys.executable, code)
+            else:
+                escaped_code = shlex.quote(code)
+                runner = (
+                    f"{shlex.quote(sys.executable)} -m IPython"
+                    if destination.kind == "local"
+                    else "ipython"
+                )
+                command = f"{runner} -c {escaped_code}"
+            return command, "python> " + self.format_command_for_output(code) + "\n\n"
         if runtime_arg == "nodejs":
-            escaped_code = shlex.quote(code)
-            command = (
-                f"node -e {escaped_code}"
-                if self._destination().kind == "sandbox"
-                else f"node /exe/node_eval.js {escaped_code}"
-            )
+            if local_windows:
+                node_eval = files.get_abs_path("docker/run/fs/exe/node_eval.js")
+                command = _windows_node_command(_node_executable(), node_eval, code)
+            else:
+                escaped_code = shlex.quote(code)
+                command = (
+                    f"node -e {escaped_code}"
+                    if destination.kind == "sandbox"
+                    else f"node /exe/node_eval.js {escaped_code}"
+                )
             return command, "node> " + self.format_command_for_output(code) + "\n\n"
-        powershell = self._destination().kind == "local" and runtime.is_windows()
-        prefix = ("PS>" if powershell else "bash>") + self.format_command_for_output(code) + "\n\n"
-        command = _group_multiline_command(code, powershell=powershell)
+        prefix = ("PS>" if local_windows else "bash>") + self.format_command_for_output(code) + "\n\n"
+        command = _group_multiline_command(code, powershell=local_windows)
         return command, prefix
 
     async def execute_python_code(self, cfg: dict, session: int, code: str, reset: bool = False):

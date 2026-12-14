@@ -37,9 +37,8 @@ class DocumentQueryTool(Tool):
             if ("query" in kwargs and kwargs["query"])
             else []
         )
-        from plugins._document_query.helpers.sandbox import worker
-
         native = use_native_document_worker()
+        sandbox_started = False
         try:
             if native and len(document_uris) > MAX_NATIVE_DOCUMENTS:
                 raise ValueError(f"Native Document Query accepts up to {MAX_NATIVE_DOCUMENTS} documents per call")
@@ -54,6 +53,7 @@ class DocumentQueryTool(Tool):
             )
             helper.destination = str(kwargs.get("destination") or "local")
             progress_callback("Preparing document parser")
+            sandbox_started = not native
             await helper.store.prepare()
             if not queries:
                 gather_timeout = helper.config.get("gather_timeout", 120)
@@ -91,8 +91,17 @@ class DocumentQueryTool(Tool):
                 break_loop=False,
             )
         finally:
-            if not native:
-                await asyncio.to_thread(worker.stop)
+            if sandbox_started:
+                await self._stop_sandbox_worker()
+
+    async def _stop_sandbox_worker(self) -> None:
+        """Best-effort guest cleanup; never mask the caller's original error."""
+        try:
+            from plugins._document_query.helpers.sandbox import worker
+
+            await asyncio.shield(asyncio.to_thread(worker.stop))
+        except BaseException:  # noqa: BLE001 - cleanup is best effort
+            pass
 
     def _stream_answer(self, text: str):
         self.log.update(content=text)

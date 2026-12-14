@@ -20,16 +20,20 @@ KALI_SOURCE_FILES = (
 _apt_lock = threading.RLock()
 
 
+def _os_release_id() -> str:
+    """Distribution ID, or "" where os-release does not exist (e.g. Windows)."""
+    if os.name == "nt":
+        return ""
+    try:
+        return str(platform.freedesktop_os_release().get("ID", ""))
+    except (OSError, AttributeError):
+        return ""
+
+
 def run_runtime_apt(command: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
     """Run runtime repairs with the Docker build's Kali package sources."""
     with _apt_lock:
-        is_kali = False
-        try:
-            is_kali = platform.freedesktop_os_release().get("ID") == "kali"
-        except (OSError, AttributeError):
-            pass
-
-        if is_kali:
+        if _os_release_id() == "kali":
             for source in KALI_SOURCE_FILES:
                 if source.is_file():
                     original = source.read_text(encoding="utf-8")
@@ -42,6 +46,8 @@ def run_runtime_apt(command: list[str], *, timeout: int) -> subprocess.Completed
                 command,
                 check=False,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 timeout=timeout,
                 env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},

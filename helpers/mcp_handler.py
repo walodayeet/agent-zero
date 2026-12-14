@@ -24,6 +24,7 @@ from contextlib import AsyncExitStack
 from shutil import which
 from datetime import timedelta
 import json
+import os
 import shlex
 import uuid
 import itertools
@@ -237,12 +238,63 @@ def _normalize_disabled_tools(value: Any) -> list[str]:
     return [str(item).strip() for item in value if str(item).strip()]
 
 
-def _split_stdio_command(command: Any) -> tuple[str, list[str]]:
+_WINDOWS_ARGV_PROGRAM = "a0-argv-program"
+
+
+def _windows_command_line_to_argv(command: str) -> list[str]:
+    """Split a command line with the Windows OS tokenizer.
+
+    ``CommandLineToArgvW`` is the parser Windows programs see for their own
+    argv, so it handles backslash paths, mid-token quotes
+    (``--label="two words"``), empty arguments, and embedded quotes without a
+    second, approximate implementation. The returned array is allocated by the
+    API and must be released with ``LocalFree``.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+
+    argc = ctypes.c_int()
+    argv = shell32.CommandLineToArgvW(command, ctypes.byref(argc))
+    if not argv:
+        raise OSError(ctypes.get_last_error(), "CommandLineToArgvW failed")
+    try:
+        return [argv[index] for index in range(argc.value)]
+    finally:
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        kernel32.LocalFree(argv)
+
+
+def _split_stdio_tokens(text: str, is_windows: bool | None = None) -> list[str]:
+    """Split a configured stdio command line into argv-style tokens.
+
+    POSIX shells use ``shlex`` rules. Windows uses the OS tokenizer
+    (``CommandLineToArgvW``); ``shlex`` in either mode corrupts backslash paths
+    or mid-token quoted values such as ``--label="two words"``.
+    """
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    if is_windows:
+        return _windows_command_line_to_argv(text)
+    return shlex.split(text)
+
+
+def _split_stdio_command(
+    command: Any, is_windows: bool | None = None
+) -> tuple[str, list[str]]:
     text = str(command or "").strip()
     if not text:
         return "", []
     try:
-        parts = shlex.split(text)
+        parts = _split_stdio_tokens(text, is_windows)
     except ValueError:
         return text, []
     if not parts:
@@ -250,9 +302,26 @@ def _split_stdio_command(command: Any) -> tuple[str, list[str]]:
     return parts[0], parts[1:]
 
 
-def _split_stdio_arg_fragment(arg: str) -> list[str]:
+def _windows_arg_fragment(arg: str) -> list[str]:
+    """Split an option fragment with the Windows OS tokenizer.
+
+    ``CommandLineToArgvW`` gives the first token program-name semantics, but an
+    argument fragment starts with an option. Parse it behind a placeholder
+    program name and drop that token.
+    """
+    return _windows_command_line_to_argv(f"{_WINDOWS_ARGV_PROGRAM} {arg}")[1:]
+
+
+def _split_stdio_arg_fragment(
+    arg: str, is_windows: bool | None = None
+) -> list[str]:
     try:
-        parts = shlex.split(arg)
+        if is_windows is None:
+            is_windows = os.name == "nt"
+        if is_windows:
+            parts = _windows_arg_fragment(arg)
+        else:
+            parts = shlex.split(arg)
     except ValueError:
         return [arg]
     if len(parts) <= 1:

@@ -41,8 +41,13 @@ const context = vm.createContext({
   clearImmediate: clearImmediate,
 });
 
-// Retrieve the code from the command-line argument
-const code = process.argv[2];
+// Retrieve the code from the command-line argument. Windows shells cannot carry
+// a multi-line, quote-heavy program as a single argv token, so the caller may
+// ship it base64-encoded behind a "b64:" prefix instead.
+const rawCode = process.argv[2] || '';
+const code = rawCode.startsWith('b64:')
+  ? Buffer.from(rawCode.slice(4), 'base64').toString('utf8')
+  : rawCode;
 
 const wrappedCode = `
   (async function() {

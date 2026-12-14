@@ -99,6 +99,8 @@ def tailscale_status(binary_path, socket_path=None):
         tailscale_command(binary_path, ["status", "--json"], socket_path),
         check=False,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=12,
     )
@@ -109,6 +111,8 @@ def tailscale_funnel_help(binary_path, socket_path=None):
         tailscale_command(binary_path, ["funnel", "--help"], socket_path),
         check=False,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=12,
     )
@@ -294,6 +298,8 @@ def run_tailscale_up(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
     output_queue = queue.Queue()

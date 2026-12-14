@@ -151,6 +151,8 @@ def _run_git_raw(*args: str) -> str:
         ["git", *args],
         check=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
@@ -162,6 +164,8 @@ def _run_git(repo_dir: str | Path, *args: str) -> str:
         ["git", "-C", str(get_repo_dir(repo_dir)), *args],
         check=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )

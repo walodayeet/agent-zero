@@ -31,6 +31,10 @@
 - Windows cleanup uses the native process methods without looking up POSIX-only signals; the pywinpty adapter passes SIGTERM for forced termination. POSIX close retains process-group TERM-then-KILL escalation.
 - Local sessions must synchronously release their owned process when discarded.
 - The `input` tool logs a prefix-free `icon://keyboard Using tool 'input'` heading and forwards keyboard input through the code execution tool and its log.
+- Windows `python`/`nodejs` runs never shell-quote the model's source: `execute_python_code` ships an alphanumeric base64 payload through `-c`, and `execute_nodejs_code` passes `b64:<payload>` to the shared `docker/run/fs/exe/node_eval.js` so vm context, custom `require`, `__dirname`, and the `Out[1]:` result line stay identical to POSIX. The POSIX command shapes are unchanged.
+- The Windows executable token is emitted with PowerShell's call operator (`& "path"`) whenever it needs quotes; a leading quoted token alone is a string literal there.
+- Local and SSH session wrappers must synchronously release their owned process or connection resources when discarded.
+- Explicitly target local versus SSH execution runtimes.
 - The tool's `allow_running` flag is framework-set (for example by the `input` tool's terminal dispatch); it is not a model-facing arg and stays undocumented in prompts.
 - Keep `destination=default` isolated through registered destination extensions and fail closed when no sandbox is available (never silently fall back to local). Guide ordinary work to a sandbox when one is offered; without one, ordinary authorized work uses an explicit listed `destination=local` on this host in an authorized workspace and is not isolated. Local availability does not grant permission; authorized repository or service actions remain possible. Treat a legacy SSH setting as deliberately disabling local execution. Connected-host routing reuses the authenticated connector transport.
 - Key persistent sessions by destination and session id so output, input, and reset cannot cross execution boundaries.

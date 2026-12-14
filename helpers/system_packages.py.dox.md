@@ -11,7 +11,8 @@
 - `system_packages.py` owns the runtime implementation.
 - `system_packages.py.dox.md` owns durable notes about responsibilities, contracts, side effects, and verification for that implementation.
 - Top-level functions:
-- `run_runtime_apt(command, timeout)`: Run a runtime repair command with the shared Kali compatibility policy. Migrate the two standard source files to `kali-last-snapshot`, preserving mirror/key/architecture settings. Commands pass through unchanged; source I/O failures propagate to the caller.
+- `_os_release_id() -> str`: Distribution ID from `platform.freedesktop_os_release()`, or `""` when os-release does not exist (Windows) or cannot be read; the guard keeps the Kali policy from raising `OSError` on non-freedesktop hosts.
+- `run_runtime_apt(command, timeout)`: Run a runtime repair command with the shared Kali compatibility policy. Migrate the two standard source files to `kali-last-snapshot`, preserving mirror/key/architecture settings. Commands pass through unchanged; source I/O failures propagate to the caller. Captured text is decoded as UTF-8 with replacement instead of the host ANSI code page.
 - `run_apt_with_retries(runner: Callable[[], subprocess.CompletedProcess[str]], lock_timeout_seconds: int=..., retry_seconds: int=...) -> subprocess.CompletedProcess[str]`: Run an apt/dpkg command, serializing in-process callers and waiting out apt locks.
 - `is_apt_lock_error(result: subprocess.CompletedProcess[str]) -> bool`
 - Notable constants/configuration names: `APT_LOCK_TIMEOUT_SECONDS`, `APT_LOCK_RETRY_SECONDS`, `KALI_SUITE`, `KALI_SOURCE_FILES`.
@@ -20,7 +21,7 @@
 
 - Helper modules own reusable framework APIs and must preserve public callers unless all callers, tests, and docs are updated together.
 - Update this file whenever public functions, classes, persistence behavior, path/security assumptions, side effects, or cross-module contracts change.
-- Side effects: subprocess/runtime control and idempotent edits to `/etc/apt/sources.list` and `/etc/apt/sources.list.d/kali.sources` on Kali. Other distributions retain their existing package policy.
+- Side effects: subprocess/runtime control and idempotent edits to `/etc/apt/sources.list` and `/etc/apt/sources.list.d/kali.sources` on Kali. Other distributions, and hosts without an os-release file, retain their existing package policy.
 - Dependencies: standard-library `os`, `platform`, `pathlib`, `subprocess`, `threading`, `time`, and `typing`.
 
 ## Key Concepts

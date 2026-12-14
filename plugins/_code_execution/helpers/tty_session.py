@@ -387,22 +387,6 @@ async def _spawn_winpty(cmd, cwd, env, echo):
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
 
-    async def _on_data():
-        while child.isalive():
-            try:
-                # Run blocking read in executor to not block event loop
-                data = await loop.run_in_executor(None, child.read, 1 << 16)
-                if data:
-                    reader.feed_data(data.encode('utf-8') if isinstance(data, str) else data)
-            except EOFError:
-                break
-            except Exception:
-                await asyncio.sleep(0.01)
-        reader.feed_eof()
-
-    # Start pumping output in background
-    asyncio.create_task(_on_data())
-
     class _Stdin:
         def write(self, d):
             # Use winpty's write method, not os.write
@@ -425,12 +409,34 @@ async def _spawn_winpty(cmd, cwd, env, echo):
             self.stdout = reader
             self.pid = child.pid
             self.returncode = None
+            # The ConPTY child may only be read by one task: a second reader
+            # steals bytes from the first, so output arrives split and partly
+            # lost. This list makes the count assertable instead of relying on
+            # someone noticing two create_task calls in review.
+            self.pump_tasks = []
+
+        def start_pump(self, coro):
+            task = asyncio.create_task(coro)
+            self.pump_tasks.append(task)
+            return task
+
+        def mark_exited(self):
+            """Record child death so is_terminated()/get_exit_code() see it.
+
+            Nothing awaits wait() on the Windows path, so the output pump owns
+            this: without it a dead ConPTY child looks alive forever, every
+            later command waits out the idle timeout, and send() writes to a
+            dead process.
+            """
+            if self.returncode is None:
+                status = getattr(child, "exitstatus", None)
+                self.returncode = status if isinstance(status, int) else 0
 
         async def wait(self):
             while child.isalive():
                 await asyncio.sleep(0.2)
-            self.returncode = 0
-            return 0
+            self.mark_exited()
+            return self.returncode
 
         def terminate(self):
             if child.isalive():
@@ -440,7 +446,29 @@ async def _spawn_winpty(cmd, cwd, env, echo):
             if child.isalive():
                 child.kill(signal.SIGTERM)
 
-    return _Proc()
+    proc = _Proc()
+
+    async def _on_data():
+        try:
+            while child.isalive():
+                try:
+                    # Run blocking read in executor to not block event loop
+                    data = await loop.run_in_executor(None, child.read, 1 << 16)
+                    if data:
+                        reader.feed_data(data.encode('utf-8') if isinstance(data, str) else data)
+                except EOFError:
+                    break
+                except Exception:
+                    await asyncio.sleep(0.01)
+        finally:
+            proc.mark_exited()
+            reader.feed_eof()
+
+    # Start pumping output in background. Exactly one reader task may exist per
+    # ConPTY child; proc.pump_tasks makes that count assertable in tests.
+    proc.start_pump(_on_data())
+
+    return proc
 
 
 # ───────────────────────── INTERACTIVE DRIVER ─────────────────────────

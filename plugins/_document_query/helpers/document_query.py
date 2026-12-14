@@ -23,11 +23,9 @@ from langchain_core.documents import Document
 
 from helpers import files, errors, runtime
 from helpers.print_style import PrintStyle
-from helpers.sandbox import SandboxMount
 from agent import Agent
 
 from plugins._document_query.helpers.fetch import FetchedDocument, fetch_public_resource
-from plugins._document_query.helpers.sandbox import worker, parser_config, payload
 from plugins._document_query.helpers.native_linux_index import NativeIndexUnavailable, call_native_index
 from plugins._document_query.helpers.native_linux_parser import (
     MAX_INPUT_BYTES, NativeParserUnavailable, parse_native_document, probe_native_parser,
@@ -115,6 +113,11 @@ class DocumentQueryStore:
             # The PRoot sandbox needs root to allocate a separate worker identity.
             if getattr(os, "geteuid", lambda: -1)() != 0:
                 raise DocumentSandboxUnavailable()
+            # Sandbox modules import POSIX-only helpers; keep them behind this
+            # refusal so a Windows import reaches DocumentSandboxUnavailable.
+            from helpers.sandbox import SandboxMount
+            from plugins._document_query.helpers.sandbox import worker
+
             directory = Path(tempfile.gettempdir()) / f"a0-doc-query-{uuid.uuid4().hex}"
             if not worker.prepare_directory(directory):
                 raise FileExistsError(directory)
@@ -129,6 +132,8 @@ class DocumentQueryStore:
         return self._model
 
     def settings(self):
+        from plugins._document_query.helpers.sandbox import parser_config
+
         config, mounts = parser_config(self.config)
         return config, [self.index_mount, *mounts]
 
@@ -137,6 +142,8 @@ class DocumentQueryStore:
             await probe_native_parser()
             await call_native_index(self.native_index, None)
         else:
+            from plugins._document_query.helpers.sandbox import worker
+
             _, mounts = self.settings()
             await worker.aprepare(mounts=mounts)
 
@@ -144,6 +151,8 @@ class DocumentQueryStore:
         request = {"operation": operation, **fields}
         if self.native_index is not None:
             return await call_native_index(self.native_index, request)
+        from plugins._document_query.helpers.sandbox import worker
+
         _, mounts = self.settings()
         return await worker.acall(request, mounts=mounts)
 
@@ -466,5 +475,7 @@ class DocumentQueryHelper:
             self.progress_callback("Parsing document content in sandbox")
             if getattr(self.store, "native_index", None) is not None:
                 return await parse_native_document(document.content, document.mimetype, timeout)
+            from plugins._document_query.helpers.sandbox import payload, worker
+
             config, mounts = self.store.settings()
             return await worker.acall(payload(document, config), timeout=timeout, mounts=mounts)

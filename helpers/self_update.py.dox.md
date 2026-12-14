@@ -30,8 +30,8 @@
 - `get_repo_dir(repo_dir: str | Path | None=...) -> Path`
 - `get_repo_self_update_manager_path(repo_dir: str | Path | None=...) -> Path`
 - `_get_official_remote_url() -> str`
-- `_run_git_raw(*args) -> str`
-- `_run_git(repo_dir: str | Path, *args) -> str`
+- `_run_git_raw(*args) -> str`: Run a git command and return its trimmed stdout. Output is decoded as UTF-8 with replacement so a Windows ANSI code page cannot mojibake or fail on non-ASCII refs.
+- `_run_git(repo_dir: str | Path, *args) -> str`: Same UTF-8-with-replacement decoding, run against an explicit repository directory.
 - `_normalize_describe_to_version(describe: str) -> str`
 - `_split_describe_version(describe: str) -> tuple[str, int]`
 - `_is_latest_selector_tag(tag: str) -> bool`

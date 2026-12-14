@@ -94,10 +94,12 @@ def _registered_document_tool():
 
 
 def test_registered_document_tool_reports_unavailable_sandbox(monkeypatch):
+    from plugins._document_query.helpers.sandbox import worker
+
     monkeypatch.setattr(document_query_module.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(document_query_module.runtime, "is_local_runtime", lambda: False)
     stopped = []
-    monkeypatch.setattr(document_query_module.worker, "stop", lambda: stopped.append(True))
+    monkeypatch.setattr(worker, "stop", lambda: stopped.append(True))
     tool = _registered_document_tool()
 
     result = run_async(tool.execute(document="sample.txt"))
@@ -109,23 +111,46 @@ def test_registered_document_tool_reports_unavailable_sandbox(monkeypatch):
         "or other document formats."
     )
     assert result.break_loop is False
-    assert stopped == [True]
+    assert stopped == []  # no worker was started, so nothing is stopped
 
 
 def test_registered_document_tool_preserves_other_permission_errors(monkeypatch):
+    from plugins._document_query.helpers.sandbox import worker
+
     monkeypatch.setattr(document_query_module.os, "geteuid", lambda: 0)
     stopped = []
-    monkeypatch.setattr(document_query_module.worker, "stop", lambda: stopped.append(True))
+    monkeypatch.setattr(worker, "stop", lambda: stopped.append(True))
 
     def deny(_directory):
         raise PermissionError("unrelated denial")
-    monkeypatch.setattr(document_query_module.worker, "prepare_directory", deny)
+    monkeypatch.setattr(worker, "prepare_directory", deny)
     tool = _registered_document_tool()
 
     result = run_async(tool.execute(document="sample.txt"))
 
     assert "unrelated denial" in result.message
     assert "fw.document_query.error.md" in result.message
+    assert stopped == []  # prepare_directory never starts a guest
+
+
+def test_registered_document_tool_stops_started_guest_on_prepare_failure(monkeypatch):
+    from plugins._document_query.helpers.sandbox import worker
+
+    monkeypatch.setattr(document_query_module.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(document_query_module, "_load_config", lambda agent: {})
+    monkeypatch.setattr(worker, "prepare_directory", lambda directory: True)
+    stopped = []
+    monkeypatch.setattr(worker, "stop", lambda: stopped.append(True))
+
+    async def fail(*, mounts):
+        raise RuntimeError("guest start failed")
+
+    monkeypatch.setattr(worker, "aprepare", fail)
+    tool = _registered_document_tool()
+
+    result = run_async(tool.execute(document="sample.txt"))
+
+    assert "guest start failed" in result.message
     assert stopped == [True]
 
 
@@ -586,6 +611,7 @@ def test_document_query_store_reuses_vector_db_per_context(monkeypatch):
             "max_index_chunks": 20,
         },
     )
+    from plugins._document_query.helpers.sandbox import worker
     from plugins._document_query.sandbox.index import handle
     async def call(request, *, mounts):
         return handle(request, mounts[0].source)
@@ -593,7 +619,7 @@ def test_document_query_store_reuses_vector_db_per_context(monkeypatch):
         return [[1., 0.] for _ in chunks]
     async def query(text):
         return [1., 0.]
-    monkeypatch.setattr(document_query_module.worker, "acall", call)
+    monkeypatch.setattr(worker, "acall", call)
     monkeypatch.setattr(_StoreAgent, "get_embedding_model", lambda self: SimpleNamespace(
         aembed_documents=vectors, aembed_query=query), raising=False)
 

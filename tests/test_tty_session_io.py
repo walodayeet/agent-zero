@@ -238,5 +238,113 @@ def test_windows_cleanup_without_posix_signals(monkeypatch, operation):
     asyncio.run(run())
 
 
+def test_windows_child_death_is_visible_without_awaiting_wait(monkeypatch):
+    """A dead ConPTY child must be observable from the output pump.
+
+    Nothing awaits wait() on the Windows path, so if returncode were only set
+    there, is_terminated() would stay False forever: the code execution tool
+    would miss shell death, every later command would burn the idle timeout,
+    and send() would write into a dead process.
+    """
+    from plugins._code_execution.helpers import tty_session
+
+    class Child:
+        pid = 4242
+        alive = True
+
+        def isalive(self):
+            return self.alive
+
+        def read(self, size):
+            raise EOFError
+
+        def write(self, text):
+            raise AssertionError("write() must not be used by this test")
+
+        def terminate(self):
+            self.alive = False
+
+        def kill(self, sig):
+            self.alive = False
+
+    child = Child()
+    monkeypatch.setattr(tty_session, '_IS_WIN', True)
+    monkeypatch.setattr(tty_session, 'signal', SimpleNamespace(SIGTERM=15))
+    monkeypatch.setattr(tty_session, 'winpty', SimpleNamespace(
+        PtyProcess=SimpleNamespace(spawn=lambda *args, **kwargs: child)), raising=False)
+
+    async def run():
+        session = TTYSession('powershell.exe')
+        await session.start()
+        try:
+            proc = session._proc
+            # The child dies; the pump (reader hits EOF) must record it.
+            child.alive = False
+            for _ in range(100):
+                if session.is_terminated():
+                    break
+                await asyncio.sleep(0.01)
+            assert session.is_terminated(), "dead child still reported as running"
+            assert proc.returncode is not None
+            assert session.get_exit_code() is not None
+            # send() on a dead shell must refuse rather than write into it.
+            with pytest.raises(RuntimeError):
+                await session.send("echo hi")
+        finally:
+            child.alive = False
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_windows_spawn_reads_child_with_exactly_one_pump(monkeypatch):
+    """One ConPTY child, one reader task.
+
+    A second reader silently steals bytes from the first, so output arrives
+    split and partly lost - and no behavioural test sees it, because both
+    readers still make death observable. This is the regression guard for a
+    duplicate pump introduced while fixing the dead-child detection.
+    """
+    from plugins._code_execution.helpers import tty_session
+
+    class Child:
+        pid = 7
+        alive = True
+
+        def isalive(self):
+            return self.alive
+
+        def read(self, size):
+            raise EOFError
+
+        def write(self, text):
+            pass
+
+        def terminate(self):
+            self.alive = False
+
+        def kill(self, sig):
+            self.alive = False
+
+    child = Child()
+    monkeypatch.setattr(tty_session, '_IS_WIN', True)
+    monkeypatch.setattr(tty_session, 'signal', SimpleNamespace(SIGTERM=15))
+    monkeypatch.setattr(tty_session, 'winpty', SimpleNamespace(
+        PtyProcess=SimpleNamespace(spawn=lambda *args, **kwargs: child)), raising=False)
+
+    async def run():
+        session = TTYSession('powershell.exe')
+        await session.start()
+        try:
+            pumps = session._proc.pump_tasks
+            assert len(pumps) == 1, f"expected exactly one reader task, got {len(pumps)}"
+            assert all(not t.done() or t.cancelled() for t in pumps)
+        finally:
+            child.alive = False
+            await session.close()
+
+    asyncio.run(run())
+
+
 if __name__ == '__main__':
     asyncio.run(globals()[sys.argv[1]]())

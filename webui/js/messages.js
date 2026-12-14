@@ -4779,13 +4779,16 @@ function escapeHTML(str) {
 
 function convertPathsToLinks(str) {
   function generateLinks(match, path) {
-    const parts = path.split("/");
-    if (!parts[0]) parts.shift(); // drop empty element left of first "
-    let conc = "";
-    let html = "";
+    // Windows drive paths (C:\... or C:/...) keep the drive and their separator.
+    const isWin = /^[A-Za-z]:[\\/]/.test(path);
+    const sep = isWin ? path[2] : "/";
+    const parts = path.split(/[\\/]/);
+    if (!isWin && !parts[0]) parts.shift(); // drop empty element left of first "
+    let conc = isWin ? parts.shift() || "" : "";
+    let html = isWin ? conc : "";
     for (const part of parts) {
-      conc += "/" + part;
-      html += `/<a href="#" class="path-link" data-path="${conc}" onclick="event.preventDefault(); openFileLink(this.dataset.path);">${part}</a>`;
+      conc += sep + part;
+      html += `${sep}<a href="#" class="path-link" data-path="${conc}" onclick="event.preventDefault(); openFileLink(this.dataset.path);">${part}</a>`;
     }
     return html;
   }
@@ -4796,9 +4799,13 @@ function convertPathsToLinks(str) {
   const folder = `[a-zA-Z0-9_\\/.\\-]`;
   const file = `[a-zA-Z0-9_\\-\\/]`;
   const simplePath = `\\/${folder}*${file}(?<!\\.)`;
+  // Windows drive paths: C:\dir\file.ext, "C:\dir\my file.txt", C:\dir, and
+  // the forward-slash spelling Windows also accepts (C:/dir/file.ext).
+  const winSpaced = `[A-Za-z]:[\\\\/](?:${pathPart}[\\\\/])*${pathPart}\\.[a-zA-Z0-9]{1,12}`;
+  const winPlain = `[A-Za-z]:[\\\\/][^\\s<>"']*[^\\s<>"'.,;:!?)]`;
   const suffix = `(?=$|[\\s.,;:!?\\)\\]\\}]|&#39;|&quot;)`;
   const pathRegex = new RegExp(
-    `(?<=${prefix})(?:file:\\/\\/|\\/api\\/download_work_dir_file\\?path=)?(${spacedFilePath}|${simplePath})${suffix}`,
+    `(?<=${prefix})(?:file:\\/\\/|\\/api\\/download_work_dir_file\\?path=)?(${spacedFilePath}|${winSpaced}|${winPlain}|${simplePath})${suffix}`,
     "g",
   );
 

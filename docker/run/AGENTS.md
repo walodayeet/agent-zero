@@ -9,6 +9,7 @@
 - `docker-compose.yml` is the local Compose example. `fs/` is copied to the container root.
 - `fs/opt/agent-zero/init/` owns the Agent Zero, SSH and cron services started by Tuxee. `fs/exe/` owns the entrypoint, self-update bootstrap and Node evaluator.
 - `update/` owns release-supplied self-update hooks.
+- `fs/exe/node_eval.js` accepts its Node program either as a plain argv token or, for shells that cannot carry a multi-line quote-heavy argument (Windows PowerShell), as a `b64:<base64>` argv token. Both forms run inside the same `vm` context, so `require`, `__dirname`, and the `Out[1]:` result line stay identical to the plain form.
 
 ## Local Contracts
 

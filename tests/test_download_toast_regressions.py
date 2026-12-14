@@ -253,3 +253,63 @@ for (const html of [
 }}
 """
     subprocess.run(["node"], input=script, check=True, text=True)
+
+
+def test_message_path_links_support_windows_drive_paths():
+    # Bare-metal Windows reports real host paths (C:\...) in tool output and chat
+    # text, so linkify must resolve them to the same clickable file links.
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required to execute the message path-linking regression.")
+
+    function_source = extract_js_function(read("webui", "js", "messages.js"), "convertPathsToLinks")
+    script = f"""
+{function_source}
+
+function assertIncludes(value, expected) {{
+  if (!value.includes(expected)) {{
+    throw new Error(`Expected ${{JSON.stringify(value)}} to include ${{JSON.stringify(expected)}}`);
+  }}
+}}
+
+const file = convertPathsToLinks("Saved to C:\\\\Users\\\\example\\\\agent-zero\\\\usr\\\\workdir\\\\out.txt done");
+assertIncludes(file, 'data-path="C:\\\\Users\\\\example\\\\agent-zero\\\\usr\\\\workdir\\\\out.txt"');
+assertIncludes(file, '>out.txt</a>');
+
+const spaced = convertPathsToLinks("See D:\\\\data\\\\my file.txt now");
+assertIncludes(spaced, 'data-path="D:\\\\data\\\\my file.txt"');
+assertIncludes(spaced, '>my file.txt</a>');
+
+const folder = convertPathsToLinks("Directory C:\\\\Users\\\\example\\\\agent-zero\\\\usr\\\\workdir is ready");
+assertIncludes(folder, 'data-path="C:\\\\Users\\\\example\\\\agent-zero\\\\usr\\\\workdir"');
+
+// A colon outside a drive path must not become a link.
+for (const text of ["ratio 3:4 is fine", "see https://example.com/a/b"]) {{
+  if (convertPathsToLinks(text) !== text) throw new Error(`Linked non-path text: ${{text}}`);
+}}
+"""
+    subprocess.run(["node"], input=script, check=True, text=True)
+
+
+def test_message_path_links_support_forward_slash_drive_paths():
+    # Windows accepts both C:\dir\file and C:/dir/file; tool output uses either.
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required to execute the message path-linking regression.")
+
+    function_source = extract_js_function(read("webui", "js", "messages.js"), "convertPathsToLinks")
+    script = f"""
+{function_source}
+
+function assertIncludes(value, expected) {{
+  if (!value.includes(expected)) {{
+    throw new Error(`Expected ${{JSON.stringify(value)}} to include ${{JSON.stringify(expected)}}`);
+  }}
+}}
+
+const slash = convertPathsToLinks("Saved to C:/Users/example/a0/out.txt done");
+assertIncludes(slash, 'data-path="C:/Users/example/a0/out.txt"');
+assertIncludes(slash, '>out.txt</a>');
+
+const folder = convertPathsToLinks("Dir C:/Users/example is ready");
+assertIncludes(folder, 'data-path="C:/Users/example"');
+"""
+    subprocess.run(["node"], input=script, check=True, text=True)
